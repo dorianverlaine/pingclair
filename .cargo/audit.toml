@@ -40,4 +40,13 @@ ignore = [
     # Real follow-up, not a permanent exception; tracked in GitHub issues
     # rather than left only in this comment.
     "RUSTSEC-2025-0134",
+
+    # chrono 0.4.45 — RUSTSEC-2026-0543 (unmaintained, no CVE). It is a direct
+    # date/time dependency of the server and a Pingora dependency; no
+    # maintained drop-in replacement exists in this tree.
+    "RUSTSEC-2026-0543",
+
+    # humantime 2.4.0 — RUSTSEC-2026-0542 (unmaintained, no CVE). Reaches us
+    # via quiche -> qlog; it wraps chrono and has no safe upgrade.
+    "RUSTSEC-2026-0542",
 ]
