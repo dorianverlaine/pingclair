@@ -263,7 +263,8 @@ pub(super) fn prepare(
                 ttl_secs: challenge.ttl_secs.unwrap_or(60),
             };
             let handler: Arc<dyn pingclair_tls::acme::ChallengeHandler> = Arc::new(
-                pingclair_tls::dns01::Dns01Handler::new(provider, propagation),
+                pingclair_tls::dns01::Dns01Handler::new(provider, propagation)
+                    .with_override_domain(challenge.challenge_override_domain.clone()),
             );
             for name in names {
                 policy = policy.with_override(

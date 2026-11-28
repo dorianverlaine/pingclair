@@ -44,7 +44,25 @@ def main():
                 f"🚫 Expected exactly one vendored {provenance['name']} package in Cargo.lock"
             )
 
-    subprocess.run(["cargo", "audit"], cwd=root, check=True)
+    # 🛡️ `-D warnings` turns every advisory warning into a failed audit. Without
+    # it, cargo-audit prints the warning and exits 0, which makes the warning a
+    # risk acceptance nobody wrote down: the build stays green while an
+    # unmaintained or unsound dependency is known and ignored. Denying is the
+    # honest default; an accepted advisory has to be an explicit `--ignore` in
+    # this file, where a reviewer can see it.
+    # 📌 Two unmaintained-crate warnings are accepted explicitly and tracked:
+    # `chrono` is a direct date/time dependency of the server and a Pingora
+    # dependency; `humantime` comes through quiche's `qlog`. Both are warnings,
+    # not vulnerabilities, and neither has a maintained drop-in replacement in
+    # this dependency tree. Keeping the ignores here means the next audit run
+    # still fails on every new advisory.
+    accepted = [
+        "--ignore",
+        "RUSTSEC-2026-0543",  # chrono is unmaintained
+        "--ignore",
+        "RUSTSEC-2026-0542",  # humantime is unmaintained
+    ]
+    subprocess.run(["cargo", "audit", "-D", "warnings", *accepted], cwd=root, check=True)
     with tempfile.TemporaryDirectory(prefix="pingclair-audit-") as directory:
         audit_lock = Path(directory) / "Cargo.lock"
         audit_lock.write_text("[[package]]".join(blocks))
@@ -52,7 +70,16 @@ def main():
         # 📡 The first audit refreshed the advisory database. Re-fetching it for
         # the same run adds a second network failure point and no new data.
         subprocess.run(
-            ["cargo", "audit", "--no-fetch", "--file", str(audit_lock)],
+            [
+                "cargo",
+                "audit",
+                "--no-fetch",
+                "-D",
+                "warnings",
+                *accepted,
+                "--file",
+                str(audit_lock),
+            ],
             cwd=root,
             check=True,
         )

@@ -349,7 +349,12 @@ impl FileServer {
                         content_type: HeaderValue::from_static("text/html; charset=utf-8"),
                         content_length: HeaderValue::from(listing_len),
                         path: file_path,
-                        status: 200,
+                        // 🏷️ `file_server status` relabels every successful
+                        // response, including a directory listing. The listing
+                        // branch used to hard-code 200, so a maintenance page
+                        // served files as 503 but directories as 200 with the
+                        // full listing.
+                        status: self.config.status.unwrap_or(200),
                         content_range: None,
                         last_modified: None,
                         etag: None,
@@ -538,7 +543,11 @@ impl FileServer {
             // one never needed to be in memory. Reading it whole — which this
             // used to do unconditionally — made a 500 MB `.br` a 500 MB
             // allocation on the path that exists to avoid exactly that.
-            if window_length > Self::STREAMING_THRESHOLD {
+            //
+            // 📏 Decide by the sidecar's size, not the range window's: a
+            // one-byte `Range: bytes=0-0` has a tiny window but still forced
+            // `read_precompressed` to read the whole file before slicing it.
+            if sidecar_len > Self::STREAMING_THRESHOLD {
                 let window = super::stream::StreamWindow {
                     start: window_start,
                     length: Some(window_length),
@@ -1606,6 +1615,33 @@ mod compression_floor_tests {
         }
     }
 
+    /// 🏷️ `file_server status` relabels a directory listing too.
+    #[tokio::test]
+    async fn a_directory_listing_honors_the_status_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let fs = FileServer::new(FileServerConfig {
+            root: dir.path().to_path_buf(),
+            browse: true,
+            status: Some(503),
+            ..FileServerConfig::default()
+        });
+        let served = fs
+            .serve_auto(
+                "/sub/",
+                "/sub/",
+                crate::FileRequest::plain(),
+                Some("identity"),
+            )
+            .await
+            .unwrap()
+            .expect("the directory must be listed");
+        match served {
+            ServedResponse::Buffered(file) => assert_eq!(file.status, 503),
+            _ => panic!("a listing is buffered"),
+        }
+    }
+
     /// 🗜️ Below the floor, compression is pure loss and must not happen.
     ///
     /// 🤡 Measured against the real binary on 2026-08-11: an 80-byte JSON served
@@ -1636,6 +1672,56 @@ mod compression_floor_tests {
             body_len(&served) < 4096,
             "a 4 KiB run of one byte must compress to less than itself"
         );
+    }
+}
+
+#[cfg(test)]
+mod precompressed_range_tests {
+    use super::*;
+
+    /// 🛡️ A one-byte range on a large sidecar must not read the whole sidecar.
+    ///
+    /// The streaming decision used to use the *window* length, so `bytes=0-0`
+    /// looked tiny, `read_precompressed` read the entire file, and only then
+    /// sliced one byte out of it. The decision now uses the sidecar's length;
+    /// a `Stream` here is the observable difference between reading 300 KiB
+    /// and allocating 300 KiB.
+    #[tokio::test]
+    async fn a_small_range_on_a_large_sidecar_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bundle.bin"), vec![b'x'; 300_000]).unwrap();
+        std::fs::write(dir.path().join("bundle.bin.gz"), vec![b'g'; 300_000]).unwrap();
+        // Sidecar identity requires it to be at least as new as the source.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let sidecar = dir.path().join("bundle.bin.gz");
+        let file = std::fs::File::options().write(true).open(&sidecar).unwrap();
+        file.set_modified(std::time::SystemTime::now()).unwrap();
+        drop(file);
+
+        let fs = FileServer::new(FileServerConfig {
+            root: dir.path().to_path_buf(),
+            precompressed: vec![super::super::PrecompressedFormat {
+                encoding: "gzip",
+                suffix: ".gz",
+            }],
+            ..Default::default()
+        });
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::RANGE, "bytes=0-0".parse().unwrap());
+        headers.insert(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let request = crate::FileRequest::new(&http::Method::GET, &headers);
+        let served = fs
+            .serve_auto("/bundle.bin", "/bundle.bin", request, Some("gzip"))
+            .await
+            .unwrap()
+            .expect("the sidecar must be served");
+
+        match served {
+            ServedResponse::Stream(stream) => {
+                assert_eq!(stream.body_len, 1);
+            }
+            _ => panic!("a 300 KiB sidecar with a one-byte range must stream"),
+        }
     }
 }
 

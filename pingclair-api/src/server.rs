@@ -21,7 +21,9 @@ use tokio::sync::Notify;
 
 use pingclair_core::config::{AdminConfig, PingclairConfig};
 
-use crate::auth::{ApiKeyAuth, AuthDecision, OriginPolicy, authorize, origin_allowed};
+use crate::auth::{
+    ApiKeyAuth, AuthDecision, OriginPolicy, authorize, host_allowed, origin_allowed,
+};
 use crate::config_diagnostics::missing_path_message;
 use crate::config_etag::config_response;
 use crate::config_tree::{self, Mode, TreeError};
@@ -363,6 +365,22 @@ async fn handle_request_inner(
         ));
     }
 
+    // 🏠 The Origin check above answers "may a browser talk to this endpoint".
+    // A DNS-rebinding page becomes same-origin after the rebind, so its GET
+    // carries no Origin; the Host check is what keeps that page from reading
+    // `/config` on a loopback Admin listener. See `auth::host_allowed`.
+    let host = req
+        .headers()
+        .get(hyper::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| req.uri().authority().map(|authority| authority.as_str()));
+    if !host_allowed(&access_policy.origins, host) {
+        return Ok(response(
+            StatusCode::FORBIDDEN,
+            r#"{"error":"host not allowed"}"#,
+        ));
+    }
+
     match authorize(access_policy.auth.as_deref(), authorization, peer_addr.ip()) {
         AuthDecision::Allowed => {}
         AuthDecision::Unauthorized => {
@@ -580,7 +598,7 @@ async fn handle_request_inner(
             // 🛡️ Full-document replacement: parse AND validate everything
             // before touching a single proxy, so a bad document rolls back by
             // never being applied at all.
-            let config: PingclairConfig = if content_type.contains("caddyfile")
+            let mut config: PingclairConfig = if content_type.contains("caddyfile")
                 || content_type
                     .split(';')
                     .next()
@@ -650,7 +668,17 @@ async fn handle_request_inner(
                     }
                 }
             };
+            // 🧭 A JSON document has not passed through the Caddyfile
+            // lowering, so apply the same global options here before the one
+            // shared validation path judges it.
+            pingclair_config::compiler::normalize_global_options(&mut config);
             if let Err(error) = pingclair_config::compiler::validate_config(&config) {
+                return Ok(response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Invalid config: {error}"),
+                ));
+            }
+            if let Err(error) = pingclair_config::compiler::refuse_unservable_handlers(&config) {
                 return Ok(response(
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid config: {error}"),
@@ -841,6 +869,11 @@ fn check_if_match(
     let Some(expected) = &ctx.if_match else {
         return Ok(());
     };
+    // 🏷️ GET /config hashes the masked document it serves, so If-Match must
+    // hash the same representation. Hashing the running document instead made
+    // every conditional write fail with 412 as soon as the configuration held
+    // any secret — which is exactly the deployment that needs If-Match most.
+    let masked = crate::redaction::redacted(document);
     let matches = expected
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
@@ -850,7 +883,7 @@ fn check_if_match(
             let segments = normalize_config_segments(config_tree::segments_from_path(
                 path.strip_prefix("/config").unwrap_or_default(),
             ));
-            match config_tree::get(document, &segments) {
+            match config_tree::get(&masked, &segments) {
                 Ok(node) => crate::config_etag::etag(path, node) == *expected,
                 Err(TreeError::NotFound) => {
                     crate::config_etag::etag(path, &Value::Null) == *expected
@@ -1144,9 +1177,13 @@ fn commit_document(
             ),
         ));
     }
-    let config: PingclairConfig = serde_json::from_value(restored.clone())
+    let mut config: PingclairConfig = serde_json::from_value(restored.clone())
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("Invalid config: {error}")))?;
+    pingclair_config::compiler::normalize_global_options(&mut config);
     if let Err(error) = pingclair_config::compiler::validate_config(&config) {
+        return Err((StatusCode::BAD_REQUEST, format!("Invalid config: {error}")));
+    }
+    if let Err(error) = pingclair_config::compiler::refuse_unservable_handlers(&config) {
         return Err((StatusCode::BAD_REQUEST, format!("Invalid config: {error}")));
     }
 

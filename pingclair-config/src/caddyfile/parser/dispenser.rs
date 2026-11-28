@@ -107,14 +107,6 @@ impl<'a> Dispenser<'a> {
         self.nesting
     }
 
-    /// 📖 Whether the current token was written in quotes.
-    ///
-    /// This is the whole reason the cursor exists. `respond "{"`  and a block
-    /// opening are the same three characters once quoting is forgotten.
-    pub fn is_quoted(&self) -> bool {
-        matches!(self.token().map(|t| &t.value), Some(Token::QuotedString(_)))
-    }
-
     // MARK: - Moving
 
     /// Advances to the next token, whatever it is, skipping newlines.

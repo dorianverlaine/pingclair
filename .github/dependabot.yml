@@ -9,7 +9,7 @@
 #     a Dependabot PR is a reminder, not a decision.
 #
 # 🎯 `versioning-strategy: increase` is deliberate: a dependency constraint
-# change (for example the `=0.19.1` pin on tokio-quiche) must be visible in
+# change (for example the `=0.23.0` pin on tokio-quiche) must be visible in
 # the PR diff so the human gate can see exactly what would change.
 version: 2
 updates:

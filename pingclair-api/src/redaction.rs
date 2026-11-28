@@ -46,8 +46,20 @@ const CREDENTIAL_NAMES: [&str; 4] = [
 
 /// 🔐 Fragments that mark a name as a credential: `X-API-Key`, `api_key`,
 /// `X-Auth-Token`, `CLIENT_SECRET`, `DB_PASSWORD`, a basic-auth `password`.
-const CREDENTIAL_FRAGMENTS: [&str; 6] = [
-    "api-key", "api_key", "apikey", "token", "secret", "password",
+const CREDENTIAL_FRAGMENTS: [&str; 10] = [
+    "api-key",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    // 🛡️ Vendor and forwarding spellings that carry a credential under a name
+    // the first six do not cover: `X-Auth`, `X-Forwarded-Authorization`,
+    // `X-Session-Key`, `AWS_ACCESS_KEY_ID`, `client_credential`.
+    "auth",
+    "credential",
+    "session",
+    "key",
 ];
 
 /// 🔎 Reports whether a field or header name holds a credential.
@@ -289,6 +301,8 @@ mod tests {
             "headers_up": {
                 "Authorization": "Bearer a",
                 "+X-Api-Key": "b",
+                "X-Auth": "f",
+                "X-Session-Key": "g",
                 "X-Plain": "kept",
                 "-Cookie": ""
             },
@@ -302,6 +316,8 @@ mod tests {
                 "headers_up": {
                     "Authorization": "[redacted]",
                     "+X-Api-Key": "[redacted]",
+                    "X-Auth": "[redacted]",
+                    "X-Session-Key": "[redacted]",
                     "X-Plain": "kept",
                     "-Cookie": ""
                 },

@@ -90,11 +90,11 @@ fn metadata_budget_is_shared_and_readers_keep_their_slots() {
         );
     }
     let uncached = second.file_meta(&path, &metadata).unwrap();
-    assert!(second.meta_cache.load().is_empty());
+    assert!(second.meta_cache.read().unwrap().is_empty());
     drop(first);
     second.file_meta(&path, &metadata).unwrap();
     assert!(
-        second.meta_cache.load().is_empty(),
+        second.meta_cache.read().unwrap().is_empty(),
         "readers still own all slots"
     );
     drop(readers);

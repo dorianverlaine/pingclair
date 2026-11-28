@@ -348,10 +348,16 @@ impl BackendProtection {
                 .with_label_values(&[&self.host, &self.route, &self.upstream])
                 .inc();
         }
+        // 🏷️ The labels are only read when a permit exists. A route with no
+        // configured capacity limit, or one that just refused admission, must
+        // not pay for three clones it will never use.
+        let labels = permit
+            .is_some()
+            .then(|| (self.host.clone(), self.route.clone(), self.upstream.clone()));
         Ok(UpstreamAdmission {
             _permit: permit,
             circuit,
-            labels: (self.host.clone(), self.route.clone(), self.upstream.clone()),
+            labels,
         })
     }
 }
@@ -360,7 +366,7 @@ impl BackendProtection {
 pub struct UpstreamAdmission {
     _permit: Option<OwnedSemaphorePermit>,
     circuit: Option<CircuitAdmission>,
-    labels: (String, String, String),
+    labels: Option<(String, String, String)>,
 }
 
 impl UpstreamAdmission {
@@ -381,9 +387,11 @@ impl UpstreamAdmission {
 
 impl Drop for UpstreamAdmission {
     fn drop(&mut self) {
-        if self._permit.is_some() {
+        if self._permit.is_some()
+            && let Some((host, route, upstream)) = &self.labels
+        {
             metrics::UPSTREAM_IN_FLIGHT
-                .with_label_values(&[&self.labels.0, &self.labels.1, &self.labels.2])
+                .with_label_values(&[host, route, upstream])
                 .dec();
         }
     }

@@ -2015,7 +2015,7 @@ async fn spawn_h3_mtls_listener(
 
     let policy = Arc::new(
         CompiledClientAuth::compile(&ClientAuthConfig {
-            mode,
+            mode: Some(mode),
             trust_pool: Some(TrustPool::File {
                 pem_files: vec![ca_path.to_string_lossy().into_owned()],
             }),
@@ -2220,7 +2220,7 @@ async fn h3_client_auth_ca_rotation_rejects_the_previous_authority() {
     let table_for = |path: &std::path::Path| {
         let compiled = Arc::new(
             CompiledClientAuth::compile(&ClientAuthConfig {
-                mode: ClientAuthMode::RequireAndVerify,
+                mode: Some(ClientAuthMode::RequireAndVerify),
                 trust_pool: Some(TrustPool::File {
                     pem_files: vec![path.to_string_lossy().into_owned()],
                 }),
@@ -2711,6 +2711,33 @@ async fn spawn_h3_from_pingclairfile(source: &str) -> SocketAddr {
     let config = pingclair_config::compile(source).unwrap();
     let handler = config.servers[0].routes[0].handler.clone();
     spawn_h3_server(handler).await
+}
+
+/// 🚫 A field the origin named in `Connection` is hop-by-hop and must not
+/// reach an HTTP/3 client.
+///
+/// H1/H2 and the H3 FastCGI bridge remove the fields named by the origin's own
+/// `Connection`; the reverse-proxy H3 path forwarded them verbatim.
+#[tokio::test]
+async fn h3_strips_connection_named_response_fields() {
+    let (upstream, _, _) = spawn_scripted_upstream(
+        b"HTTP/1.1 200 OK\r\nConnection: X-Internal\r\nX-Internal: secret\r\nContent-Length: 2\r\n\r\nok",
+    )
+    .await;
+    let server =
+        spawn_h3_from_pingclairfile(&format!(":443 {{\n reverse_proxy http://{upstream}\n}}"))
+            .await;
+
+    let response = h3_get(server, "/").await.unwrap();
+    assert_eq!(response.status, 200);
+    assert!(
+        !response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-internal")),
+        "the origin's connection-scoped field reached the H3 client: {:?}",
+        response.headers
+    );
 }
 
 /// 🚫 `Expect: 100-continue` does not reach the upstream over HTTP/3.

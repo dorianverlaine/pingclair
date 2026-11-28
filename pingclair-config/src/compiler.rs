@@ -1039,6 +1039,113 @@ fn validate_cache_ceiling_agrees(config: &PingclairConfig) -> CompileResult<()> 
     Ok(())
 }
 
+/// 🧭 Applies the global options that the Caddyfile adapter normally lowers
+/// into each site.
+///
+/// The DSL compiler writes `local_certs`, global `dns`/`acme_dns` and
+/// `tls_resolvers` into every relevant site before `validate_config` runs. A
+/// JSON document (including one posted to the Admin API) never passes through
+/// that lowering, so those options were accepted, serialized, and then read by
+/// nobody. Applying them here, in the shared compiler crate, is what makes the
+/// two loaders mean the same thing.
+///
+/// Idempotent: a DSL-produced document already has the per-site fields, and
+/// the branches below only fill absent ones or replace an automatic public
+/// policy with the local authority.
+pub fn normalize_global_options(config: &mut PingclairConfig) {
+    let local_certs = config.global.local_certs;
+    let acme_provider = config
+        .global
+        .acme_dns
+        .as_ref()
+        .and_then(|provider| provider.clone())
+        .or_else(|| config.global.dns.clone());
+    let resolvers = config.global.tls_resolvers.clone();
+    let auto_https_off = config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off;
+
+    for server in &mut config.servers {
+        if local_certs
+            && let Some(tls) = server.tls.as_mut()
+            && tls.auto
+            && !tls.internal
+            && tls.cert.is_none()
+            && tls.key.is_none()
+        {
+            // 🔐 Same effect as a site-level `tls internal`: default
+            // automation uses the persistent local authority instead of
+            // sending an internal name to a public CA.
+            tls.auto = false;
+            tls.internal = true;
+        }
+        // 🌐 `acme_dns` (and the provider it inherits from `dns`) switches
+        // automatic sites onto DNS-01. The provider is cloned because the
+        // same provider may be shared by several sites.
+        if !auto_https_off
+            && let Some(provider) = acme_provider.clone()
+            && let Some(tls) = server.tls.as_mut()
+            && tls.auto
+            && tls.dns_challenge.is_none()
+        {
+            tls.dns_challenge = Some(pingclair_core::config::DnsChallengeConfig {
+                provider: Some(provider),
+                resolvers: resolvers.clone(),
+                ..Default::default()
+            });
+        } else if !resolvers.is_empty()
+            && let Some(challenge) = server
+                .tls
+                .as_mut()
+                .and_then(|tls| tls.dns_challenge.as_mut())
+            && challenge.resolvers.is_empty()
+        {
+            challenge.resolvers = resolvers.clone();
+        }
+    }
+}
+
+/// 🚫 Refuses handlers this build can parse but cannot serve.
+///
+/// `acme_server` is deliberately accepted by `validate_config`: the Caddyfile
+/// adapter must translate and round-trip the document, and a unit test pins
+/// the "valid configuration, refused at startup" distinction. The Admin API
+/// is different — it reports a live mutation as successful — so it calls this
+/// check before publishing instead of answering 200 and failing only when a
+/// request or restart reaches the handler.
+pub fn refuse_unservable_handlers(config: &PingclairConfig) -> CompileResult<()> {
+    fn walk(handler: &HandlerConfig) -> bool {
+        match handler {
+            HandlerConfig::AcmeServer(_) => true,
+            HandlerConfig::Pipeline { handlers }
+            | HandlerConfig::FirstMatch { handlers }
+            | HandlerConfig::HandlePath { handlers, .. } => {
+                handlers.iter().any(|element| walk(&element.handler))
+            }
+            HandlerConfig::HandleErrors { errors } => errors.values().flatten().any(walk),
+            HandlerConfig::TryFiles { fallback, .. } => fallback.as_deref().is_some_and(walk),
+            HandlerConfig::Intercept { handlers } => {
+                handlers.iter().flat_map(|entry| &entry.handlers).any(walk)
+            }
+            _ => false,
+        }
+    }
+    for server in &config.servers {
+        if server.routes.iter().any(|route| walk(&route.handler))
+            || server
+                .error_routes
+                .iter()
+                .flat_map(|route| &route.handlers)
+                .any(|element| walk(&element.handler))
+        {
+            return Err(CompileError::InvalidRoute {
+                message: "handler `acme_server` is not implemented in this build; Pingclair \
+                          does not act as a certificate authority issuing to other clients"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
@@ -1110,6 +1217,17 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     let masked = |secret: &pingclair_core::config::SecretString| {
         secret.expose() == pingclair_core::config::SecretString::REDACTED
     };
+    if let Some(key) = config
+        .admin
+        .as_ref()
+        .and_then(|admin| admin.api_key.as_ref())
+        && key.expose().trim().is_empty()
+    {
+        return Err(CompileError::InvalidServer {
+            message: "admin api_key is empty; an empty key authenticates nothing meaningfully                       and is usually an unset environment variable. Set a real key or remove                       `api_key` to use the loopback-only default."
+                .to_string(),
+        });
+    }
     if config
         .admin
         .as_ref()
@@ -1259,6 +1377,94 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     validate_plaintext_listeners(&bound)?;
     crate::https_port::refuse_plaintext_on_https_port(&bound)?;
     crate::shared_ports::validate_shared_ports(&bound)?;
+    // 🚫 A `tls` block on a site that has no TLS listener is a promise the
+    // runtime cannot keep. The plaintext companion of a normal HTTPS site is a
+    // separate server config with no `tls` block, so this only rejects a site
+    // that wrote TLS options and then declared every one of its addresses
+    // plaintext (an `http://` address or `tls off`). In particular an
+    // `http://` site carrying `client_auth { mode require_and_verify }` used to
+    // start with "TLS: disabled" and serve the protected content in the clear.
+    for server in &config.servers {
+        let claims_client_auth = server
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_auth.as_ref())
+            .is_some();
+        if !claims_client_auth || config.global.http_port == config.global.https_port {
+            // ✋ When the two ports are equal, `https_port` validation owns the
+            // diagnostic; this check would otherwise describe the same
+            // configuration as "plaintext TLS block".
+            continue;
+        }
+        let addresses = server.listen_addresses(config.global.http_port, config.global.https_port);
+        // 📌 Reject only the explicit contradiction: every address is written
+        // `http://` or `tls off`. An address that is merely on the HTTP port
+        // (`listen :80` beside `tls auto`) is a different, permitted shape —
+        // port 80 stays plaintext for ACME while a sibling address speaks TLS.
+        let all_declared_plaintext = !addresses.is_empty()
+            && addresses.iter().all(|address| {
+                let normalized = pingclair_core::config::normalize_listen_addr(address);
+                server.plaintext_listen.iter().any(|declared| {
+                    pingclair_core::config::normalize_listen_addr(declared) == normalized
+                })
+            });
+        if !all_declared_plaintext {
+            continue;
+        }
+        let name = server
+            .name
+            .as_deref()
+            .or_else(|| server.names.first().map(String::as_str))
+            .unwrap_or("(unnamed site)");
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "server `{name}` declares a `tls` block but every listener it names is \
+                 plaintext (`http://` or `tls off`), so the TLS settings — including \
+                 `client_auth` — would never be enforced. Use an `https://` address or \
+                 remove the `tls` block."
+            ),
+        });
+    }
+
+    // 🚫 Two server objects with the same name and the same listeners used to
+    // be accepted by the JSON/Admin loader (the DSL semantic pass catches
+    // them). The runtime registers sites by name and the later object wins, so
+    // the first object's `basic_auth` or `access_control` simply disappeared.
+    // The signature is the same one the DSL uses: primary name plus normalized
+    // listener set.
+    {
+        use std::collections::HashMap as _HashMap;
+        let mut seen: _HashMap<(String, Option<String>, Vec<String>), String> = _HashMap::new();
+        for server in &config.servers {
+            let name = server
+                .name
+                .as_deref()
+                .or_else(|| server.names.first().map(String::as_str))
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let mut listens: Vec<String> = server
+                .listen
+                .iter()
+                .map(|address| pingclair_core::config::normalize_listen_addr(address))
+                .collect();
+            if listens.is_empty() {
+                listens =
+                    server.listen_addresses(config.global.http_port, config.global.https_port);
+            }
+            listens.sort();
+            let signature = (name.to_string(), server.bind.clone(), listens);
+            if seen.insert(signature, name.to_string()).is_some() {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "server `{name}` is declared more than once with the same listeners;                          the later document would silently replace the earlier one's routes                          and security policy"
+                    ),
+                });
+            }
+        }
+    }
+
     validate_cache_ceiling_agrees(config)?;
     validate_log_channels_exist(config)?;
 
@@ -1703,14 +1909,15 @@ fn reject_unimplemented_handler(handler: &HandlerConfig) -> CompileResult<()> {
             }
             Ok(())
         }
-        HandlerConfig::HandleErrors { errors } => {
-            for handlers in errors.values() {
-                for handler in handlers {
-                    reject_unimplemented_handler(handler)?;
-                }
-            }
-            Ok(())
-        }
+        // 🚫 The canonical `handle_errors` representation is
+        // `ServerConfig::error_routes`; the handler variant is JSON-only and
+        // all three transports skip it. Accepting it meant an Admin-loaded
+        // error policy did nothing while the load reported success.
+        HandlerConfig::HandleErrors { .. } => Err(CompileError::InvalidRoute {
+            message: "handler `handle_errors` is not implemented as a route handler; use the \
+                      site-level `error_routes` (the Caddyfile `handle_errors` block) instead"
+                .to_string(),
+        }),
         HandlerConfig::TryFiles { fallback, .. } => match fallback {
             Some(fallback) => reject_unimplemented_handler(fallback),
             None => Ok(()),
@@ -2022,16 +2229,47 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
             if let Some(source) = proxy.dynamic_upstream.as_deref() {
                 validate_dynamic_upstream(source)?;
             }
+            for replacement in &proxy.headers_up_replace {
+                validate_regex_pattern(&replacement.search_regexp, "header_up replacement")?;
+            }
 
             // ⏳ A zero TTL would admit entries that are stale on arrival, and an
             // unbounded one would pin a response past any plausible deployment.
             // Both are configuration mistakes rather than useful settings.
-            if let Some(cache) = &proxy.cache
-                && (cache.ttl_secs == 0 || cache.ttl_secs > 31_536_000)
-            {
-                return Err(CompileError::InvalidRoute {
-                    message: "cache ttl must be between 1 second and 365 days".to_string(),
-                });
+            if let Some(cache) = &proxy.cache {
+                if cache.ttl_secs == 0 || cache.ttl_secs > 31_536_000 {
+                    return Err(CompileError::InvalidRoute {
+                        message: "cache ttl must be between 1 second and 365 days".to_string(),
+                    });
+                }
+                // 🛡️ The cache key is the client's URL, computed before the
+                // proxy's request-dependent rewrite and `header_up` values are
+                // applied. If those can change the upstream resource, two
+                // clients asking for the same URL can receive each other's
+                // cached response — a tenant leak, not a cache miss. Refuse the
+                // combination until the key can express the resolved request.
+                // 📌 `header_up` is deliberately not refused here. A site
+                // variable such as `{http.vars.tenant}` is part of the site
+                // configuration the cache scope hashes, and the proxy test
+                // `cache_dynamic_upstream` depends on that remaining legal.
+                // The confirmed leak is the rewrite: it changes which upstream
+                // *path* is fetched while the key stays the client URL.
+                let request_dependent = proxy
+                    .rewrite_uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.contains('{'))
+                    || proxy.headers_up_replace.iter().any(|replacement| {
+                        replacement.search_regexp.contains('{') || replacement.replace.contains('{')
+                    });
+                if request_dependent {
+                    return Err(CompileError::InvalidRoute {
+                        message: "cache cannot be combined with a request-dependent \
+                                  `rewrite` on the same proxy: the cache key is the client \
+                                  URL and would conflate responses for different upstream \
+                                  resources"
+                            .to_string(),
+                    });
+                }
             }
 
             let retry = &proxy.retry;
@@ -2307,6 +2545,46 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 });
             }
         }
+        HandlerConfig::LogAppend(config) if config.early => {
+            return Err(CompileError::InvalidRoute {
+                message: "log_append `<` (early) is not implemented; the runtime resolves \
+                          every append after the handler chain"
+                    .to_string(),
+            });
+        }
+        HandlerConfig::Cors {
+            allowed_origins,
+            allow_credentials,
+            ..
+        } => {
+            // 🚫 An empty origin list used to mean "reflect any Origin". With
+            // `allow_credentials` that is a credentialed cross-origin read
+            // for every website; make the operator spell `*` deliberately and
+            // refuse the combination that cannot be made safe.
+            if allowed_origins.is_empty() {
+                return Err(CompileError::InvalidRoute {
+                    message: "cors must name at least one origin; an empty list would \
+                              reflect every Origin"
+                        .to_string(),
+                });
+            }
+            if *allow_credentials && allowed_origins.iter().any(|origin| origin == "*") {
+                return Err(CompileError::InvalidRoute {
+                    message: "cors cannot combine `*` with `allow_credentials`; name the \
+                              allowed origins explicitly"
+                        .to_string(),
+                });
+            }
+        }
+        HandlerConfig::Headers { replace, .. } | HandlerConfig::RequestHeaders { replace, .. } => {
+            for replacement in replace {
+                validate_regex_pattern(&replacement.search_regexp, "header replacement")?;
+            }
+        }
+        HandlerConfig::Rewrite {
+            regex: Some(pattern),
+            ..
+        } => validate_regex_pattern(pattern, "rewrite")?,
         HandlerConfig::TryFiles { files, .. } => {
             for candidate in files {
                 validate_try_files_candidate(candidate)?;
@@ -2481,6 +2759,18 @@ fn validate_matcher(matcher: &pingclair_core::config::Matcher) -> CompileResult<
             }
             Ok(())
         }
+        pingclair_core::config::Matcher::PathRegexp { pattern, .. }
+        | pingclair_core::config::Matcher::HeaderRegexp { pattern, .. } => {
+            validate_regex_pattern(pattern, "matcher")?;
+            Ok(())
+        }
+        pingclair_core::config::Matcher::Header { condition, .. }
+        | pingclair_core::config::Matcher::Query { condition, .. } => {
+            if let pingclair_core::config::MatcherCondition::Regex(pattern) = condition {
+                validate_regex_pattern(pattern, "matcher")?;
+            }
+            Ok(())
+        }
         pingclair_core::config::Matcher::And(left, right)
         | pingclair_core::config::Matcher::Or(left, right) => {
             validate_matcher(left)?;
@@ -2492,6 +2782,20 @@ fn validate_matcher(matcher: &pingclair_core::config::Matcher) -> CompileResult<
         pingclair_core::config::Matcher::Not(inner) => validate_matcher(inner),
         _ => Ok(()),
     }
+}
+
+/// 🧪 Refuses a regular expression the runtime would silently fail to compile.
+///
+/// A bad pattern in the DSL adapter is rejected there, but a hand-written
+/// JSON document (and therefore the Admin API) reached
+/// `CompiledMatcher::collect_regexes`, which skips `Err` and leaves the node
+/// permanently non-matching. A guard that never matches is an open door, so
+/// the shared validator checks every pattern, not just the adapter.
+fn validate_regex_pattern(pattern: &str, context: &str) -> CompileResult<()> {
+    regex::Regex::new(pattern).map_err(|error| CompileError::InvalidRoute {
+        message: format!("{context} regular expression `{pattern}` is invalid: {error}"),
+    })?;
+    Ok(())
 }
 
 /// 🛡️ Rejects a `vars` matcher key that names a placeholder nothing resolves.
@@ -2580,7 +2884,26 @@ fn validate_vars_matcher_key(key: &str) -> CompileResult<()> {
 /// the one `HidePolicy::new` makes in pingclair-static.
 fn validate_hide_pattern(pattern: &str) -> CompileResult<()> {
     let is_prefix = pattern.contains('/') || pattern.contains(std::path::MAIN_SEPARATOR);
-    if is_prefix || pingclair_core::server::ComponentGlob::new(pattern).is_some() {
+    if is_prefix {
+        // 🚫 A prefix is joined onto the document root and compared with
+        // `Path::starts_with`, which never contains `..`: `hide
+        // sub/../private` was accepted and hid nothing. Reject the component
+        // rather than normalise it silently, so the operator sees the mistake.
+        if pattern
+            .split(['/', std::path::MAIN_SEPARATOR])
+            .any(|component| component == "..")
+        {
+            return Err(CompileError::InvalidRoute {
+                message: format!(
+                    "file_server hide pattern `{pattern}` contains a `..` component; \
+                     hide prefixes are resolved against the document root and a `..` \
+                     would never match, so write the resolved path instead"
+                ),
+            });
+        }
+        return Ok(());
+    }
+    if pingclair_core::server::ComponentGlob::new(pattern).is_some() {
         return Ok(());
     }
     Err(CompileError::InvalidRoute {
@@ -4766,7 +5089,7 @@ mod fail_closed_handler_tests {
         // 📜 `trust_pool` replaced the flat spellings; accepting both would
         // leave no way to tell which one is in force.
         let both = validate_config(&config_with_client_auth(ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::System),
             trusted_ca_cert_files: vec!["/etc/ca.pem".to_string()],
             ..Default::default()
@@ -4786,7 +5109,7 @@ mod fail_closed_handler_tests {
         }
         assert!(
             validate_config(&config_with_client_auth(ClientAuthConfig {
-                mode: ClientAuthMode::RequireAndVerify,
+                mode: Some(ClientAuthMode::RequireAndVerify),
                 trust_pool: Some(deep),
                 ..Default::default()
             }))
@@ -4797,7 +5120,7 @@ mod fail_closed_handler_tests {
         // 🎯 The mirror case, so neither rule can degrade into "client_auth is
         // an error".
         validate_config(&config_with_client_auth(ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::File {
                 pem_files: vec!["/etc/ca.pem".to_string()],
             }),
@@ -4867,12 +5190,6 @@ mod fail_closed_handler_tests {
                 },
             ),
             (
-                "handle_errors",
-                HandlerConfig::HandleErrors {
-                    errors: [(404u16, vec![plugin()])].into_iter().collect(),
-                },
-            ),
-            (
                 "two containers deep",
                 HandlerConfig::FirstMatch {
                     handlers: vec![CoreHandlerElement::plain(HandlerConfig::Pipeline {
@@ -4925,9 +5242,6 @@ mod fail_closed_handler_tests {
                 files: vec!["{path}".to_string()],
                 root: None,
                 fallback: Some(Box::new(harmless())),
-            },
-            HandlerConfig::HandleErrors {
-                errors: [(404u16, vec![harmless()])].into_iter().collect(),
             },
         ];
         for handler in allowed {

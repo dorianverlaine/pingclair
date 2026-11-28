@@ -14,7 +14,6 @@ tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 http.workspace = true
 bytes.workspace = true
-arc-swap.workspace = true
 mime_guess.workspace = true
 httpdate = "1.0"
 # 🔗 Link targets in a browse listing are percent-encoded, which is what stops a

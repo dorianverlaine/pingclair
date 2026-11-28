@@ -75,6 +75,20 @@ class OrderingTests(unittest.TestCase):
         self.assertEqual(versions.latest_version(tags), "0.2.0-rc.3")
         self.assertIsNone(versions.latest_version([]))
 
+    def test_latest_version_is_the_semver_maximum_not_the_last_input(self) -> None:
+        # 🔁 A rebuilt prerelease can be published after a higher one, so the
+        # order GitHub returns is not release order. `install.sh`'s fallback
+        # and the R2 channel pointers apply the same rule: the highest version
+        # wins, regardless of where it sits in the list.
+        tags = [
+            "v0.4.0-rc.1\n",
+            "v0.3.0-beta.1\n",
+            "v0.4.0-alpha.2\n",
+            "v0.4.0-alpha.10\n",
+            "v0.3.0\n",
+        ]
+        self.assertEqual(versions.latest_version(tags), "0.4.0-rc.1")
+
 
 class CommandLineTests(unittest.TestCase):
     def run_main(self, *argv: str) -> tuple[int, str]:

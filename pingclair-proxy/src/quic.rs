@@ -399,15 +399,25 @@ pub(crate) fn covered_by(patterns: &HashSet<String>, servername: &str) -> bool {
     })
 }
 
-/// 🃏 Whether `servername` sits under `suffix`, one or more labels deep.
+/// 🃏 Whether `servername` has exactly one label under `suffix`.
+///
+/// RFC 6125 §6.4.3 and Caddy's `*.example.com` both mean one label:
+/// `a.example.com` matches, `a.b.example.com` does not. The previous
+/// one-or-more rule made the certificate table answer for names the router
+/// treats as a different site, and made the `Alt-Svc` exclusion apply too
+/// broadly.
 ///
 /// 🏎️ Checked in place rather than by building `.{suffix}` with `format!`:
 /// this runs once per wildcard per handshake, including the handshakes that
 /// match nothing, which is exactly the traffic a stranger can generate.
 fn covers_suffix(servername: &str, suffix: &str) -> bool {
-    servername
-        .strip_suffix(suffix)
-        .is_some_and(|rest| rest.ends_with('.'))
+    let Some(prefix) = servername.strip_suffix(suffix) else {
+        return false;
+    };
+    let Some(label) = prefix.strip_suffix('.') else {
+        return false;
+    };
+    !label.is_empty() && !label.contains('.')
 }
 
 /// 🔌 Binds an HTTP/3 UDP socket synchronously, ready for [`QuicServer::with_socket`].
@@ -1174,13 +1184,14 @@ struct H3App {
     streams: HashMap<u64, StreamState>,
     resp_tx: RespSender,
     resp_rx: mpsc::Receiver<RespEvent>,
-    /// 🧮 The channel head that did not fit its stream's body cap.
+    /// 🧮 Events that did not fit their stream's body cap.
     ///
-    /// Only this single event may be held back: everything behind it stays
-    /// in the bounded `resp_rx`, whose capacity is the real backpressure —
-    /// a handler whose stream is over [`BODY_QUEUE_CAP`] blocks on send
-    /// instead of letting the worker buffer the whole body out of order.
-    deferred: Option<RespEvent>,
+    /// Events for different streams are independent, so one blocked stream
+    /// must not stop a sibling from making progress. The queue keeps arrival
+    /// order and [`Self::take_appliable_event`] only releases the first
+    /// deferred event for a stream; everything else stays in the bounded
+    /// `resp_rx`, whose capacity is the real backpressure.
+    deferred: std::collections::VecDeque<RespEvent>,
     /// 🌊 Events applied since the last flush still need a write pass.
     response_write_pending: bool,
     body_notify: Arc<Notify>,
@@ -1342,22 +1353,19 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
                 None => std::future::pending::<()>().await,
             }
         };
-        if self.deferred.is_some() {
-            tokio::select! {
-                _ = crate::drain::closing(), if watch_close => self.close_woken = true,
-                _ = header_expiry => {}
-            }
-            return Ok(());
-        }
         tokio::select! {
             event = self.resp_rx.recv() => {
                 // 🧯 The sender is held by this app, so the channel outlives
                 // every handler; `None` cannot mean "no more work".
                 if let Some(event) = event {
-                    if Self::event_fits(&self.streams, &event) {
+                    let blocked = self
+                        .deferred
+                        .iter()
+                        .any(|deferred| deferred.stream_id == event.stream_id);
+                    if !blocked && Self::event_fits(&self.streams, &event) {
                         self.apply_resp_event(event);
                     } else {
-                        self.deferred = Some(event);
+                        self.deferred.push_back(event);
                     }
                 }
             }
@@ -1779,7 +1787,7 @@ impl QuicServer {
                 streams: HashMap::with_capacity(32),
                 resp_tx,
                 resp_rx,
-                deferred: None,
+                deferred: std::collections::VecDeque::new(),
                 response_write_pending: false,
                 body_notify: Arc::new(Notify::new()),
                 _slot: ConnectionSlot(Arc::clone(&live_connections)),
@@ -2158,6 +2166,13 @@ impl H3App {
             }
         }
 
+        // 🛡️ Refuse a traversal spelled in escapes before normalization can
+        // move it outside the route that owns it; see the H1/H2 counterpart.
+        if crate::http_policy::contains_encoded_traversal(&req.path) {
+            self.queue_simple_response(qconn, stream_id, 404, "Not Found", head_request);
+            return;
+        }
+
         // 🧭 Same resolution as H1/H2, from the same function, so the two
         // transports cannot drift on which resource a path names.
         let mut req = req;
@@ -2419,11 +2434,11 @@ impl H3App {
 
     /// 🧮 Applies handler events up to each stream's body cap.
     ///
-    /// Events stay FIFO: the loop stops at the first event whose stream is
-    /// over [`BODY_QUEUE_CAP`] (that event becomes `deferred` and everything
-    /// behind it stays in the bounded channel), so a later event never
-    /// overtakes an earlier one. Returns whether anything was applied, which
-    /// the caller uses to avoid sleeping while work is still possible.
+    /// Events stay FIFO per stream: a blocked event is parked, and a later
+    /// event of the same stream cannot overtake it. Events for other streams
+    /// keep flowing, so one slow reader cannot stall the whole connection.
+    /// Returns whether anything was applied, which the caller uses to avoid
+    /// sleeping while work is still possible.
     fn apply_available_events(&mut self) -> bool {
         let mut applied = false;
         while let Some(event) = self.take_appliable_event() {
@@ -2435,25 +2450,42 @@ impl H3App {
 
     /// 🧮 Returns the next response event that can be applied right now.
     ///
-    /// The deferred slot is consulted first; when it is empty, exactly one
-    /// event is pulled from the channel and either returned or parked in the
-    /// slot. Later events stay in the channel, so the channel's bounded
-    /// capacity (not an unbounded worker buffer) applies backpressure.
+    /// Deferred events are checked first; then the channel is drained until
+    /// an event fits, parking the blocked ones. Parking is bounded by the
+    /// channel capacity, so the bounded channel remains the backpressure.
     fn take_appliable_event(&mut self) -> Option<RespEvent> {
-        if let Some(event) = self.deferred.take() {
-            if Self::event_fits(&self.streams, &event) {
+        // 🌊 A blocked stream does not own the connection. Release the first
+        // event of any stream that has room; a later event of the same stream
+        // must wait behind its earlier one, which is why only the first
+        // deferred event per stream is eligible.
+        let mut index = 0;
+        while index < self.deferred.len() {
+            let stream_id = self.deferred[index].stream_id;
+            let first_for_stream = !self
+                .deferred
+                .iter()
+                .take(index)
+                .any(|event| event.stream_id == stream_id);
+            if first_for_stream && Self::event_fits(&self.streams, &self.deferred[index]) {
+                return self.deferred.remove(index);
+            }
+            index += 1;
+        }
+
+        // Pull until an event can run, parking every blocked one. This is
+        // bounded by the channel capacity; the caller retries when a flush
+        // frees room.
+        while let Ok(event) = self.resp_rx.try_recv() {
+            let blocked = self
+                .deferred
+                .iter()
+                .any(|deferred| deferred.stream_id == event.stream_id);
+            if !blocked && Self::event_fits(&self.streams, &event) {
                 return Some(event);
             }
-            self.deferred = Some(event);
-            return None;
+            self.deferred.push_back(event);
         }
-        let event = self.resp_rx.try_recv().ok()?;
-        if Self::event_fits(&self.streams, &event) {
-            Some(event)
-        } else {
-            self.deferred = Some(event);
-            None
-        }
+        None
     }
 
     /// 🧮 Whether a response event fits its stream's body-queue cap.
@@ -3869,6 +3901,10 @@ async fn handle_request(
     let request_started = Instant::now();
     let resp_tx = ResponseSink::new(resp_tx, request_started);
     let remote_ip = crate::server::canonical_client_ip(remote_addr.ip());
+    // 🧭 The verified client identity is resolved inside the route handler
+    // (where the header map exists); the access-log path below needs the same
+    // answer rather than the raw QUIC peer.
+    let mut verified_client_ip = remote_ip;
     let request_id = resolve_request_id(
         req.headers
             .iter()
@@ -3889,6 +3925,7 @@ async fn handle_request(
             remote_ip,
             remote_addr.port(),
             stream_id,
+            &mut verified_client_ip,
             &mut body_rx,
             &resp_tx,
             &body_notify,
@@ -3953,6 +3990,13 @@ async fn handle_request(
         None => Some("client cancelled the request"),
     };
 
+    record_h3_request_metrics(
+        &req,
+        &resp_tx,
+        request_started,
+        matches!(&result, Some(Err(_))),
+    );
+
     if let Some(state) = error_state.as_ref() {
         let log_header = http::Method::from_bytes(req.method.as_bytes())
             .ok()
@@ -3961,7 +4005,7 @@ async fn handle_request(
             state,
             &req,
             &request_id,
-            remote_ip,
+            verified_client_ip,
             matched_route,
             &resp_tx,
             request_started,
@@ -3969,6 +4013,51 @@ async fn handle_request(
             &request_vars,
             log_header.as_ref(),
         );
+    }
+}
+
+/// 📊 Records the same request family H1/H2 records.
+///
+/// The H3 path used to log an access record but leave Prometheus unaware of
+/// the request, so a deployment serving mostly H3 showed almost no request
+/// rate, latency or error series. The labels and host policy are the shared
+/// ones; only the collection point differs.
+fn record_h3_request_metrics(
+    req: &H3Request,
+    sink: &ResponseSink,
+    request_started: Instant,
+    errored: bool,
+) {
+    if !crate::metrics::enabled() {
+        return;
+    }
+    let (status, bytes, _) = sink.observed();
+    let status = status.to_string();
+    let capped_host = crate::metrics::host_label(authority_host(&req.authority));
+    let labels = [req.method.as_str(), status.as_str(), capped_host.as_ref()];
+    crate::metrics::REQUESTS_TOTAL
+        .with_label_values(&labels)
+        .inc();
+    crate::metrics::REQUEST_DURATION_SECONDS
+        .with_label_values(&labels)
+        .observe(request_started.elapsed().as_secs_f64());
+    crate::metrics::RESPONSE_SIZE_BYTES
+        .with_label_values(&labels)
+        .observe(bytes as f64);
+    let request_size = req
+        .headers
+        .iter()
+        .find(|(name, _)| *name == http::header::CONTENT_LENGTH)
+        .and_then(|(_, value)| value.to_str().ok())
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    crate::metrics::REQUEST_SIZE_BYTES
+        .with_label_values(&labels)
+        .observe(request_size);
+    if errored {
+        crate::metrics::REQUEST_ERRORS_TOTAL
+            .with_label_values(&[req.method.as_str(), capped_host.as_ref()])
+            .inc();
     }
 }
 
@@ -3984,7 +4073,7 @@ fn write_h3_access_log(
     state: &ProxyState,
     req: &H3Request,
     request_id: &str,
-    remote_ip: IpAddr,
+    client_ip: IpAddr,
     matched_route: Option<usize>,
     sink: &ResponseSink,
     request_started: Instant,
@@ -4017,7 +4106,7 @@ fn write_h3_access_log(
     };
     let redacted_referer = pingclair_runtime::redaction::redact_referer(header("referer"));
     let mut extra = Vec::new();
-    let verified_ip = remote_ip.to_string();
+    let verified_ip = client_ip.to_string();
     for append in request_vars.log_appends() {
         let value = if append.value.starts_with('{')
             && append.value.ends_with('}')
@@ -4063,7 +4152,7 @@ fn write_h3_access_log(
         // every fast response to `0` (#160).
         duration_ms: request_started.elapsed().as_secs_f64() * 1000.0,
         ttfb_ms,
-        client_ip: remote_ip,
+        client_ip,
         route,
         // 🧭 The upstream a request reached is not published out of the H3
         // handler yet, so this field is absent rather than wrong.
@@ -4119,6 +4208,7 @@ async fn handle_request_inner(
     peer_ip: IpAddr,
     peer_port: u16,
     stream_id: u64,
+    verified_client_ip_out: &mut IpAddr,
     body_rx: &mut mpsc::Receiver<Bytes>,
     resp_tx: &ResponseSink,
     body_notify: &Arc<Notify>,
@@ -4141,6 +4231,7 @@ async fn handle_request_inner(
     // 🛡️ QUIC uses the same trusted-proxy identity policy as H1 and H2.
     let peer_address = peer_ip;
     let verified_client_ip = proxy.verified_client_ip(peer_address, &header.headers);
+    *verified_client_ip_out = verified_client_ip;
     let verified_client_ip_text = verified_client_ip.to_string();
     // 🌐 QUIC has no PROXY-protocol ingress, so the connection's peer is
     // always the `remote_ip` address.
@@ -4473,6 +4564,7 @@ async fn handle_request_inner(
     // thing happen here for free — the body channel fills, the event loop stops
     // draining quiche, and the peer is pushed back on.
     let mut replacement_rx = None;
+    let mut replacement_len = None;
     if let Some(template) = body_plan.set_template.as_deref() {
         let resolved = resolve_caddy_placeholders(
             template,
@@ -4481,6 +4573,12 @@ async fn handle_request_inner(
             "https",
             request_vars,
         );
+        // 🧾 The replacement body is what reaches the upstream, so its length
+        // is the upstream `Content-Length`. The original request header still
+        // names the client's body; using that number here made H3 truncate the
+        // replacement at the client's length, then reset the stream on the
+        // resulting mismatch.
+        replacement_len = Some(resolved.len() as u64);
         let (tx, rx) = mpsc::channel::<Bytes>(1);
         // 🔔 Capacity 1 holds exactly the one chunk, so this cannot block, and
         // dropping `tx` at the end of this scope closes the stream after it.
@@ -5054,6 +5152,7 @@ async fn handle_request_inner(
                         response_policy,
                         body_limit,
                         body_timeout_ms,
+                        replacement_len,
                         stream_id,
                         body_rx,
                         resp_tx,
@@ -5079,6 +5178,7 @@ async fn handle_request_inner(
                         response_policy,
                         body_limit,
                         body_timeout_ms,
+                        replacement_len,
                         stream_id,
                         body_rx,
                         resp_tx,
@@ -5482,6 +5582,7 @@ async fn fastcgi_upstream(
     response_policy: &ResponseHeaderPolicy,
     body_limit: u64,
     body_timeout_ms: Option<u64>,
+    replacement_len: Option<u64>,
     stream_id: u64,
     body_rx: &mut mpsc::Receiver<Bytes>,
     resp_tx: &ResponseSink,
@@ -5491,12 +5592,18 @@ async fn fastcgi_upstream(
     standalone_response_handlers: Option<&[pingclair_core::config::ResponseHandlerConfig]>,
 ) -> Result<(), HandlerError> {
     let method = request_header.method.as_str().to_ascii_uppercase();
-    let bodyless = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    let content_length = request_header
-        .headers
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
+    // 🧾 A configured replacement is a body even when the client's method
+    // normally carries none; refusing to send it while declaring its length
+    // would leave PHP-FPM waiting for bytes that never arrive.
+    let bodyless =
+        replacement_len.is_none() && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    let content_length = replacement_len.or_else(|| {
+        request_header
+            .headers
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+    });
     // 🧾 PHP-FPM reads exactly `CONTENT_LENGTH` bytes from STDIN, so the number
     // has to exist before the exchange opens. A client that declared one has
     // given it to us; an H3 body only supplies bytes, so it is read and
@@ -5982,6 +6089,7 @@ async fn reverse_proxy_upstream(
     response_policy: &ResponseHeaderPolicy,
     body_limit: u64,
     body_timeout_ms: Option<u64>,
+    replacement_len: Option<u64>,
     stream_id: u64,
     body_rx: &mut mpsc::Receiver<Bytes>,
     resp_tx: &ResponseSink,
@@ -6027,12 +6135,13 @@ async fn reverse_proxy_upstream(
     // as the handler chain left it.
     let method = client_header.method.clone();
     // 📦 Preserves a trusted content length while selecting framing for the upstream protocol.
-    let client_content_length: Option<u64> = req
-        .headers
-        .iter()
-        .find(|(name, _)| *name == http::header::CONTENT_LENGTH)
-        .and_then(|(_, value)| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
+    let client_content_length: Option<u64> = replacement_len.or_else(|| {
+        req.headers
+            .iter()
+            .find(|(name, _)| *name == http::header::CONTENT_LENGTH)
+            .and_then(|(_, value)| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+    });
     let retry_policy = proxy_config
         .as_ref()
         .map(|config| config.retry.clone())
@@ -6733,6 +6842,7 @@ async fn reverse_proxy_upstream(
             response_policy,
             body_limit,
             body_timeout_ms,
+            None,
             stream_id,
             body_rx,
             resp_tx,
@@ -6940,6 +7050,11 @@ async fn reverse_proxy_upstream(
                 b":status",
                 effective_status.to_string().as_bytes(),
             ));
+            // 🚫 RFC 9110 §7.6.1: a field named by the origin's own
+            // `Connection` is scoped to that hop and must not be forwarded.
+            // H1/H2 and the H3 FastCGI bridge already remove them; the H3
+            // reverse-proxy path used to forward the name and its value.
+            let connection_named = crate::http_policy::connection_named_fields(&resp.headers);
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
                 if matches!(
@@ -6950,9 +7065,12 @@ async fn reverse_proxy_upstream(
                         | "te"
                         | "trailer"
                         | "upgrade"
-                ) || intercept_remove
+                ) || connection_named
                     .iter()
-                    .any(|removed| removed.eq_ignore_ascii_case(lower))
+                    .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+                    || intercept_remove
+                        .iter()
+                        .any(|removed| removed.eq_ignore_ascii_case(lower))
                 {
                     continue;
                 }
@@ -8817,6 +8935,7 @@ mod tests {
             &ResponseHeaderPolicy::default(),
             0,
             None,
+            None,
             0,
             &mut body_rx,
             &resp_tx,
@@ -8942,6 +9061,7 @@ mod tests {
             &response_policy,
             0,
             None,
+            None,
             0,
             &mut body_rx,
             &resp_tx,
@@ -9061,6 +9181,7 @@ mod tests {
             &ResponseHeaderPolicy::default(),
             0,
             None,
+            None,
             0,
             &mut body_rx,
             &resp_tx,
@@ -9151,6 +9272,7 @@ mod tests {
             &ResponseHeaderPolicy::default(),
             0,
             None,
+            None,
             0,
             &mut body_rx,
             &resp_tx,
@@ -9182,6 +9304,7 @@ mod tests {
             "circuit-request-id",
             &ResponseHeaderPolicy::default(),
             0,
+            None,
             None,
             4,
             &mut body_rx,
@@ -9279,6 +9402,7 @@ mod tests {
             "test-request-id",
             &ResponseHeaderPolicy::default(),
             0,
+            None,
             None,
             0,
             &mut body_rx,

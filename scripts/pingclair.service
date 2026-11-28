@@ -71,7 +71,23 @@ LimitNPROC=512
 
 # Hardening
 ProtectSystem=full
+# 🏠 Configuration, logs, the web root, and the certificate store all live
+# under /etc and /var, so the service has no reason to see /home or /root.
+ProtectHome=true
 PrivateTmp=true
+# 🧰 A network server needs sockets, not raw devices, writable kernel
+# tunables, or the cgroup tree; the private /dev keeps /dev/urandom usable.
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# 🌐 QUIC's UDP sockets and the admin API's loopback listener use
+# AF_INET/AF_INET6. AF_UNIX stays because systemd's readiness notification
+# and Unix-socket upstreams use it; dropping it turns `Type=notify` into a
+# start timeout rather than a visible failure.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# 🔐 Files the server creates — account keys, certificates, logs — stay
+# private to the service account unless an operator widens them on purpose.
+UMask=0077
 NoNewPrivileges=true
 
 [Install]

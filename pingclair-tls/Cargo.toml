@@ -48,10 +48,10 @@ parking_lot = "0.12"
 # 🗺️ The challenge policy is published once and read by every issuance.
 arc-swap.workspace = true
 
-# Testing
-tempfile = "3"
-
 [dev-dependencies]
+# 🧪 Test-only: every use is inside a `#[cfg(test)]` module, so this must not
+# compile into the release binary's dependency graph.
+tempfile = "3"
 # 🧪 Captures what the store logs, for tests about warnings it must not emit.
 tracing-subscriber.workspace = true
 

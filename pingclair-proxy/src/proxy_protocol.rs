@@ -139,9 +139,13 @@ pub async fn run_ingress(
     let admission = max_connections.map(|limit| Arc::new(Semaphore::new(limit)));
     loop {
         let (stream, transport_peer) = listener.accept().await?;
+        // 🛡️ The same mapped-IPv4 normalization as the connection filter: a
+        // dual-stack PROXY ingress reports an IPv4 proxy as `::ffff:…`, which
+        // an IPv4 `trusted_proxies` entry does not contain.
+        let transport_ip = crate::server::canonical_client_ip(transport_peer.ip());
         if !trusted_proxies
             .iter()
-            .any(|network| network.contains(&transport_peer.ip()))
+            .any(|network| network.contains(&transport_ip))
         {
             // 🚫 Dropped before a permit is taken: an untrusted flood must not
             // be able to exhaust the budget meant for real downstream traffic.
@@ -205,9 +209,10 @@ async fn handle_connection(
     )
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "PROXY protocol header timed out"))??;
+    let client_ip = crate::server::canonical_client_ip(client.ip());
     if blocked_clients
         .iter()
-        .any(|network| network.contains(&client.ip()))
+        .any(|network| network.contains(&client_ip))
     {
         return Err(Error::new(
             ErrorKind::PermissionDenied,

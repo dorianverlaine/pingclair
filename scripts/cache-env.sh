@@ -32,6 +32,60 @@ EOF
   exit 1
 fi
 
+# 🔐 Check the credential file's owner and mode before sourcing it. The file
+# holds a bucket-scoped R2 token, and that scope is the whole bucket: an
+# account that can read this file can read the shared cache, and one that can
+# write it can poison what every builder downloads. Sourcing also executes the
+# file, so a file another account can replace is code execution, not just a
+# leaked key.
+#
+# 📌 `stat` is not one interface: GNU coreutils uses `-c`, while BSD and macOS
+# use `-f`. The first form that works supplies owner and mode as "UID MODE".
+cache_env_metadata="$(
+  stat -c '%u %a' "$cache_env_file" 2>/dev/null \
+    || stat -f '%u %Lp' "$cache_env_file" 2>/dev/null \
+    || true
+)"
+cache_env_owner="${cache_env_metadata%% *}"
+cache_env_mode="${cache_env_metadata##* }"
+if [[ -z "$cache_env_metadata" || -z "$cache_env_owner" || -z "$cache_env_mode" ]]; then
+  echo "🚫 Could not read the owner and mode of $cache_env_file" >&2
+  exit 1
+fi
+if [[ ! "$cache_env_mode" =~ ^[0-7]{3,4}$ ]]; then
+  echo "🚫 Unrecognised mode '$cache_env_mode' on $cache_env_file" >&2
+  exit 1
+fi
+if [[ "$cache_env_owner" != "$(id -u)" ]]; then
+  cat >&2 <<EOF
+🚫 Refusing to source $cache_env_file
+
+   It is owned by UID $cache_env_owner, but this shell runs as UID $(id -u).
+   A bucket-scoped token is only as private as the file holding it: an owner
+   that is not you can read the shared cache, and can rewrite this file before
+   the next build sources it.
+
+   Fix it with:
+     sudo chown "$(id -u)" "$cache_env_file" && chmod 600 "$cache_env_file"
+EOF
+  exit 1
+fi
+cache_env_mode_value=$((8#$cache_env_mode))
+if (( (cache_env_mode_value & 0600) != cache_env_mode_value \
+      || (cache_env_mode_value & 0400) == 0 )); then
+  cat >&2 <<EOF
+🚫 Refusing to source $cache_env_file: its mode is $cache_env_mode, not 600 or stricter.
+
+   The file carries a bucket-scoped R2 token. A group- or world-readable copy
+   lets any local process read the cache, and a group- or world-writable one
+   lets it poison what every builder downloads.
+
+   Fix it with:
+     chmod 600 "$cache_env_file"
+EOF
+  exit 1
+fi
+
 # shellcheck source=/dev/null
 source "$cache_env_file"
 

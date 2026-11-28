@@ -116,6 +116,10 @@ impl Default for PropagationPolicy {
 pub struct Dns01Handler {
     provider: Arc<dyn DnsProvider>,
     policy: PropagationPolicy,
+    /// 🌐 Full record name to write instead of `_acme-challenge.<domain>`,
+    /// from Caddy's `dns_challenge_override_domain`. This is the CNAME target,
+    /// so the `_acme-challenge` label is not prepended again.
+    override_domain: Option<String>,
     /// 🎫 Records this handler published, so cleanup can find them.
     ///
     /// 🔑 Keyed by record name *and* value. The name alone cannot tell the
@@ -131,8 +135,25 @@ impl Dns01Handler {
         Self {
             provider,
             policy,
+            override_domain: None,
             deployed: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 🌐 Uses the configured full record name instead of the primary domain.
+    ///
+    /// The value is the CNAME target, not a zone: Caddy's documentation says
+    /// the `_acme-challenge` label is not prepended. A trailing absolute-name
+    /// dot is removed because providers expect the relative FQDN.
+    pub fn with_override_domain(mut self, override_domain: Option<String>) -> Self {
+        self.override_domain =
+            override_domain.map(|name| name.trim_end_matches('.').trim().to_string());
+        self
+    }
+
+    /// 🏷️ The record name this handler writes for `domain`.
+    fn record_name(&self, domain: &str) -> String {
+        record_name_for(domain, self.override_domain.as_deref())
     }
 
     /// 🏷️ The record name a challenge for `domain` is written to.
@@ -156,7 +177,7 @@ impl ChallengeHandler for Dns01Handler {
             )));
         }
 
-        let name = Self::challenge_name(&challenge.domain);
+        let name = self.record_name(&challenge.domain);
         let handle = self
             .provider
             .upsert_txt(&name, &challenge.key_authorization, self.policy.ttl_secs)
@@ -195,7 +216,7 @@ impl ChallengeHandler for Dns01Handler {
     }
 
     async fn cleanup(&self, challenge: &ChallengeResponse) -> Result<(), AcmeError> {
-        let name = Self::challenge_name(&challenge.domain);
+        let name = self.record_name(&challenge.domain);
         let key = (name, challenge.key_authorization.clone());
         // 🔒 Cloned out so the guard is dropped before the await below.
         let Some(handle) = self.deployed.lock().get(&key).cloned() else {
@@ -211,6 +232,16 @@ impl ChallengeHandler for Dns01Handler {
         let (name, _) = key;
         tracing::info!("🧹 Removed the DNS-01 record for {}", name);
         Ok(())
+    }
+}
+
+/// 🏷️ The record name for a challenge, with Caddy's override rule.
+///
+/// Kept as a free function so the rule is testable without a live provider.
+fn record_name_for(domain: &str, override_domain: Option<&str>) -> String {
+    match override_domain {
+        Some(name) => name.trim_end_matches('.').trim().to_string(),
+        None => Dns01Handler::challenge_name(domain),
     }
 }
 
@@ -337,6 +368,21 @@ mod tests {
     /// 🏷️ A wildcard proves control of its parent, so both names have to reach
     /// the same record — writing `_acme-challenge.*.example.com` would be a
     /// name no zone can hold.
+    #[test]
+    fn an_override_domain_is_the_full_record_name() {
+        assert_eq!(
+            record_name_for(
+                "example.com",
+                Some("_acme-challenge.example.com.delegate.test.")
+            ),
+            "_acme-challenge.example.com.delegate.test"
+        );
+        assert_eq!(
+            record_name_for("*.example.com", None),
+            "_acme-challenge.example.com"
+        );
+    }
+
     #[test]
     fn a_wildcard_and_its_parent_share_one_record_name() {
         assert_eq!(

@@ -29,6 +29,24 @@ RUN apt-retry ca-certificates \
 
 COPY --from=builder /cache/cargo-target/release/pingclair /usr/local/bin/pingclair
 
+# 🔐 Run the server as a dedicated non-root account. The data directories are
+# created here and chowned before the account is switched to, because a volume
+# is initialised from the image's directory the first time it is used: creating
+# the directory at runtime instead would make `/var/lib/pingclair` root-owned
+# and the service unable to write its certificate store or web root.
+#
+# 📌 An existing named volume created by an earlier root-running image keeps
+# its old ownership. Re-create it, or `chown -R pingclair:pingclair` on the
+# mount, when upgrading such a deployment; the image cannot repair a volume it
+# does not own at build time.
+RUN groupadd --system pingclair \
+    && useradd --system --gid pingclair --home-dir /var/lib/pingclair \
+        --shell /bin/false pingclair \
+    && install -d -o pingclair -g pingclair -m 0755 /var/lib/pingclair \
+    && install -d -o pingclair -g pingclair -m 0700 \
+        /var/lib/pingclair/.local/share/pingclair \
+    && install -d -m 0755 /etc/pingclair
+
 # 📂 Same convention as caddy's official image: bake a stable data path into
 # the image so the store lands on the declared volume and survives container
 # recreation. Without this, HOME=/root sends it to the container's writable
@@ -37,13 +55,23 @@ COPY --from=builder /cache/cargo-target/release/pingclair /usr/local/bin/pingcla
 # 🧭 The path is the one a package install resolves too — the data directory
 # under the service user's home — so a container and a host keep their state in
 # the same place even though only the container needs it spelled out. The
-# declared volume is `/var/lib/pingclair`, which contains it.
-ENV PINGCLAIR_TLS_STORE=/var/lib/pingclair/.local/share/pingclair
+# declared volume is `/var/lib/pingclair`, which contains it. `HOME` is spelled
+# out as well because the account is not root: anything that falls back to the
+# environment must land on a directory `pingclair` owns, not `/root`.
+ENV PINGCLAIR_TLS_STORE=/var/lib/pingclair/.local/share/pingclair \
+    HOME=/var/lib/pingclair
 
 WORKDIR /var/lib/pingclair
 VOLUME ["/etc/pingclair", "/var/lib/pingclair"]
 
+# 🌐 Ports 80 and 443 stay exposed. Docker sets
+# `net.ipv4.ip_unprivileged_port_start=0` in the container's network namespace,
+# so `pingclair` can bind them without CAP_NET_BIND_SERVICE. On a runtime that
+# changes that sysctl, remap the published port or grant the capability rather
+# than running the server as root.
 EXPOSE 80 443
+
+USER pingclair
 
 ENTRYPOINT ["pingclair"]
 CMD ["run", "/etc/pingclair/Pingclairfile"]

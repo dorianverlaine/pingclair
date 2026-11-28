@@ -12,7 +12,10 @@ channels from GitHub itself rather than from workflow inputs:
 
 * `pingclair/channels/latest` is written when the tag is what GitHub's
   `/releases/latest` resolves to;
-* `pingclair/channels/prerelease` is written when GitHub marks it a prerelease.
+* `pingclair/channels/prerelease` is written when GitHub marks it a prerelease;
+* neither pointer ever moves backwards: re-publishing an older release, or
+  patching an older stable line, leaves a channel on the higher version it
+  already names.
 
 Layout, all inside the bucket named by ``R2_RELEASES_BUCKET``::
 
@@ -48,6 +51,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote
+
+# 🧭 The installer and the channel pointers must agree on what "newer" means,
+# and `scripts/release/versions.py` is where that rule lives. Import it from the
+# checkout instead of writing a second comparator that can drift; the release
+# job checks this repository out before running the publisher.
+_RELEASE_SCRIPT_DIR = Path(__file__).resolve().parents[2] / "scripts" / "release"
+if str(_RELEASE_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_RELEASE_SCRIPT_DIR))
+
+from versions import is_valid_release_version, version_key  # noqa: E402
 
 REPOSITORY = "dorianverlaine/pingclair"
 PREFIX = "pingclair"
@@ -372,6 +385,58 @@ def object_matches(key: str, size: int, sha256: str) -> bool:
     return True
 
 
+def channel_version(channel: str, work: Path) -> str | None:
+    """Return the version a channel currently points at, or None when unset."""
+    key = f"{PREFIX}/channels/{channel}"
+    destination = work / f"channel-{channel}.json"
+    try:
+        run(
+            [
+                "aws",
+                "s3api",
+                "get-object",
+                "--bucket",
+                bucket(),
+                "--key",
+                key,
+                str(destination),
+                "--endpoint-url",
+                endpoint(),
+            ]
+        )
+    except PublishError as error:
+        cause = error.__cause__
+        if isinstance(cause, subprocess.CalledProcessError) and MISSING_OBJECT_RE.search(
+            cause.stderr or ""
+        ):
+            return None
+        raise
+    try:
+        document = json.loads(destination.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise PublishError(f"reading {key} failed: {error}") from error
+    version = document.get("version") if isinstance(document, dict) else None
+    if not isinstance(version, str) or not is_valid_release_version(version):
+        raise PublishError(f"{key} does not name a release version: {version!r}")
+    return version
+
+
+def channel_advances(channel: str, version: str, work: Path) -> bool:
+    """Whether this release moves ``channel`` to a higher version.
+
+    🚧 Re-publishing an older release, or patching an older stable line, must
+    not move a channel backwards: the channel is what a fresh install reads, so
+    it stays on the highest version ever published there. Equal versions are a
+    re-run and need no write either.
+    """
+    if not is_valid_release_version(version):
+        raise PublishError(f"{version!r} is not a release version")
+    current = channel_version(channel, work)
+    if current is None:
+        return True
+    return version_key(version) > version_key(current)
+
+
 def fetch_installer(ref: str, destination: Path) -> tuple[int, str]:
     """Fetch `scripts/install.sh` at a ref straight from the repository."""
     try:
@@ -541,12 +606,24 @@ def main() -> int:
                 file=sys.stderr,
             )
 
-            channels: list[str] = []
+            target_channels: list[str] = []
             if make_latest:
-                channels.append("latest")
+                target_channels.append("latest")
             if prerelease:
-                channels.append("prerelease")
-            for channel in channels:
+                target_channels.append("prerelease")
+            channels: list[str] = []
+            for channel in target_channels:
+                # 🚧 GitHub's "latest" follows publication order, so mirroring
+                # an older stable after a newer one would otherwise move this
+                # channel backwards and hand fresh installs the older binary.
+                # A channel only ever advances to a higher version.
+                if not channel_advances(channel, version, work):
+                    print(
+                        f"⏭️ not moving s3://{bucket()}/{PREFIX}/channels/{channel}: "
+                        f"{version} is not newer than its current pointer",
+                        file=sys.stderr,
+                    )
+                    continue
                 channel_key = f"{PREFIX}/channels/{channel}"
                 put_object(
                     channel_key,
@@ -556,6 +633,7 @@ def main() -> int:
                     content_type="application/json",
                 )
                 verify_object(channel_key, metadata_size, metadata_sha256)
+                channels.append(channel)
                 print(
                     f"published and verified s3://{bucket()}/{channel_key} "
                     f"size={metadata_size} sha256={metadata_sha256}",

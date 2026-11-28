@@ -77,6 +77,23 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# 🧹 Every download, checksum file, archive, and checkout lives in one private
+# directory that this script deletes on every exit path. Writing to a fixed
+# `/tmp/pingclair.tar.gz` as root is a symlink trap: another local account can
+# create that name first and make the root-owned installer overwrite a file it
+# does not own. `mktemp -d` picks a name nobody can predict, and mode 0700
+# keeps the directory private even if the parent is world-writable.
+INSTALL_WORKSPACE="$(mktemp -d /tmp/pingclair-install.XXXXXXXX)"
+# 🧹 The path is absolute, so the trap still removes the right directory after
+# the script changes into a clone or back to `/`. It covers failures, Ctrl-C,
+# and SIGTERM, not just the happy path.
+cleanup_workspace() {
+    rm -rf -- "$INSTALL_WORKSPACE"
+}
+trap cleanup_workspace EXIT
+trap 'exit 130' INT HUP TERM
+chmod 0700 "$INSTALL_WORKSPACE"
+
 # 2. Dependencies
 # 🧭 Ubuntu/Debian is the first-class base, so apt is detected first; dnf is
 # kept for Fedora. `libssl-dev` covers Ubuntu/Debian, while `libcap` on
@@ -134,7 +151,7 @@ if [ "$INSTALL_MODE" = "main" ]; then
     # message promised to reject, and the build then failed deep inside
     # BoringSSL with nothing pointing back here.
     REQUIRED_RUST_MAJOR=1
-    REQUIRED_RUST_MINOR=98
+    REQUIRED_RUST_MINOR=99
     RUST_VERSION=$(cargo --version | sed -n 's/^cargo \([0-9]*\)\.\([0-9]*\).*/\1.\2/p')
     RUST_MAJOR=${RUST_VERSION%%.*}
     RUST_MINOR=${RUST_VERSION#*.}
@@ -145,14 +162,16 @@ if [ "$INSTALL_MODE" = "main" ]; then
         exit 1
     fi
     echo "Cloning latest main from $REPO..."
-    BUILD_DIR=$(mktemp -d)
-    git clone --depth 1 "https://github.com/$REPO.git" "$BUILD_DIR/pingclair"
-    cd "$BUILD_DIR/pingclair"
+    # 🧹 The checkout sits inside the private workspace, so the clone and its
+    # target directory are removed by the same EXIT trap as every download.
+    BUILD_DIR="$INSTALL_WORKSPACE/src"
+    git clone --depth 1 "https://github.com/$REPO.git" "$BUILD_DIR"
+    cd "$BUILD_DIR"
     echo "Building the release binary (this takes a while)..."
     cargo build --release --locked
-    cp "$(release_binary)" /usr/local/bin/pingclair
-    rm -rf "$BUILD_DIR"
-    cd /
+    # 🚚 One fixed binary goes to /usr/local/bin with an explicit mode; the
+    # path comes from cargo because CARGO_TARGET_DIR can move it.
+    install -m 0755 "$(release_binary)" /usr/local/bin/pingclair
 else
     # 🧊 releases.pingclair.com first. Its channel document names the tag, every
     # asset, and the sha256 of each one, and the host has no egress fee and a CDN
@@ -189,16 +208,41 @@ else
         # 🧭 One fetch, not three: the release document names the tag and carries
         # every asset URL, and asking the API again for each of them invites the
         # anonymous rate limit to answer differently halfway through.
+        #
+        # 🧮 The tag is chosen by version, never by `published_at`: rebuilding
+        # an older alpha or patching an older stable line publishes a release
+        # after a higher one, and the newest publication is not the newest
+        # version. The sort key below is the same rule as `version_key` in
+        # `scripts/release/versions.py`; this installer runs without the
+        # repository beside it, so the grammar is written twice and a change to
+        # one copy belongs in the other.
+        WANT_PRERELEASE=false
         if [ "$INSTALL_MODE" = "prerelease" ]; then
-            LATEST_RELEASES=$(curl --connect-timeout 10 --max-time 30 -s "https://api.github.com/repos/$REPO/releases?per_page=30")
-            LATEST_RELEASE=$(printf '%s' "$LATEST_RELEASES" | jq -c '
-                [.[] | select(.draft == false and .prerelease == true)]
-                | sort_by(.published_at)
-                | last // {}
-            ' 2>/dev/null || printf '{}')
-        else
-            LATEST_RELEASE=$(curl --connect-timeout 10 --max-time 30 -s "https://api.github.com/repos/$REPO/releases/latest")
+            WANT_PRERELEASE=true
         fi
+        # 🧭 A failed fetch leaves an empty document, which reaches the refusal
+        # below with a message instead of aborting `set -e` with nothing to read.
+        LATEST_RELEASES=$(curl --connect-timeout 10 --max-time 30 -s "https://api.github.com/repos/$REPO/releases?per_page=100" || true)
+        LATEST_RELEASE=$(printf '%s' "$LATEST_RELEASES" | jq -c --argjson prerelease "$WANT_PRERELEASE" '
+            def release_key:
+                capture("^(?<major>0|[1-9][0-9]*)\\.(?<minor>0|[1-9][0-9]*)\\.(?<patch>0|[1-9][0-9]*)(?:-(?<channel>alpha|beta|rc)\\.(?<number>[0-9]+)(?:\\.(?<hotfix>[0-9]+))?)?$")
+                | [
+                    (.major | tonumber),
+                    (.minor | tonumber),
+                    (.patch | tonumber),
+                    ({"alpha": 0, "beta": 1, "rc": 2, "": 3}[.channel // ""]),
+                    ([(.number // "") | select(. != "") | tonumber]),
+                    ([(.hotfix // "") | select(. != "") | tonumber])
+                  ];
+            [ .[]
+              | select(.draft == false)
+              | select(if $prerelease then .prerelease else (.prerelease == false) end)
+              | select(.tag_name | startswith("v"))
+              | . + { key: (.tag_name | ltrimstr("v") | release_key) }
+            ]
+            | sort_by(.key)
+            | last // {}
+        ' 2>/dev/null || printf '{}')
         LATEST_TAG=$(printf '%s' "$LATEST_RELEASE" | jq -r ".tag_name // empty")
         LATEST_RELEASE_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name | contains(\"$ASSET_KEY\") and contains(\"linux\")) | .browser_download_url" | head -n 1)
         LATEST_SUM_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"SHA256SUMS-$ASSET_KEY.txt\") | .browser_download_url" | head -n 1)
@@ -218,53 +262,80 @@ else
 
     if [ -z "$RELEASE_SOURCE" ]; then
         echo -e "${YELLOW}No binary found for $ARCH in the $INSTALL_MODE release channel.${NC}"
-        echo "Attempting cargo build fallback (requires Rust)..."
-        if command -v cargo &> /dev/null; then
-            cargo build --release
-            cp "$(release_binary)" /usr/local/bin/pingclair
-        else
-            echo -e "${RED}Error: Released binary not found and Cargo not installed.${NC}"
-            echo "Please compile manually or create a GitHub Release with assets named 'pingclair-linux-$ASSET_KEY.tar.gz' or similar."
+        # 🚫 The old fallback ran `cargo build --release` in whatever directory
+        # the caller launched this root script from, which made the working
+        # directory an input to a root-owned build and published the result to
+        # /usr/local/bin. A checkout in the caller's directory does not have to
+        # be ours. Refuse instead, and send the operator to `--main`, which
+        # clones a known revision into the private workspace and builds with
+        # `--locked`.
+        echo -e "${RED}Error: refusing to build in the caller's working directory.${NC}"
+        echo "Re-run as 'sudo bash install.sh --main' to clone and build the latest"
+        echo "main with the pinned lockfile, or install a released binary."
+        exit 1
+    fi
+
+    echo "Downloading $LATEST_RELEASE_URL (from $RELEASE_SOURCE)..."
+    DOWNLOAD_ARCHIVE="$INSTALL_WORKSPACE/$TAR_NAME"
+    curl --connect-timeout 10 --max-time 300 -L -o "$DOWNLOAD_ARCHIVE" "$LATEST_RELEASE_URL"
+    # 🔐 Verify before unpacking anything into /usr/local/bin: this runs as
+    # root from a piped script, so a truncated or substituted download must
+    # stop here. The channel document carries one digest per asset; a
+    # release with no verifiable digest is refused rather than installed
+    # unverified.
+    if [ "$RELEASE_SOURCE" = "releases.pingclair.com" ]; then
+        ACTUAL_SHA256="$(sha256_of "$DOWNLOAD_ARCHIVE")"
+        if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo -e "${RED}Error: $TAR_NAME does not match the digest in the release channel.${NC}"
+            echo "  expected sha256:$EXPECTED_SHA256"
+            echo "  got      sha256:$ACTUAL_SHA256"
             exit 1
         fi
+        echo "✅ sha256 matches the release channel document"
     else
-        echo "Downloading $LATEST_RELEASE_URL (from $RELEASE_SOURCE)..."
-        curl --connect-timeout 10 --max-time 300 -L -o /tmp/pingclair.tar.gz "$LATEST_RELEASE_URL"
-        mv /tmp/pingclair.tar.gz "/tmp/$TAR_NAME"
-        # 🔐 Verify before unpacking anything into /usr/local/bin: this runs as
-        # root from a piped script, so a truncated or substituted download must
-        # stop here. The channel document carries one digest per asset; a
-        # release with no verifiable digest is refused rather than installed
-        # unverified.
-        if [ "$RELEASE_SOURCE" = "releases.pingclair.com" ]; then
-            ACTUAL_SHA256="$(sha256_of "/tmp/$TAR_NAME")"
-            if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-                echo -e "${RED}Error: $TAR_NAME does not match the digest in the release channel.${NC}"
-                echo "  expected sha256:$EXPECTED_SHA256"
-                echo "  got      sha256:$ACTUAL_SHA256"
-                rm -f "/tmp/$TAR_NAME"
-                exit 1
-            fi
-            echo "✅ sha256 matches the release channel document"
-        else
-            if [ -z "$LATEST_SUM_URL" ] || [ "$LATEST_SUM_URL" == "null" ]; then
-                echo -e "${RED}Error: $LATEST_TAG publishes no SHA256SUMS-$ASSET_KEY.txt, so the download cannot be verified.${NC}"
-                rm -f "/tmp/$TAR_NAME"
-                exit 1
-            fi
-            curl --connect-timeout 10 --max-time 30 -L -o "/tmp/SHA256SUMS-$ASSET_KEY.txt" "$LATEST_SUM_URL"
-            if command -v sha256sum >/dev/null 2>&1; then
-                (cd /tmp && sha256sum -c "SHA256SUMS-$ASSET_KEY.txt")
-            else
-                (cd /tmp && shasum -a 256 -c "SHA256SUMS-$ASSET_KEY.txt")
-            fi
-            rm -f "/tmp/SHA256SUMS-$ASSET_KEY.txt"
+        CHECKSUMS_FILE="$INSTALL_WORKSPACE/SHA256SUMS-$ASSET_KEY.txt"
+        if [ -z "$LATEST_SUM_URL" ] || [ "$LATEST_SUM_URL" == "null" ]; then
+            echo -e "${RED}Error: $LATEST_TAG publishes no SHA256SUMS-$ASSET_KEY.txt, so the download cannot be verified.${NC}"
+            exit 1
         fi
-        tar -xzf "/tmp/$TAR_NAME" -C /usr/local/bin/
-        rm -f "/tmp/$TAR_NAME"
-        chmod +x /usr/local/bin/pingclair
+        curl --connect-timeout 10 --max-time 30 -L -o "$CHECKSUMS_FILE" "$LATEST_SUM_URL"
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$INSTALL_WORKSPACE" && sha256sum -c "SHA256SUMS-$ASSET_KEY.txt")
+        else
+            (cd "$INSTALL_WORKSPACE" && shasum -a 256 -c "SHA256SUMS-$ASSET_KEY.txt")
+        fi
     fi
+    # 🧪 Extraction happens under the workspace, never over /usr/local/bin:
+    # the archive is verified, but unpacking it into a root-owned system
+    # directory would let whatever it contains land there before this script
+    # has looked at it.
+    EXTRACT_DIR="$INSTALL_WORKSPACE/extract"
+    mkdir -p "$EXTRACT_DIR"
+    tar_help="$(tar --help 2>/dev/null || true)"
+    if printf '%s\n' "$tar_help" | grep -q -- '--no-same-owner' \
+        && printf '%s\n' "$tar_help" | grep -q -- '--no-same-permissions'; then
+        tar --no-same-owner --no-same-permissions -xzf "$DOWNLOAD_ARCHIVE" -C "$EXTRACT_DIR"
+    else
+        # 🌍 A tar without those GNU flags (BSD tar, BusyBox) must not make the
+        # installer inherit an archive's ownership or permission bits. Writing
+        # the one verified member to stdout applies neither, and `pingclair` is
+        # the only member this installer reads.
+        tar -xOzf "$DOWNLOAD_ARCHIVE" pingclair > "$EXTRACT_DIR/pingclair"
+    fi
+    EXTRACTED_BINARY="$EXTRACT_DIR/pingclair"
+    if [ ! -f "$EXTRACTED_BINARY" ] || [ -L "$EXTRACTED_BINARY" ]; then
+        echo -e "${RED}Error: the verified archive does not contain a regular pingclair binary.${NC}"
+        exit 1
+    fi
+    # 🚚 One fixed subpath, copied with an explicit mode rather than inheriting
+    # the archive's; the trap removes the workspace after the install step.
+    install -m 0755 "$EXTRACTED_BINARY" /usr/local/bin/pingclair
 fi
+
+# 🧹 The rest of this script writes absolute paths, and it runs as root. Ending
+# up anywhere a caller chose (or a build left behind) is how a relative path
+# becomes trusted input, so every step from here starts at `/`.
+cd /
 
 # 5. Setup User
 if ! id "pingclair" &>/dev/null; then
@@ -365,24 +436,23 @@ chown -R pingclair:pingclair /etc/Pingclair
 
 # 8. Systemd
 echo "Installing Systemd service..."
-# Assuming script is run from repo or we verify file existence.
-# If remote install, we should download the service file.
-if [ -f "scripts/pingclair.service" ]; then
-    cp scripts/pingclair.service /etc/systemd/system/
-else
-    # Fallback to creating it here if script run standalone
-    # 🧭 This is a byte-for-byte copy of `scripts/pingclair.service`, reached
-    # when the script runs without the repository beside it (the `curl | bash`
-    # path). It used to be a *reduced* copy, and the two drifted: this one kept
-    # `Restart=always` without `RestartPreventExitStatus=1`, so a configuration
-    # the server refuses at startup was retried every five seconds instead of
-    # leaving the unit failed and visible. `just repo-lint` compares this block
-    # with the repository copy and fails when they differ, so edit one and the
-    # gate asks for the other.
-    # 🚫 The quoting around `EOF` is load-bearing: unquoted, the shell runs the
-    # binary while writing this section and expands whatever it prints into the
-    # unit file — 25 lines of `--help` output, once, until it was quoted.
-    cat > /etc/systemd/system/pingclair.service <<'EOF'
+# 🚫 The unit is embedded rather than copied from `scripts/pingclair.service`.
+# A `cp scripts/...` here would read the caller's working directory: this
+# script runs as root from `curl | bash`, and whatever checkout happens to be
+# in that directory is not ours to trust. One embedded path also means an
+# install never depends on where the script was started from.
+# 🧭 This is a byte-for-byte copy of `scripts/pingclair.service`, reached
+# when the script runs without the repository beside it (the `curl | bash`
+# path). It used to be a *reduced* copy, and the two drifted: this one kept
+# `Restart=always` without `RestartPreventExitStatus=1`, so a configuration
+# the server refuses at startup was retried every five seconds instead of
+# leaving the unit failed and visible. `just repo-lint` compares this block
+# with the repository copy and fails when they differ, so edit one and the
+# gate asks for the other.
+# 🚫 The quoting around `EOF` is load-bearing: unquoted, the shell runs the
+# binary while writing this section and expands whatever it prints into the
+# unit file — 25 lines of `--help` output, once, until it was quoted.
+cat > /etc/systemd/system/pingclair.service <<'EOF'
 [Unit]
 Description=Pingclair High-Performance Web Server
 Documentation=https://pingclair.com/start/service/
@@ -456,13 +526,28 @@ LimitNPROC=512
 
 # Hardening
 ProtectSystem=full
+# 🏠 Configuration, logs, the web root, and the certificate store all live
+# under /etc and /var, so the service has no reason to see /home or /root.
+ProtectHome=true
 PrivateTmp=true
+# 🧰 A network server needs sockets, not raw devices, writable kernel
+# tunables, or the cgroup tree; the private /dev keeps /dev/urandom usable.
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# 🌐 QUIC's UDP sockets and the admin API's loopback listener use
+# AF_INET/AF_INET6. AF_UNIX stays because systemd's readiness notification
+# and Unix-socket upstreams use it; dropping it turns `Type=notify` into a
+# start timeout rather than a visible failure.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# 🔐 Files the server creates — account keys, certificates, logs — stay
+# private to the service account unless an operator widens them on purpose.
+UMask=0077
 NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
 EOF
-fi
 
 # 9. Create Symlink pc
 echo "Creating 'pc' symlink..."

@@ -1492,8 +1492,14 @@ fn adapt_log_append(d: &Directive) -> Result<Handler, AdapterError> {
             d.args.len(),
         ));
     };
-    let early = key.starts_with('<') && key.len() > 1;
-    let key = if early { &key[1..] } else { key.as_str() };
+    if key.starts_with('<') && key.len() > 1 {
+        return Err(AdapterError::UnsupportedFeature(
+            "log_append".into(),
+            "the `<` (early) form is not implemented; the runtime evaluates every              append after the handler chain, so an early value would be recorded late"
+                .into(),
+        ));
+    }
+    let key = key.as_str();
     if key.is_empty() {
         return Err(AdapterError::InvalidArgument(
             "log_append".into(),
@@ -1504,7 +1510,7 @@ fn adapt_log_append(d: &Directive) -> Result<Handler, AdapterError> {
         pingclair_core::config::LogAppendConfig {
             key: key.to_string(),
             value: value.clone(),
-            early,
+            early: false,
         },
     ))
 }

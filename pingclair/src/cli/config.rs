@@ -37,7 +37,12 @@ pub(crate) fn load(path: &str, adapter: Option<ConfigAdapter>) -> anyhow::Result
             (path != "-").then_some(file),
         )?),
         ConfigAdapter::Json => {
-            let config = serde_json::from_str(&source)?;
+            let mut config = serde_json::from_str(&source)?;
+            // 🧭 JSON does not pass through the Caddyfile lowering, so the
+            // global options that become per-site fields must be applied here
+            // as well as in `compile_file_with`; otherwise `--adapter json`
+            // silently ignores `local_certs`/`acme_dns`.
+            pingclair_config::compiler::normalize_global_options(&mut config);
             pingclair_config::compiler::validate_config(&config)?;
             Ok(config)
         }

@@ -207,20 +207,6 @@ impl FileServer {
             && self.negotiate_encoding(accept_encoding).is_some()
     }
 
-    /// Cheap pre-check for the streaming path, without any I/O.
-    ///
-    /// 🪟 A `Range` no longer disqualifies a response: the stream carries a
-    /// window, so a partial response streams from an offset like any other. The
-    /// one thing that still does is on-the-fly compression, because the
-    /// compressor needs the whole body — and a file too large to compress is one
-    /// this returns `true` for, which is the point.
-    pub fn could_stream(&self, _range: Option<&str>, accept_encoding: Option<&str>) -> bool {
-        // 📏 No size here, so assume the file is small enough to compress: this
-        // predicate exists to answer "is streaming *impossible*", and a caller
-        // with a size uses `should_stream_response` instead.
-        !(self.config.compress && self.negotiate_encoding(accept_encoding).is_some())
-    }
-
     /// 🧭 Whether a response of `body_len` bytes should be streamed rather than
     /// buffered.
     ///

@@ -1168,8 +1168,14 @@ pub enum TrustPool {
 #[serde(deny_unknown_fields)]
 pub struct ClientAuthConfig {
     /// 🎚️ How strictly the certificate is demanded and checked.
-    #[serde(default)]
-    pub mode: ClientAuthMode,
+    ///
+    /// `None` means the operator did not write `mode`, and the default then
+    /// depends on whether any trust material was supplied. Caddy makes the
+    /// same distinction: a flat `trusted_ca_cert_file` is something to verify
+    /// against, so it implies `require_and_verify`; a bare `client_auth` has
+    /// nothing to verify against and only demands a certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ClientAuthMode>,
 
     /// 🏛️ The trust pool clients are verified against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1202,6 +1208,37 @@ pub struct ClientAuthConfig {
     /// reload to see it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_leaf_cert_folders: Vec<String>,
+}
+
+impl ClientAuthConfig {
+    /// 🏛️ Whether this block names anything a client certificate could be
+    /// checked against.
+    ///
+    /// The flat `trusted_ca_cert*` spellings are deprecated but still accepted;
+    /// they are trust material exactly as a `trust_pool` is. Forgetting that
+    /// made the default mode `require` — demand a certificate, never verify
+    /// it — which admits any self-signed certificate.
+    pub fn has_trust_material(&self) -> bool {
+        self.trust_pool.is_some()
+            || !self.trusted_ca_certs.is_empty()
+            || !self.trusted_ca_cert_files.is_empty()
+            || !self.trusted_leaf_certs.is_empty()
+            || !self.trusted_leaf_cert_files.is_empty()
+            || !self.trusted_leaf_cert_folders.is_empty()
+    }
+
+    /// 🎚️ The mode in force when `mode` was omitted.
+    ///
+    /// This is the one answer every loader (Caddyfile, JSON, Admin) uses, so a
+    /// document cannot become weaker just because it did not go through the
+    /// DSL adapter.
+    pub fn resolved_mode(&self) -> ClientAuthMode {
+        self.mode.unwrap_or(if self.has_trust_material() {
+            ClientAuthMode::RequireAndVerify
+        } else {
+            ClientAuthMode::Require
+        })
+    }
 }
 
 /// Route configuration
@@ -4396,7 +4433,10 @@ mod tests {
             .as_ref()
             .and_then(|tls| tls.client_auth.as_ref())
             .expect("client_auth survives the round trip");
-        assert_eq!(client_auth.mode, ClientAuthMode::RequireAndVerify);
+        assert_eq!(
+            client_auth.resolved_mode(),
+            ClientAuthMode::RequireAndVerify
+        );
     }
 
     /// 🚫 Every type that names key material, names a trust anchor, or decides
@@ -4488,7 +4528,7 @@ mod tests {
         round_trips(
             "ClientAuthConfig",
             ClientAuthConfig {
-                mode: ClientAuthMode::RequireAndVerify,
+                mode: Some(ClientAuthMode::RequireAndVerify),
                 trust_pool: Some(TrustPool::Combined {
                     sources: vec![
                         TrustPool::System,

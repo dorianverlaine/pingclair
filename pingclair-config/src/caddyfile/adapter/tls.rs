@@ -45,7 +45,6 @@ const MAX_TRUST_POOL_DEPTH: usize = 8;
 /// worse outcome than a site that will not start.
 fn parse_client_auth(d: &Directive) -> Result<ClientAuthConfig, AdapterError> {
     let mut auth = ClientAuthConfig::default();
-    let mut mode_given = false;
 
     let Some(block) = &d.block else {
         return Err(AdapterError::InvalidArgument(
@@ -58,7 +57,7 @@ fn parse_client_auth(d: &Directive) -> Result<ClientAuthConfig, AdapterError> {
         match sub.name.as_str() {
             "mode" => {
                 let value = expect_single(sub, "client_auth mode")?;
-                auth.mode = match value.as_str() {
+                auth.mode = Some(match value.as_str() {
                     "request" => ClientAuthMode::Request,
                     "require" => ClientAuthMode::Require,
                     "verify_if_given" => ClientAuthMode::VerifyIfGiven,
@@ -73,8 +72,7 @@ fn parse_client_auth(d: &Directive) -> Result<ClientAuthConfig, AdapterError> {
                             ),
                         ));
                     }
-                };
-                mode_given = true;
+                });
             }
             "trusted_ca_cert" => auth
                 .trusted_ca_certs
@@ -119,16 +117,10 @@ fn parse_client_auth(d: &Directive) -> Result<ClientAuthConfig, AdapterError> {
         ));
     }
 
-    // 🎚️ Upstream's default: verifying makes sense once there is something to
-    // verify against, so a trust pool implies the strict mode and its absence
-    // means the certificate is only demanded.
-    if !mode_given {
-        auth.mode = if auth.trust_pool.is_some() {
-            ClientAuthMode::RequireAndVerify
-        } else {
-            ClientAuthMode::Require
-        };
-    }
+    // 🎚️ The default is decided by `resolved_mode`, not here: it must be the
+    // same answer for the Caddyfile, JSON and Admin loaders. A trust pool or
+    // the flat `trusted_ca_cert*` spellings imply verification; a bare
+    // `client_auth` only demands a certificate.
     Ok(auth)
 }
 
@@ -589,7 +581,7 @@ mod client_auth_tests {
             let auth = client_auth_of(&format!(
                 "localhost {{\n\ttls {{\n\t\tclient_auth {{\n\t\t\tmode {written}\n\t\t}}\n\t}}\n\trespond \"ok\"\n}}"
             ));
-            assert_eq!(auth.mode, expected, "mode {written}");
+            assert_eq!(auth.resolved_mode(), expected, "mode {written}");
         }
     }
 
@@ -609,12 +601,16 @@ mod client_auth_tests {
         let with_pool = client_auth_of(
             "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool system\n\t\t}\n\t}\n\trespond \"ok\"\n}",
         );
-        assert_eq!(with_pool.mode, ClientAuthMode::RequireAndVerify);
+        assert_eq!(with_pool.resolved_mode(), ClientAuthMode::RequireAndVerify);
 
         let without = client_auth_of(
             "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrusted_leaf_cert AAAA\n\t\t}\n\t}\n\trespond \"ok\"\n}",
         );
-        assert_eq!(without.mode, ClientAuthMode::Require);
+        assert_eq!(
+            without.resolved_mode(),
+            ClientAuthMode::RequireAndVerify,
+            "a pinned leaf is trust material just as a CA is"
+        );
     }
 
     /// 🧩 `combined` nests, and the shape survives compilation.
@@ -1128,7 +1124,11 @@ mod pki_tests {
     fn an_acme_server_block_parses_its_options() {
         use pingclair_core::config::HandlerConfig;
 
-        let config = crate::compile(
+        // 🧩 `adapt` rather than `compile`: this test is about the parser, and
+        // this build deliberately refuses to serve `acme_server` at validation
+        // time (the handler is configuration, not behaviour). Loading through
+        // `compile` would therefore fail before the assertions run.
+        let config = crate::adapt(
             r#"
             {
                 pki {
@@ -1185,7 +1185,8 @@ mod pki_tests {
         use pingclair_core::config::HandlerConfig;
 
         let server_of = |source: &str| {
-            let config = crate::compile(source).expect("compiles");
+            // 🧩 Parser-level test; see the note above about `acme_server`.
+            let config = crate::adapt(source).expect("adapts");
             match &config.servers[0].routes[0].handler {
                 HandlerConfig::AcmeServer(server) => server.clone(),
                 other => panic!("expected acme_server, got {other:?}"),

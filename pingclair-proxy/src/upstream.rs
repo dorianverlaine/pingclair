@@ -385,6 +385,10 @@ struct CachedDial {
 /// bounds.
 struct DynamicDialCache {
     entries: HashMap<String, CachedDial>,
+    /// 🚦 Per-key single-flight gates. The map holds only keys currently being
+    /// resolved, so it is bounded by the number of concurrent requests, not by
+    /// the cache cap.
+    pending: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 const DYNAMIC_DIAL_CACHE_CAP: usize = 512;
@@ -393,6 +397,7 @@ const DYNAMIC_DIAL_CACHE_TTL: Duration = Duration::from_secs(60);
 static DYNAMIC_DIAL_CACHE: LazyLock<Mutex<DynamicDialCache>> = LazyLock::new(|| {
     Mutex::new(DynamicDialCache {
         entries: HashMap::new(),
+        pending: HashMap::new(),
     })
 });
 
@@ -424,27 +429,64 @@ pub async fn resolve_dynamic_dial(spec: UpstreamSpec) -> Option<Upstream> {
         }
     }
 
-    let lookup = spec.clone();
-    let address = tokio::task::spawn_blocking(move || lookup.resolve(&SystemResolver))
-        .await
-        .ok()?
-        .ok()?;
-    let upstream = spec.backend(address, 1)?;
+    // 🚦 One resolver per host: concurrent requests for the same new name
+    // wait for the first lookup instead of each spawning DNS work. The gate is
+    // removed before the function returns, so the map only names in-flight
+    // keys.
+    let gate = {
+        let mut cache = DYNAMIC_DIAL_CACHE.lock();
+        if let Some(entry) = cache.entries.get(&key)
+            && now.duration_since(entry.resolved_at) < DYNAMIC_DIAL_CACHE_TTL
+        {
+            return Some((*entry.upstream).clone());
+        }
+        Arc::clone(
+            cache
+                .pending
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _single_flight = gate.lock().await;
+    {
+        let mut cache = DYNAMIC_DIAL_CACHE.lock();
+        if let Some(upstream) = cache.entries.get(&key).and_then(|entry| {
+            (Instant::now().duration_since(entry.resolved_at) < DYNAMIC_DIAL_CACHE_TTL)
+                .then(|| (*entry.upstream).clone())
+        }) {
+            cache.pending.remove(&key);
+            return Some(upstream);
+        }
+    }
 
+    let lookup = spec.clone();
+    let resolved = tokio::task::spawn_blocking(move || lookup.resolve(&SystemResolver))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .and_then(|address| spec.backend(address, 1));
     let mut cache = DYNAMIC_DIAL_CACHE.lock();
+    cache.pending.remove(&key);
+    let upstream = resolved?;
     if cache.entries.len() >= DYNAMIC_DIAL_CACHE_CAP {
         cache
             .entries
             .retain(|_, entry| now.duration_since(entry.resolved_at) < DYNAMIC_DIAL_CACHE_TTL);
-        if cache.entries.len() >= DYNAMIC_DIAL_CACHE_CAP {
-            cache.entries.clear();
-        }
+    }
+    if cache.entries.len() >= DYNAMIC_DIAL_CACHE_CAP
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.resolved_at)
+            .map(|(key, _)| key.clone())
+    {
+        cache.entries.remove(&oldest);
     }
     cache.entries.insert(
         key,
         CachedDial {
             upstream: Arc::new(upstream.clone()),
-            resolved_at: now,
+            resolved_at: Instant::now(),
         },
     );
     Some(upstream)

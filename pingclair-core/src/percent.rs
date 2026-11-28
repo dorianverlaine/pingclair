@@ -85,14 +85,26 @@ pub fn decode_path_component(component: &str, out: &mut Vec<u8>) -> bool {
 /// sequence that is not UTF-8 after decoding is matched with replacement
 /// characters, since no pattern can spell it.
 ///
-/// 🍃 Borrowed when the path holds no `%`, so an ordinary request allocates
-/// nothing; this is for matching only and never rewrites the request.
+/// 🧹 Decoding is followed by dot-segment and repeated-slash normalization,
+/// because an origin that decodes `%2f` also resolves the resulting path before
+/// it chooses a location. Matching only the decoded spelling left
+/// `/%2fadmin/secret` outside a `/admin/*` guard while the origin served
+/// `/admin/secret`.
+///
+/// 🍃 Borrowed when the path needs neither decoding nor normalization, so an
+/// ordinary request allocates nothing; this is for matching only and never
+/// rewrites the request.
 pub fn decode_for_matching(target: &str) -> std::borrow::Cow<'_, str> {
     let (path, query) = match target.split_once('?') {
         Some((path, _)) => (path, &target[path.len()..]),
         None => (target, ""),
     };
-    if !path.contains('%') {
+    // 🧭 The matcher must see the path the way an origin that decodes escapes
+    // sees it. Decoding `%2f` without resolving the resulting dot segments or
+    // repeated slashes left `/%2fadmin/secret` spelled `//admin/secret` to the
+    // guard while nginx served `/admin/secret`; that is the shape of a path
+    // guard bypass, so both steps happen here in one place.
+    if !path.contains('%') && !needs_path_normalization(path) {
         return std::borrow::Cow::Borrowed(target);
     }
     let bytes = path.as_bytes();
@@ -110,11 +122,71 @@ pub fn decode_for_matching(target: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
-    decoded.extend_from_slice(query.as_bytes());
-    std::borrow::Cow::Owned(match String::from_utf8(decoded) {
+    let decoded = match String::from_utf8(decoded) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    })
+    };
+    let mut result = normalize_decoded_path(&decoded).into_owned();
+    result.push_str(query);
+    std::borrow::Cow::Owned(result)
+}
+
+/// 🔎 Whether a path has a dot segment or a repeated slash to resolve.
+///
+/// The fast path returns the caller's `&str` unchanged; this scan keeps that
+/// path allocation-free for ordinary URLs. `*` is the one request target that
+/// is not a path (RFC 9110 §7.1) and must stay literal.
+fn needs_path_normalization(path: &str) -> bool {
+    path != "/"
+        && (path == "*"
+            || path.contains("//")
+            || path.contains("/./")
+            || path.contains("/../")
+            || path.ends_with("/.")
+            || path.ends_with("/.."))
+}
+
+/// 🧹 Resolves dot segments and repeated slashes in an already-decoded path.
+///
+/// The ingress (`http_policy::normalize_request_path`) and this function must
+/// agree on the answer: the matcher and the origin are two readers of the
+/// same request, and a guard that sees a different resource from the one the
+/// origin serves is the bug this normalization closes. The trailing slash is
+/// kept because `/admin/` and `/admin` are different resources on many
+/// origins; repeated slashes are collapsed, matching nginx's `merge_slashes`.
+fn normalize_decoded_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path == "*" || (path == "/" && !path.contains("//")) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let trailing_slash = path.len() > 1 && path.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {
+                if segments.is_empty() && path.starts_with('/') {
+                    segments.push("");
+                }
+            }
+            ".." => {
+                // 🚫 Never pop the leading empty segment: `..` at the root is
+                // the root, not a way out of it.
+                if segments.len() > 1 {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = segments.join("/");
+    if normalized.is_empty() {
+        normalized.push('/');
+    } else if !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    if trailing_slash && normalized != "/" && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    std::borrow::Cow::Owned(normalized)
 }
 
 /// 📂 Resolves a request path to a file below `root`, decoding escapes and
@@ -261,6 +333,43 @@ mod tests {
 
     fn decode_str(component: &str) -> Option<String> {
         decode(component).map(|bytes| String::from_utf8(bytes).expect("valid UTF-8"))
+    }
+
+    /// 🛡️ A guard must see the resource an origin would serve.
+    ///
+    /// nginx decodes `%2f` and merges repeated slashes before location
+    /// matching; a matcher that left the escape or the `//` in place could let
+    /// `/%2fadmin/secret` fall outside a `/admin/*` guard while the origin
+    /// served `/admin/secret`. The same normalization applies to encoded dot
+    /// segments.
+    #[test]
+    fn matching_sees_what_a_decoding_origin_serves() {
+        for (request, expected) in [
+            ("/%2fadmin/secret", "/admin/secret"),
+            ("/x%2F..%2Fadmin/secret", "/admin/secret"),
+            ("/%2e%2e%2fadmin/secret", "/admin/secret"),
+            ("//admin///secret", "/admin/secret"),
+            ("/a/./b/", "/a/b/"),
+            ("/a/../b", "/b"),
+            ("/../b", "/b"),
+            ("/", "/"),
+            ("*", "*"),
+        ] {
+            assert_eq!(
+                decode_for_matching(request).as_ref(),
+                expected,
+                "{request} must match as {expected}"
+            );
+        }
+    }
+
+    /// 👍 A path with nothing to decode or normalize still borrows.
+    #[test]
+    fn an_ordinary_match_path_borrows() {
+        assert!(matches!(
+            decode_for_matching("/report/final.pdf"),
+            std::borrow::Cow::Borrowed("/report/final.pdf")
+        ));
     }
 
     /// 🔤 The names a client cannot send unescaped.

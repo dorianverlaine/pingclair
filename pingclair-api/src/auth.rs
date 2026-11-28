@@ -135,6 +135,68 @@ pub fn origin_allowed(policy: &OriginPolicy, origin: Option<&str>, peer: IpAddr)
     false
 }
 
+/// 🏠 Decides whether a request may address the Admin listener by its `Host`.
+///
+/// The Admin API is localhost-bound by default, and a browser is the one
+/// client that can be made to send a request to localhost by a page on another
+/// origin. `Origin` catches a cross-origin `fetch`, but a DNS-rebinding page is
+/// *same-origin* after the rebind and sends no `Origin` at all. Caddy checks
+/// the `Host` for exactly this reason; without the check, the rebinding page
+/// can read `/config` (masked, but still internal topology, and any field the
+/// redaction predicate misses).
+///
+/// A wildcard listener (`:2019`, `[::]:2019`) has no host to compare against
+/// and is left to the authentication check: a keyless wildcard Admin is
+/// already refused for non-loopback peers.
+pub fn host_allowed(policy: &OriginPolicy, host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let candidate = host_without_port(host);
+    let listen = host_without_port(&policy.listen);
+    if listen.is_empty() || listen.eq_ignore_ascii_case(&candidate) {
+        return true;
+    }
+    // 🔁 `admin 127.0.0.1:2019` is also reached as `localhost:2019` by a
+    // browser, and vice versa. Both are loopback names for the same socket.
+    if is_loopback_name(&listen) && is_loopback_name(&candidate) {
+        return true;
+    }
+    policy
+        .allowed
+        .iter()
+        .any(|allowed| host_without_port(allowed).eq_ignore_ascii_case(&candidate))
+}
+
+/// 🔤 Lowercased host part of an authority or URL, without a port.
+fn host_without_port(value: &str) -> String {
+    let value = value
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let host = if let Some(bracketed) = value.strip_prefix('[') {
+        bracketed
+            .split_once(']')
+            .map_or(bracketed, |(host, _)| host)
+    } else if value.bytes().filter(|byte| *byte == b':').count() > 1 {
+        value
+    } else {
+        value
+            .rsplit_once(':')
+            .filter(|(_, port)| port.is_empty() || port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(value, |(host, _)| host)
+    };
+    host.to_ascii_lowercase()
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +349,33 @@ mod tests {
         let v6 = authorize(None, None, IpAddr::V6(Ipv6Addr::LOCALHOST));
         assert_eq!(v4, AuthDecision::Allowed);
         assert_eq!(v6, AuthDecision::Allowed);
+    }
+
+    #[test]
+    fn admin_host_must_match_the_listener_or_an_allowed_origin() {
+        let policy = OriginPolicy {
+            allowed: vec!["https://admin.example.com".to_string()],
+            enforce: false,
+            listen: "127.0.0.1:2019".to_string(),
+        };
+        for host in [
+            "127.0.0.1:2019",
+            "localhost:2019",
+            "admin.example.com",
+            "admin.example.com:8443",
+        ] {
+            assert!(
+                host_allowed(&policy, Some(host)),
+                "{host} should be allowed"
+            );
+        }
+        for host in ["evil.example:2019", "127.0.0.1.evil.example:2019", ""] {
+            assert!(
+                !host_allowed(&policy, Some(host)),
+                "{host} should be refused"
+            );
+        }
+        assert!(!host_allowed(&policy, None), "a missing Host is refused");
     }
 
     #[test]

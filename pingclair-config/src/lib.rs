@@ -137,8 +137,9 @@ fn compile_file_with(path: &Path, validate: bool) -> Result<PingclairConfig, Ful
     let source = std::fs::read_to_string(path).map_err(|e| FullCompileError::Io(e.to_string()))?;
 
     if path.extension().is_some_and(|ext| ext == "json") {
-        let config: PingclairConfig = serde_json::from_str(&source)
+        let mut config: PingclairConfig = serde_json::from_str(&source)
             .map_err(|e| FullCompileError::Io(format!("JSON parse error: {e}")))?;
+        compiler::normalize_global_options(&mut config);
         if validate {
             compiler::validate_config(&config)?;
         }
@@ -215,6 +216,10 @@ fn merge_files(
         merge_logging(&mut final_config.logging, config.logging, path.as_ref())?;
     }
 
+    // 🧭 A global option in one file must lower into a site in another; the
+    // per-file work happens before the merge, so repeat it on the merged tree.
+    compiler::normalize_global_options(&mut final_config);
+
     // 🛡️ One validation pass, on what the runtime will actually receive —
     // skipped when the caller is adapting rather than provisioning.
     if validate {
@@ -232,8 +237,10 @@ fn compile_source_unvalidated(
     path: &Path,
 ) -> Result<PingclairConfig, FullCompileError> {
     if path.extension().is_some_and(|ext| ext == "json") {
-        serde_json::from_str(source)
-            .map_err(|e| FullCompileError::Io(format!("JSON parse error: {e}")))
+        let mut config: PingclairConfig = serde_json::from_str(source)
+            .map_err(|e| FullCompileError::Io(format!("JSON parse error: {e}")))?;
+        compiler::normalize_global_options(&mut config);
+        Ok(config)
     } else {
         compile_named_with(source, Some(path), false)
     }
@@ -2694,6 +2701,72 @@ mod directory_merge_tests {
                 .contains("expected_underscore_headers` is set differently"),
             "unexpected error: {error}"
         );
+    }
+
+    /// 🛡️ A request-dependent rewrite cannot share a proxy with the response
+    /// cache: the key is the client URL, so two tenants would share one entry.
+    #[test]
+    fn a_request_dependent_rewrite_cannot_be_cached() {
+        let error = compile(
+            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        rewrite /tenant/{http.request.header.X-Tenant}/page\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        )
+        .expect_err("the combination must be refused");
+        assert!(
+            error.to_string().contains("cache cannot be combined"),
+            "{error}"
+        );
+    }
+
+    /// 🚫 A plaintext listener cannot carry a mutual-TLS policy.
+    ///
+    /// The block used to load, start with TLS disabled, and serve the
+    /// protected content in the clear while the configuration claimed
+    /// `client_auth`. Refuse the contradiction rather than log a line.
+    #[test]
+    fn a_plaintext_listener_cannot_claim_client_auth() {
+        let error = compile(
+            "http://127.0.0.1:8080 {\n    tls {\n        client_auth {\n            mode require_and_verify\n        }\n    }\n    respond \"secret\"\n}",
+        )
+        .expect_err("a plaintext listener with client_auth must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("plaintext") && message.contains("client_auth"),
+            "{message}"
+        );
+    }
+
+    /// 🛡️ A bad regex in a JSON matcher is refused, not silently non-matching.
+    ///
+    /// The DSL adapter compiles the pattern and reports the error; a JSON
+    /// document reached `validate_config`, which did not check it, and the
+    /// runtime then skipped the regex and left the guard permanently false.
+    #[test]
+    fn a_bad_json_matcher_regex_is_refused() {
+        let value = serde_json::json!({
+            "servers": [{
+                "name": "app.test",
+                "names": ["app.test"],
+                "listen": ["127.0.0.1:8080"],
+                "routes": [{
+                    "path": "/*",
+                    "matcher": {"path_regexp": {"pattern": "("}},
+                    "handler": {"type": "respond", "status": 200, "body": "public"}
+                }]
+            }]
+        });
+        let config: PingclairConfig = serde_json::from_value(value).expect("parses");
+        let error = compiler::validate_config(&config).expect_err("the regex must be refused");
+        assert!(error.to_string().contains("regular expression"), "{error}");
+    }
+
+    /// 🙈 A hide prefix with `..` is refused instead of hiding nothing.
+    #[test]
+    fn a_hide_prefix_with_a_dot_segment_is_refused() {
+        let error = compile(
+            "http://127.0.0.1:8080 {\n    root * /srv\n    file_server {\n        hide sub/../private\n    }\n}",
+        )
+        .expect_err("a hide prefix containing .. must be refused");
+        assert!(error.to_string().contains("`..` component"), "{error}");
     }
 
     /// 🪵 A log channel declared in one file must still exist after another

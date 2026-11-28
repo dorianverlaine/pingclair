@@ -566,3 +566,63 @@ async fn test_a_stored_response_does_not_warn_about_a_dictionary() {
         "a working cache must not ask the operator for an API no configuration can reach: {log}"
     );
 }
+
+/// 📤 A cached response must not bypass the downstream download limit.
+///
+/// A cache hit skips `upstream_response_body_filter`, which is where the
+/// pacer runs; the route therefore refuses the cache while a download limit is
+/// configured, so both requests are paced and the origin is reached twice.
+#[tokio::test]
+async fn a_cached_route_does_not_bypass_the_download_limit() {
+    let body = "x".repeat(500);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (origin, hits) = spawn_scripted_origin(response.into_bytes()).await;
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            limits {{
+                download_bytes_per_sec 500
+            }}
+
+            reverse_proxy http://{origin} {{
+                cache {{
+                    ttl 60s
+                }}
+            }}
+        }}
+        "#
+    );
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+    let first = std::time::Instant::now();
+    let one = client.get(server.url(0, "/limited")).send().await.unwrap();
+    let first_elapsed = first.elapsed();
+    let second = std::time::Instant::now();
+    let two = client.get(server.url(0, "/limited")).send().await.unwrap();
+    let second_elapsed = second.elapsed();
+    assert_eq!(one.status(), 200);
+    assert_eq!(two.status(), 200);
+    assert_eq!(one.text().await.unwrap(), body);
+    assert_eq!(two.text().await.unwrap(), body);
+    assert!(
+        first_elapsed >= std::time::Duration::from_millis(700)
+            && second_elapsed >= std::time::Duration::from_millis(700),
+        "a cache hit escaped the download limit: first={first_elapsed:?} second={second_elapsed:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the cache must be bypassed while the route is paced"
+    );
+}

@@ -255,11 +255,28 @@ pub(crate) fn run_server_with_adapter(
     // 🧭 Which listen addresses require a PROXY header, resolved once. The
     // compiler has already rejected any address two servers disagree about, so
     // membership here is the whole answer for a given socket.
-    let proxy_protocol_addresses: std::collections::HashSet<String> = config
+    let mut proxy_protocol_addresses: std::collections::HashSet<String> = config
         .servers
         .iter()
         .flat_map(|server| server.proxy_protocol_listen.iter().cloned())
         .collect();
+    // 🧭 The JSON/Admin `listener_options` form of the same policy. The DSL
+    // lowers it into each server's `proxy_protocol_listen`; JSON documents do
+    // not pass through that lowering, so apply the addressed option here, at
+    // the one point every loader reaches. `Some(false)` removes a server-level
+    // declaration for that address, matching the option's "this socket" scope.
+    for (address, options) in &config.global.listener_options {
+        let normalized = pingclair_core::config::normalize_listen_addr(address);
+        match options.proxy_protocol {
+            Some(true) => {
+                proxy_protocol_addresses.insert(normalized);
+            }
+            Some(false) => {
+                proxy_protocol_addresses.remove(&normalized);
+            }
+            None => {}
+        }
+    }
     let proxy_protocol_networks =
         pingclair_proxy::proxy_protocol::parse_networks(&trusted_proxies)?;
     let blocked_client_networks =

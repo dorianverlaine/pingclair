@@ -222,7 +222,7 @@ impl FileServer {
             mtime_ns,
             size,
         };
-        if let Some(meta) = self.meta_cache.load().get(&key) {
+        if let Some(meta) = self.meta_cache.read().unwrap().get(&key) {
             return Ok(meta.clone());
         }
 
@@ -236,14 +236,14 @@ impl FileServer {
         let _guard = self.meta_write.lock().unwrap();
         // Whoever published first wins; the double-check avoids rebuilding
         // the map after a concurrent miss already inserted the entry.
-        if let Some(meta) = self.meta_cache.load().get(&key) {
+        if let Some(meta) = self.meta_cache.read().unwrap().get(&key) {
             return Ok(meta.clone());
         }
         let mut reservation = self.meta_budget.reserve(1);
         if reservation.is_none() {
             // 🧮 Drop this route's old snapshot before retrying. Active readers
             // retain their slots, so a full budget may deliberately skip admission.
-            self.meta_cache.store(Arc::new(HashMap::new()));
+            self.meta_cache.write().unwrap().clear();
             reservation = self.meta_budget.reserve(1);
         }
         let Some(reservation) = reservation else {
@@ -251,9 +251,7 @@ impl FileServer {
         };
         meta.reservation = Some(reservation);
         let meta = Arc::new(meta);
-        let mut cache = (**self.meta_cache.load()).clone();
-        cache.insert(key, meta.clone());
-        self.meta_cache.store(Arc::new(cache));
+        self.meta_cache.write().unwrap().insert(key, meta.clone());
         Ok(meta)
     }
 
@@ -591,9 +589,9 @@ mod meta_cache_tests {
         }
 
         assert!(
-            fs.meta_cache.load().len() <= cap,
+            fs.meta_cache.read().unwrap().len() <= cap,
             "the cache grew past its cap: {}",
-            fs.meta_cache.load().len()
+            fs.meta_cache.read().unwrap().len()
         );
 
         // 🔁 Every file must still resolve to metadata that matches the file

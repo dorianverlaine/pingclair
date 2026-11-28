@@ -179,6 +179,13 @@ pub(crate) async fn execute(
         .insert_header("Host", prepared.spec.authority())
         .map_err(|_| (500, "Invalid Subrequest Host"))?;
     copy_end_to_end_headers(request, &mut outbound)?;
+    // 🛡️ The auth service is a sink like any origin, but a more sensitive one:
+    // it votes on the request. A client-supplied `X-Forwarded-For` used to
+    // travel untouched, so an auth service that trusts loopback/internal
+    // addresses could be made to admit the request by a header the client
+    // chose. Rebuild the forwarding identity from the verified peer, exactly
+    // as the main reverse-proxy path does.
+    install_forwarded_identity(&mut outbound, request, verified_client_ip, scheme)?;
     for (name, template) in &config.headers_up {
         let resolved =
             resolve_caddy_placeholders(template, request, verified_client_ip, scheme, request_vars);
@@ -253,6 +260,55 @@ pub(crate) async fn execute(
     Ok(SubrequestOutcome::Continue)
 }
 
+/// 🛡️ Replaces client-supplied forwarding fields with facts this hop verified.
+///
+/// `forward_auth` is a bodyless GET to an authorization service. If that
+/// service reads `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` or
+/// `Forwarded` to decide whether a request came from a trusted network, the
+/// values must be ones this server established — never ones the client sent.
+/// The main reverse-proxy path has always done this in
+/// `upstream_request_filter`; the subrequest path had its own header copy and
+/// missed it.
+fn install_forwarded_identity(
+    outbound: &mut RequestHeader,
+    request: &RequestHeader,
+    verified_client_ip: Option<&str>,
+    scheme: &'static str,
+) -> Result<(), (u16, &'static str)> {
+    for name in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "forwarded",
+        "cf-connecting-ip",
+    ] {
+        outbound.remove_header(name);
+    }
+    if let Some(ip) = verified_client_ip.and_then(|value| value.parse::<std::net::IpAddr>().ok()) {
+        let text = ip.to_string();
+        outbound
+            .insert_header("X-Forwarded-For", text.as_str())
+            .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+        outbound
+            .insert_header("X-Real-IP", text.as_str())
+            .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+        outbound
+            .insert_header("Forwarded", crate::server::forwarded_header_value(ip))
+            .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+    }
+    outbound
+        .insert_header("X-Forwarded-Proto", scheme)
+        .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+    outbound
+        .insert_header(
+            "X-Forwarded-Host",
+            crate::http_policy::request_authority(request),
+        )
+        .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+    Ok(())
+}
+
 /// 🧹 Copies only end-to-end request fields into a bodyless subrequest.
 ///
 /// 🛡️ The authorization service is a sink like any origin, and arguably a more
@@ -293,6 +349,40 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn forwarding_identity_drops_what_the_client_sent() {
+        let mut request = RequestHeader::build(http::Method::GET, b"/secret", None).unwrap();
+        request
+            .insert_header("X-Forwarded-For", "127.0.0.1")
+            .unwrap();
+        request.insert_header("X-Forwarded-Proto", "https").unwrap();
+        request.insert_header("X-Real-IP", "127.0.0.1").unwrap();
+        request.insert_header("Forwarded", "for=127.0.0.1").unwrap();
+        request.insert_header("Host", "site.test").unwrap();
+        let mut outbound = RequestHeader::build(http::Method::GET, b"/check", None).unwrap();
+        install_forwarded_identity(&mut outbound, &request, Some("203.0.113.9"), "https").unwrap();
+
+        assert_eq!(
+            outbound.headers.get("x-forwarded-for").unwrap(),
+            "203.0.113.9"
+        );
+        assert_eq!(outbound.headers.get("x-real-ip").unwrap(), "203.0.113.9");
+        assert_eq!(outbound.headers.get("x-forwarded-proto").unwrap(), "https");
+        assert_eq!(
+            outbound.headers.get("x-forwarded-host").unwrap(),
+            "site.test"
+        );
+        assert!(
+            !outbound
+                .headers
+                .get("forwarded")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("for=127.0.0.1")
+        );
+    }
 
     #[test]
     fn prepared_subrequest_distinguishes_policies_for_one_upstream() {

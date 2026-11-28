@@ -65,3 +65,48 @@ async fn test_a_path_guard_covers_an_escaped_reserved_character() {
         ]
     );
 }
+
+/// 🛡️ An encoded separator must not step outside a guard's scope.
+///
+/// nginx decodes `%2f` and merges repeated slashes before matching a
+/// location; the guard and the origin then serve one resource. This test uses
+/// a local `respond` so the assertion is about the matcher itself: a request
+/// for `/%2fadmin/secret` must be refused by the `@admin` policy, not fall
+/// through to the public route.
+#[tokio::test]
+async fn a_path_guard_covers_an_encoded_separator() {
+    let config = r#"
+        {
+            admin off
+        }
+
+        http://__PINGCLAIR_TEST_LISTEN__ {
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            @admin path /admin/*
+            access_control @admin {
+                allow_ip 10.0.0.0/8
+            }
+            respond @admin "ADMIN"
+            respond "PUBLIC"
+        }
+    "#;
+    let mut server = TestServer::new_pingclairfile(config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let plain = raw_get(server.address(0), "/admin/secret").await;
+    let encoded = raw_get(server.address(0), "/%2fadmin/secret").await;
+    let dots = raw_get(server.address(0), "/%2e%2e%2fadmin/secret").await;
+    server.stop();
+
+    assert!(plain.starts_with("HTTP/1.1 403"), "{plain}");
+    assert!(
+        encoded.starts_with("HTTP/1.1 403"),
+        "an encoded separator bypassed the guard: {encoded}"
+    );
+    assert!(
+        dots.starts_with("HTTP/1.1 403") || dots.starts_with("HTTP/1.1 404"),
+        "an encoded dot-segment bypassed the guard: {dots}"
+    );
+}

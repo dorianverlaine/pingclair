@@ -65,19 +65,6 @@ fn mentioned_quality(accept_encoding: &str, coding: &str) -> Option<f32> {
     wildcard.filter(|quality| *quality == 0.0)
 }
 
-/// 🤝 The quality the client assigned to `coding`, or `None` if it refused it.
-///
-/// `None` means the client did not accept this coding by name, or refused it.
-/// An explicit name still wins over a wildcard refusal: `*;q=0, gzip` accepts
-/// gzip. A positive wildcard alone leaves the response identity.
-///
-/// Comparison is case-insensitive because `Accept-Encoding: GZIP` is a valid
-/// header that means gzip.
-pub fn quality_for(accept_encoding: &str, coding: &str) -> Option<f32> {
-    let q = mentioned_quality(accept_encoding, coding)?;
-    (q > 0.0).then_some(q)
-}
-
 /// 🏷️ Whether two `Accept-Encoding` tokens name the same coding.
 ///
 /// Case-insensitive, because `Accept-Encoding: GZIP` is valid and means gzip.

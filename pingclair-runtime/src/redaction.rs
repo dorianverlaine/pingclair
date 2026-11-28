@@ -39,6 +39,12 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
 ];
 
 /// Headers never written to a log in cleartext.
+///
+/// 📌 The list is a backstop, not the whole rule. Vendor credentials have an
+/// unbounded set of names (`X-Goog-Api-Key`, `X-Amz-Security-Token`,
+/// `X-Forwarded-Authorization`, …), so a fragment match is what actually keeps
+/// them out. Over-masking costs one unreadable value in a log; under-masking
+/// ships a credential to every log consumer.
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
@@ -48,6 +54,21 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "api-key",
     "x-auth-token",
     "x-csrf-token",
+];
+
+/// Fragments that mark a header name as credential-bearing.
+const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "api-key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "credential",
+    "auth",
+    "session",
+    "key",
 ];
 
 pub const REDACTED: &str = "REDACTED";
@@ -62,9 +83,23 @@ fn is_sensitive_query_key(key: &str) -> bool {
 
 /// 🙈 Whether a header must be redacted before being logged.
 pub fn is_sensitive_header(name: &str) -> bool {
-    SENSITIVE_HEADERS
-        .iter()
-        .any(|needle| name.eq_ignore_ascii_case(needle))
+    let lower = name.to_ascii_lowercase();
+    if SENSITIVE_HEADERS.iter().any(|needle| lower == *needle) {
+        return true;
+    }
+    // 🏷️ A fragment must be a whole hyphen/underscore-delimited suffix:
+    // `X-Goog-Api-Key` and `X-Session-Key` end in `key`, while
+    // `authorization-policy` and `x-cookie-preference` are ordinary headers
+    // that merely happen to contain a credential word.
+    SENSITIVE_HEADER_FRAGMENTS.iter().any(|fragment| {
+        let Some(start) = lower.len().checked_sub(fragment.len()) else {
+            return false;
+        };
+        if !lower.ends_with(fragment) {
+            return false;
+        }
+        start == 0 || matches!(lower.as_bytes().get(start - 1), Some(b'-') | Some(b'_'))
+    })
 }
 
 /// Redact secret-looking parameters out of a query string.
@@ -236,6 +271,12 @@ mod tests {
             "SET-COOKIE",
             "X-Api-Key",
             "Proxy-Authorization",
+            "X-Goog-Api-Key",
+            "X-Amz-Security-Token",
+            "X-Forwarded-Authorization",
+            "X-Session-Key",
+            "DB_PASSWORD",
+            "X-Custom-Secret",
         ] {
             assert!(is_sensitive_header(name), "{name} should be sensitive");
         }
@@ -245,9 +286,9 @@ mod tests {
     }
 
     /// A value that merely *contains* a sensitive word must not trigger
-    /// header redaction — header matching is exact, unlike query keys.
+    /// header redaction — a fragment only counts as a whole suffix.
     #[test]
-    fn header_matching_is_exact_not_substring() {
+    fn header_matching_requires_a_suffix_boundary() {
         assert!(!is_sensitive_header("x-cookie-preference"));
         assert!(!is_sensitive_header("authorization-policy"));
     }

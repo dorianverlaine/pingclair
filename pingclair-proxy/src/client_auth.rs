@@ -118,12 +118,13 @@ impl CompiledClientAuth {
     /// exactly the clients the operator meant to admit — and does it at
     /// handshake time, to a real user, with an error that says nothing useful.
     pub fn compile(config: &ClientAuthConfig) -> Result<Self, String> {
+        let mode = config.resolved_mode();
         let verifies = matches!(
-            config.mode,
+            mode,
             ClientAuthMode::VerifyIfGiven | ClientAuthMode::RequireAndVerify
         );
         let demands_certificate = matches!(
-            config.mode,
+            mode,
             ClientAuthMode::Require | ClientAuthMode::RequireAndVerify
         );
 
@@ -853,11 +854,31 @@ mod tests {
     /// turns a security control into a decoration: without `PEER` no
     /// certificate is ever requested, and without `FAIL_IF_NO_PEER_CERT` a
     /// client that sends nothing is admitted.
+    /// 🛡️ A flat CA is trust material, so omitting `mode` must turn on
+    /// verification. The default used to inspect only `trust_pool`, which made
+    /// `trusted_ca_cert_file` a demand for any certificate rather than a check
+    /// against that CA.
+    #[test]
+    fn a_flat_ca_without_a_mode_verifies() {
+        let config = ClientAuthConfig {
+            trusted_ca_cert_files: vec!["/etc/ssl/clients.pem".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.resolved_mode(),
+            ClientAuthMode::RequireAndVerify,
+            "a CA file is something to verify against"
+        );
+        let compiled = CompiledClientAuth::compile(&config)
+            .expect_err("the path does not exist, so compilation must fail closed");
+        assert!(compiled.contains("clients.pem"), "{compiled}");
+    }
+
     #[test]
     fn each_mode_demands_what_its_name_says() {
-        let compile = |mode| {
+        let compile = |mode: ClientAuthMode| {
             CompiledClientAuth::compile(&ClientAuthConfig {
-                mode,
+                mode: Some(mode),
                 trust_pool: Some(TrustPool::Inline {
                     trust_der: Vec::new(),
                 }),
@@ -894,7 +915,7 @@ mod tests {
     #[test]
     fn a_missing_or_empty_bundle_is_refused_at_compile_time() {
         let missing = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::File {
                 pem_files: vec!["/definitely/not/here.pem".to_string()],
             }),
@@ -906,7 +927,7 @@ mod tests {
         let empty = directory.path().join("empty.pem");
         std::fs::write(&empty, b"").expect("write");
         let result = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::File {
                 pem_files: vec![empty.to_string_lossy().into_owned()],
             }),
@@ -927,7 +948,7 @@ mod tests {
             };
         }
         let result = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(pool),
             ..Default::default()
         });
@@ -945,7 +966,7 @@ mod tests {
         std::fs::write(&bundle, ca_pem.as_bytes()).expect("write");
 
         let from_file = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::File {
                 pem_files: vec![bundle.to_string_lossy().into_owned()],
             }),
@@ -954,7 +975,7 @@ mod tests {
         assert!(from_file.is_ok(), "{from_file:?}");
 
         let from_inline = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::Inline {
                 trust_der: vec![der_base64(&ca_pem)],
             }),
@@ -963,7 +984,7 @@ mod tests {
         assert!(from_inline.is_ok(), "{from_inline:?}");
 
         let garbage = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trust_pool: Some(TrustPool::Inline {
                 trust_der: vec!["not base64 at all !!".to_string()],
             }),
@@ -991,7 +1012,7 @@ mod tests {
         std::fs::write(directory.path().join("key.txt"), "not a certificate").expect("txt");
 
         let compiled = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trusted_leaf_cert_folders: vec![directory.path().display().to_string()],
             ..Default::default()
         })
@@ -1010,7 +1031,7 @@ mod tests {
     #[test]
     fn a_missing_leaf_folder_fails_the_load_rather_than_pinning_nothing() {
         let error = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trusted_leaf_cert_folders: vec!["/nonexistent/leaf/folder".to_string()],
             ..Default::default()
         })
@@ -1028,7 +1049,7 @@ mod tests {
         let (_, leaf_pem) = ca_and_leaf();
         let encoded = der_base64(&leaf_pem);
         let compiled = CompiledClientAuth::compile(&ClientAuthConfig {
-            mode: ClientAuthMode::RequireAndVerify,
+            mode: Some(ClientAuthMode::RequireAndVerify),
             trusted_leaf_certs: vec![encoded.clone(), encoded],
             ..Default::default()
         })
@@ -1091,7 +1112,7 @@ mod tests {
         /// exercises the same store construction a real configuration gets.
         fn trust_store(&self) -> X509Store {
             CompiledClientAuth::compile(&ClientAuthConfig {
-                mode: ClientAuthMode::RequireAndVerify,
+                mode: Some(ClientAuthMode::RequireAndVerify),
                 trust_pool: Some(TrustPool::Inline {
                     trust_der: vec![der_base64(&self.pem)],
                 }),
@@ -1285,7 +1306,7 @@ mod tests {
     fn a_trailing_dot_selects_the_same_policy() {
         let policy = Arc::new(
             CompiledClientAuth::compile(&ClientAuthConfig {
-                mode: ClientAuthMode::Require,
+                mode: Some(ClientAuthMode::Require),
                 ..Default::default()
             })
             .expect("compiles"),
@@ -1308,7 +1329,7 @@ mod tests {
     fn request_policy() -> Arc<CompiledClientAuth> {
         Arc::new(
             CompiledClientAuth::compile(&ClientAuthConfig {
-                mode: ClientAuthMode::Request,
+                mode: Some(ClientAuthMode::Request),
                 ..Default::default()
             })
             .expect("compiles"),

@@ -165,15 +165,6 @@ pub struct RequestContext {
     pub(crate) proxy_index: Option<usize>,
     /// Selected upstream (kept for connection tracking)
     pub upstream: Option<Upstream>,
-    /// Extra headers to add upstream
-    pub headers_upstream: BTreeMap<String, pingclair_core::config::ConfigText>,
-    /// 📋 Upstream request headers to append, from `header_up +Name Value`.
-    pub headers_upstream_add: BTreeMap<String, Vec<pingclair_core::config::ConfigText>>,
-    /// 🚫 Header names to take off the upstream request, from `header_up -Name`.
-    pub headers_upstream_remove: Vec<String>,
-    /// 🔁 Rewrites over an upstream request header's existing value, from
-    /// `header_up >Name find replacement`.
-    pub headers_upstream_replace: Vec<pingclair_core::config::HeaderReplacement>,
     /// 🧭 Transport-neutral downstream response header mutations.
     pub(crate) response_headers: ResponseHeaderPolicy,
     /// 🗜️ Coding agreed between this client's `Accept-Encoding` and the
@@ -356,10 +347,6 @@ impl Default for RequestContext {
             cache_upstream: None,
             cache_size_tracked: false,
             upstream: None,
-            headers_upstream: BTreeMap::new(),
-            headers_upstream_add: BTreeMap::new(),
-            headers_upstream_remove: Vec::new(),
-            headers_upstream_replace: Vec::new(),
             response_headers: ResponseHeaderPolicy::default(),
             negotiated_encoding: None,
             streaming_response: false,
@@ -2281,46 +2268,6 @@ impl PingclairProxy {
         }
     }
 
-    /// Create a new proxy with TLS manager
-    pub fn with_tls(tls_manager: Arc<pingclair_tls::manager::TlsManager>) -> Self {
-        Self {
-            // 🔄 Off until the runtime that bound the plaintext companion port
-            // says otherwise. A proxy built by a test, or one whose
-            // configuration has no automatic HTTPS, must not redirect anything.
-            automatic_https: Arc::new(ArcSwap::from_pointee(None)),
-            tls_manager: Some(tls_manager),
-            alt_svc: Arc::new(ArcSwap::from_pointee(None)),
-            trusted_proxies: Arc::new(TrustedProxyPolicy::from_rules(&[])),
-            header_alias_policy: Arc::default(),
-            proxy_protocol_registry: Arc::new(
-                crate::proxy_protocol::ProxyProtocolRegistry::default(),
-            ),
-            proxy_protocol_required: false,
-            listener_policy: Arc::new(crate::client_auth::PublishedListenerPolicy::new(Arc::new(
-                crate::client_auth::ClientAuthTable::default(),
-            ))),
-            connector: Arc::new(pingora_core::connectors::http::Connector::new(Some(
-                pingora_core::connectors::ConnectorOptions::new(512),
-            ))),
-        }
-    }
-
-    /// 🛡️ Creates a TLS proxy with a pre-parsed trusted-proxy policy.
-    pub fn with_tls_and_trusted_proxies(
-        tls_manager: Arc<pingclair_tls::manager::TlsManager>,
-        trusted_proxies: &[String],
-        proxy_protocol_required: bool,
-    ) -> Self {
-        Self::with_listener_policy(
-            tls_manager,
-            trusted_proxies,
-            proxy_protocol_required,
-            Arc::new(crate::client_auth::PublishedListenerPolicy::new(Arc::new(
-                crate::client_auth::ClientAuthTable::default(),
-            ))),
-        )
-    }
-
     /// 🔐 Creates a proxy bound to one prepared listener-security policy.
     pub fn with_listener_policy(
         tls_manager: Arc<pingclair_tls::manager::TlsManager>,
@@ -3064,6 +3011,32 @@ impl PingclairProxy {
                 ctx.route_index
                     .and_then(|route_index| self.get_proxy_config(state, route_index))
             })
+    }
+
+    /// 🔁 Borrows a route's retry predicate tree, or the shared default.
+    ///
+    /// The callees only read this configuration; cloning the recursive
+    /// predicate tree on every attempt was pure waste.
+    fn retry_policy_or_default(config: Option<&ReverseProxyConfig>) -> &RetryConfig {
+        static DEFAULT: OnceLock<RetryConfig> = OnceLock::new();
+        config
+            .map(|config| config.retry.as_ref())
+            .unwrap_or_else(|| DEFAULT.get_or_init(RetryConfig::default))
+    }
+
+    /// 📦 One atomic clone of the proxy configuration for `header_up`.
+    ///
+    /// The four header collections used to be deep-cloned into `RequestContext`
+    /// on every attempt. They are immutable configuration already held by the
+    /// proxy slot; borrowing the `Arc` keeps the per-request cost to one
+    /// refcount bump.
+    fn request_proxy_arc(&self, ctx: &RequestContext) -> Option<Arc<ReverseProxyConfig>> {
+        let state = ctx.state.as_ref()?;
+        let index = ctx.proxy_index.or_else(|| {
+            ctx.route_index
+                .and_then(|route_index| state.first_proxy_index(route_index))
+        })?;
+        state.proxy_slot(index).map(|slot| Arc::clone(&slot.config))
     }
 
     /// 🌐 Builds an [`HttpPeer`] with the selected upstream protocol and timeouts.
@@ -7316,6 +7289,17 @@ impl ProxyHttp for PingclairProxy {
             return Ok(());
         }
 
+        // 📤 A configured `download_bytes_per_sec` is a promise to every
+        // client, and a cache hit bypasses `upstream_response_body_filter` —
+        // the only place the pacer runs. Serving cached bytes unpaced made the
+        // limit disappear exactly when the cache was working. Refuse the cache
+        // for such routes instead: the origin path is paced, and the cache is
+        // a performance choice rather than a reason to ignore admission policy.
+        if ctx.download_pacer.is_some() {
+            tracing::debug!("🗄️ Cache bypassed because this route has a downstream download limit");
+            return Ok(());
+        }
+
         // 🔑 No scope means the entry could not be told apart from another
         // route's, so this route is not cached at all rather than shared.
         let Some((state, route_index)) = ctx.state.as_ref().zip(ctx.route_index) else {
@@ -7593,6 +7577,14 @@ impl ProxyHttp for PingclairProxy {
         // shares its backing bytes; owned placeholder variables are built only
         // after the selected site's configuration proves they can be observed.
         ctx.orig_uri = session.req_header().uri.clone();
+        // 🛡️ A traversal spelled entirely in escapes is refused before the
+        // ingress can normalize it into a different handler's path. Returning
+        // 404 keeps the answer fail-closed and matches the Caddy/H3 matrix's
+        // contract for a path the site does not own.
+        if crate::http_policy::contains_encoded_traversal(session.req_header().uri.path()) {
+            Self::write_simple_response(session, ctx, 404, "Not Found").await?;
+            return Ok(true);
+        }
 
         // 🛡️ Resolve the client identity once, before any answer can be
         // produced. A refused `Host`, refused framing, or a `Host` that names
@@ -8543,15 +8535,12 @@ impl ProxyHttp for PingclairProxy {
                 "FastCGI route reached HTTP upstream selection",
             ));
         }
-        let retry_policy = proxy_config
-            .as_ref()
-            .map(|config| config.retry.clone())
-            .unwrap_or_default();
+        let retry_policy = Self::retry_policy_or_default(proxy_config);
         if ctx.retry_attempts == 0 {
-            ctx.retry_deadline = crate::retry::deadline(ctx.start_time, &retry_policy);
+            ctx.retry_deadline = crate::retry::deadline(ctx.start_time, retry_policy);
         }
         if ctx.retry_pending {
-            let delay = crate::retry::backoff(&retry_policy);
+            let delay = crate::retry::backoff(retry_policy);
             if !delay.is_zero() {
                 tracing::debug!(
                     route = route_index,
@@ -8615,10 +8604,6 @@ impl ProxyHttp for PingclairProxy {
                 );
             };
             if let Some(proxy_config) = &proxy_config {
-                ctx.headers_upstream = proxy_config.headers_up.clone();
-                ctx.headers_upstream_add = proxy_config.headers_up_add.clone();
-                ctx.headers_upstream_remove = proxy_config.headers_up_remove.clone();
-                ctx.headers_upstream_replace = proxy_config.headers_up_replace.clone();
                 ctx.streaming_response = wants_immediate_flush(proxy_config.flush_interval);
             }
             // ⌛ Only the whole-request deadline bounds this attempt; see the
@@ -8695,10 +8680,6 @@ impl ProxyHttp for PingclairProxy {
 
             Self::enforce_request_deadline(ctx)?;
             if let Some(proxy_config) = &proxy_config {
-                ctx.headers_upstream = proxy_config.headers_up.clone();
-                ctx.headers_upstream_add = proxy_config.headers_up_add.clone();
-                ctx.headers_upstream_remove = proxy_config.headers_up_remove.clone();
-                ctx.headers_upstream_replace = proxy_config.headers_up_replace.clone();
                 ctx.streaming_response = wants_immediate_flush(proxy_config.flush_interval);
             }
             // ⌛ `lb_try_duration` is deliberately absent here. It decides
@@ -8867,27 +8848,32 @@ impl ProxyHttp for PingclairProxy {
         }
 
         let downstream_headers = session.req_header();
+        let proxy_config = self.request_proxy_arc(ctx);
+        let config = proxy_config.as_deref();
         // 🚫 A name the operator deleted counts as configured, so the automatic
         // forwarding header below is not re-added behind their back:
         // `header_up -X-Forwarded-For` means the origin sees no
         // `X-Forwarded-For`, not one this server put there after removing the
         // client's.
         let has_header_up = |name: &str| {
-            ctx.headers_upstream
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case(name))
-                || ctx
-                    .headers_upstream_add
+            config.is_some_and(|config| {
+                config
+                    .headers_up
                     .keys()
                     .any(|key| key.eq_ignore_ascii_case(name))
-                || ctx
-                    .headers_upstream_remove
-                    .iter()
-                    .any(|key| key.eq_ignore_ascii_case(name))
-                || ctx
-                    .headers_upstream_replace
-                    .iter()
-                    .any(|replacement| replacement.field.eq_ignore_ascii_case(name))
+                    || config
+                        .headers_up_add
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    || config
+                        .headers_up_remove
+                        .iter()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    || config
+                        .headers_up_replace
+                        .iter()
+                        .any(|replacement| replacement.field.eq_ignore_ascii_case(name))
+            })
         };
 
         // 🗄️ Configured upstream headers — set, `+` add, `-` remove and the
@@ -8900,16 +8886,18 @@ impl ProxyHttp for PingclairProxy {
         // deletions run before the automatic headers below, so
         // `header_up -Name` also removes whatever the client sent rather than
         // only declining to add one of our own.
-        self.apply_request_header_ops(
-            upstream_request,
-            downstream_headers,
-            ctx,
-            ctx.route_index.unwrap_or(0),
-            &ctx.headers_upstream,
-            &ctx.headers_upstream_add,
-            &ctx.headers_upstream_remove,
-            &ctx.headers_upstream_replace,
-        )?;
+        if let Some(config) = config {
+            self.apply_request_header_ops(
+                upstream_request,
+                downstream_headers,
+                ctx,
+                ctx.route_index.unwrap_or(0),
+                &config.headers_up,
+                &config.headers_up_add,
+                &config.headers_up_remove,
+                &config.headers_up_replace,
+            )?;
+        }
 
         // Add standard proxy headers (only if not already configured by user)
         if !has_header_up("X-Forwarded-Proto") {
@@ -9042,10 +9030,16 @@ impl ProxyHttp for PingclairProxy {
             ));
         }
 
-        let retry_policy = self
-            .request_proxy_config(ctx)
-            .map(|config| config.retry.clone())
-            .unwrap_or_default();
+        let retry_state = ctx.state.clone();
+        let retry_config = retry_state.as_ref().and_then(|state| {
+            ctx.proxy_index
+                .and_then(|proxy_index| state.proxy_config_at(proxy_index))
+                .or_else(|| {
+                    ctx.route_index
+                        .and_then(|route_index| self.get_proxy_config(state, route_index))
+                })
+        });
+        let retry_policy = Self::retry_policy_or_default(retry_config);
         // 💡 An informational response is a prediction about the answer still
         // to come (RFC 8297 §2), not the answer. The breaker keeps only the
         // first verdict it is given, so reporting a `103` here would record
@@ -9104,7 +9098,7 @@ impl ProxyHttp for PingclairProxy {
                 .and_then(|(state, index)| state.route_regex_arc(index, pattern))
         };
         if crate::retry::permits_retry(
-            &retry_policy,
+            retry_policy,
             &facts,
             body_is_empty,
             ctx.retry_attempts,
@@ -9608,21 +9602,18 @@ impl ProxyHttp for PingclairProxy {
             }
         }
 
-        let retry_policy = ctx
-            .state
-            .as_ref()
-            .and_then(|state| {
-                ctx.proxy_index
-                    .and_then(|proxy_index| state.proxy_config_at(proxy_index))
-                    .or_else(|| {
-                        ctx.route_index
-                            .and_then(|route_index| self.get_proxy_config(state, route_index))
-                    })
-            })
-            .map(|config| config.retry.clone())
-            .unwrap_or_default();
+        let retry_state = ctx.state.clone();
+        let retry_config = retry_state.as_ref().and_then(|state| {
+            ctx.proxy_index
+                .and_then(|proxy_index| state.proxy_config_at(proxy_index))
+                .or_else(|| {
+                    ctx.route_index
+                        .and_then(|route_index| self.get_proxy_config(state, route_index))
+                })
+        });
+        let retry_policy = Self::retry_policy_or_default(retry_config);
         let retry = crate::retry::permits_another_attempt(
-            &retry_policy,
+            retry_policy,
             ctx.retry_attempts,
             ctx.retry_deadline,
         );
@@ -9681,10 +9672,16 @@ impl ProxyHttp for PingclairProxy {
             "❌ Proxy error"
         );
 
-        let retry_policy = self
-            .request_proxy_config(ctx)
-            .map(|config| config.retry.clone())
-            .unwrap_or_default();
+        let retry_state = ctx.state.clone();
+        let retry_config = retry_state.as_ref().and_then(|state| {
+            ctx.proxy_index
+                .and_then(|proxy_index| state.proxy_config_at(proxy_index))
+                .or_else(|| {
+                    ctx.route_index
+                        .and_then(|route_index| self.get_proxy_config(state, route_index))
+                })
+        });
+        let retry_policy = Self::retry_policy_or_default(retry_config);
         let retry_buffer_truncated = session.as_ref().retry_buffer_truncated();
         let body_is_empty = session.as_mut().is_body_empty();
         let retry = decide_upstream_error_retry(
@@ -9694,7 +9691,7 @@ impl ProxyHttp for PingclairProxy {
             // 📤 Already the upstream method: `reverse_proxy { method … }`
             // rewrote this header in place before the request went out.
             crate::retry::request_is_repeatable(&session.req_header().method, body_is_empty),
-            &retry_policy,
+            retry_policy,
             ctx.retry_attempts,
             ctx.retry_deadline,
         );
@@ -9971,6 +9968,23 @@ impl ProxyHttp for PingclairProxy {
             .response_written()
             .map(|resp| resp.status.as_u16())
             .unwrap_or(ctx.response_status);
+
+        // 🗄️ A cache hit never enters `upstream_response_body_filter`, which is
+        // where the body-only counter lives. For cacheable GET/HEAD responses
+        // the stored `Content-Length` describes the body that was just written;
+        // use it so the access log and the response-size metric do not report
+        // a successful transfer as zero bytes. Chunked hot entries without a
+        // declared length keep the counter they have.
+        if ctx.response_bytes == 0
+            && matches!(session.cache.phase(), pingora_cache::CachePhase::Hit)
+            && let Some(length) = session
+                .response_written()
+                .and_then(|response| response.headers.get(http::header::CONTENT_LENGTH))
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        {
+            ctx.response_bytes = length;
+        }
 
         let req_header = session.req_header();
         let method = req_header.method.as_str();

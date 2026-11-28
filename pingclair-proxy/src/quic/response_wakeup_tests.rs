@@ -16,7 +16,7 @@ async fn an_applied_response_event_does_not_wait_for_another_packet() {
         streams: HashMap::from([(0, StreamState::default())]),
         resp_tx,
         resp_rx,
-        deferred: None,
+        deferred: std::collections::VecDeque::new(),
         response_write_pending: false,
         body_notify: Arc::new(Notify::new()),
         tls_identity: None,

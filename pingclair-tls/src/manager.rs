@@ -23,10 +23,14 @@ struct CachedCert {
     certified_key: Arc<rustls::sign::CertifiedKey>,
     /// ⏰ Records the Unix timestamp when this cache entry expires.
     expires_at: u64,
-    /// 🕰️ Records the Unix timestamp when this certificate was cached.
-    #[allow(dead_code)]
-    cached_at: u64,
 }
+
+/// 🔢 Hard ceiling on parsed rustls keys held by one manager.
+///
+/// The key is the requested server name, which a wildcard certificate lets a
+/// client vary freely. The resolver has its own cache; both are bounded so the
+/// handshake path cannot grow one map per random SNI until OOM.
+const CERT_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// 📜 A complete manual-certificate table validated but not yet published.
 pub struct PreparedManualCerts {
@@ -168,41 +172,6 @@ impl TlsManager {
         let mut manager = Self::new_with_memory_challenges(None, store_path);
         manager.auto_https = Some(Arc::new(AutoHttps::with_issuer(config, store, issuer)));
         manager
-    }
-
-    /// 🧰 Creates a TLS manager with a custom persistent challenge path.
-    pub async fn new_with_custom_challenge_path(
-        config: Option<AutoHttpsConfig>,
-        store_path: &std::path::Path,
-        challenge_storage_path: &std::path::Path,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let challenge_handler =
-            Arc::new(PersistentChallengeHandler::new(challenge_storage_path.to_path_buf()).await?);
-
-        let auto_https = if let Some(config) = config {
-            let store = Arc::new(CertStore::from_auto_https(&config, store_path));
-            // 📁 Hydrate the persisted certificate cache like the main
-            // constructor does; a custom challenge path must not change
-            // certificate discovery semantics.
-            store.init().await?;
-            Some(Arc::new(AutoHttps::new(config, store)))
-        } else {
-            None
-        };
-
-        Ok(Self {
-            auto_https,
-            challenge_handler: challenge_handler.clone() as Arc<dyn ChallengeHandler>,
-            manual_pem_certs: RwLock::new(HashMap::new()),
-            internal_ca: Arc::new(InternalCa::new(store_path)),
-            internal_domains: RwLock::new(HashSet::new()),
-            public_issuance_domains: RwLock::new(HashSet::new()),
-            cached_certs: RwLock::new(HashMap::new()),
-            cache_ttl: Duration::from_secs(3600),
-            challenge_policy: ArcSwap::from_pointee(ChallengePolicy::uniform(
-                ChallengeSolver::http01(challenge_handler as Arc<dyn ChallengeHandler>),
-            )),
-        })
     }
 
     /// Initializes the manager (async steps)
@@ -598,15 +567,28 @@ impl TlsManager {
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(0))
             .as_secs();
-        self.cached_certs.write().insert(
-            domain.to_string(),
-            CachedCert {
-                certified_key: key.clone(),
-                expires_at: current_time + self.cache_ttl.as_secs(),
-                cached_at: current_time,
-            },
-        );
-        tracing::info!(
+        if self.cached_certs.read().len() >= CERT_CACHE_MAX_ENTRIES {
+            self.cleanup_expired_cache();
+        }
+        {
+            let mut cache = self.cached_certs.write();
+            if !cache.contains_key(domain)
+                && cache.len() >= CERT_CACHE_MAX_ENTRIES
+                && let Some(victim) = cache.keys().next().cloned()
+            {
+                cache.remove(&victim);
+            }
+            cache.insert(
+                domain.to_string(),
+                CachedCert {
+                    certified_key: key.clone(),
+                    expires_at: current_time + self.cache_ttl.as_secs(),
+                },
+            );
+        }
+        // 📉 DEBUG, not INFO: the key is the requested SNI, and a wildcard
+        // certificate lets a client generate a new one per handshake.
+        tracing::debug!(
             "🔐 Cached a parsed certificate for {} for {}s",
             domain,
             self.cache_ttl.as_secs()
@@ -742,11 +724,6 @@ impl TlsManager {
         cache_guard.retain(|_domain, cached| current_time < cached.expires_at);
 
         tracing::debug!("🧹 Cleaned expired certificate cache entries");
-    }
-
-    /// ⏳ Updates the parsed certificate cache lifetime.
-    pub fn set_cache_ttl(&mut self, ttl: Duration) {
-        self.cache_ttl = ttl;
     }
 }
 

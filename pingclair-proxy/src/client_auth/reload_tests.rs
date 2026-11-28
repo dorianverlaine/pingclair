@@ -17,7 +17,7 @@ fn table(config: &ClientAuthConfig) -> Arc<ClientAuthTable> {
 
 fn config(mode: ClientAuthMode) -> ClientAuthConfig {
     ClientAuthConfig {
-        mode,
+        mode: Some(mode),
         ..Default::default()
     }
 }
@@ -45,7 +45,7 @@ fn every_mode_transition_invalidates_connections() {
     for before in &modes {
         for after in &modes {
             let make = |mode: &ClientAuthMode| ClientAuthConfig {
-                mode: *mode,
+                mode: Some(*mode),
                 trusted_ca_certs: vec![super::tests::der_base64(&ca)],
                 ..Default::default()
             };
@@ -68,7 +68,7 @@ fn certificate_content_not_paths_or_pem_layout_decides_the_revision() {
     std::fs::write(&roots, &ca).unwrap();
     std::fs::write(&pinned, &leaf).unwrap();
     let config = ClientAuthConfig {
-        mode: ClientAuthMode::RequireAndVerify,
+        mode: Some(ClientAuthMode::RequireAndVerify),
         trust_pool: Some(TrustPool::Combined {
             sources: vec![TrustPool::File {
                 pem_files: vec![roots.display().to_string()],

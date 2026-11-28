@@ -760,7 +760,13 @@ pub(crate) fn authority_host(authority: &str) -> &str {
     }
     authority
         .rsplit_once(':')
-        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+        // 🌐 An empty port (`example.com:`) names the same host as
+        // `example.com`: `url.Hostname`, nginx's `$host` and Go's
+        // `net.SplitHostPort` all treat it that way. Leaving the colon in the
+        // lookup let that spelling miss the named site and fall into the
+        // catch-all, which is a routing bypass when the named site carries a
+        // guard.
+        .filter(|(_, port)| port.is_empty() || port.bytes().all(|byte| byte.is_ascii_digit()))
         .map_or(authority, |(host, _)| host)
 }
 
@@ -1855,23 +1861,29 @@ pub(crate) fn trim_field_value_ows(value: &[u8]) -> &[u8] {
 fn padded_replacements(
     headers: &HeaderMap,
 ) -> Vec<(http::header::HeaderName, Vec<http::header::HeaderValue>)> {
+    // 🏎️ Scan before allocating. The old version built a `Vec` per header
+    // name and copied every value into a new `HeaderValue` — even though the
+    // overwhelming majority of requests have no padding anywhere. This runs on
+    // every proxied request and response, so a normal request paid dozens of
+    // allocations for a rewrite that never happened.
     let mut replacements = Vec::new();
     for name in headers.keys() {
-        let mut padded = false;
-        let mut values = Vec::new();
-        for value in headers.get_all(name) {
-            let raw = value.as_bytes();
-            let trimmed = trim_field_value_ows(raw);
-            if trimmed.len() != raw.len() {
-                padded = true;
-            }
-            values.push(
-                http::header::HeaderValue::from_bytes(trimmed).unwrap_or_else(|_| value.clone()),
-            );
+        let padded = headers
+            .get_all(name)
+            .iter()
+            .any(|value| trim_field_value_ows(value.as_bytes()).len() != value.as_bytes().len());
+        if !padded {
+            continue;
         }
-        if padded {
-            replacements.push((name.clone(), values));
-        }
+        let values: Vec<_> = headers
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                let trimmed = trim_field_value_ows(value.as_bytes());
+                http::header::HeaderValue::from_bytes(trimmed).unwrap_or_else(|_| value.clone())
+            })
+            .collect();
+        replacements.push((name.clone(), values));
     }
     replacements
 }
@@ -2281,6 +2293,31 @@ pub fn request_host_is_valid(raw: &[u8]) -> bool {
 /// interior `//` would rewrite a target an upstream may have signed (#275).
 /// Returns `None` when the path is already normal, so the common request pays
 /// for a scan and no allocation.
+/// 🛡️ Whether a request target encodes both a dot and a separator.
+///
+/// `%2e%2e%2f` is a traversal spelled entirely in escapes. Decoding it would
+/// turn a handler path such as `/tpl/../secret` into `/secret`, outside the
+/// route that owns it; refusing the spelling before routing keeps the decision
+/// fail-closed without letting a raw fallback run a handler its guard was not
+/// evaluated for. A literal `%2e%2f` in a filename is not a name any URL needs
+/// to spell, so refusing it is the safe trade.
+pub(crate) fn contains_encoded_traversal(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut encoded_dot = false;
+    let mut encoded_separator = false;
+    for window in bytes.windows(3) {
+        if window.eq_ignore_ascii_case(b"%2e") {
+            encoded_dot = true;
+        } else if window.eq_ignore_ascii_case(b"%2f") {
+            encoded_separator = true;
+        }
+        if encoded_dot && encoded_separator {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn normalize_request_path(path: &str) -> Option<String> {
     // 🧾 The query comes off first, before anything is decoded or resolved. It
     // is not a path, and normalizing it like one is wrong: `decode_encoded_dots`
@@ -3022,8 +3059,20 @@ mod tests {
     }
 
     #[test]
+    fn encoded_traversal_is_recognized_before_decoding() {
+        assert!(contains_encoded_traversal(
+            "/tpl/%2e%2e%2f%2e%2e%2fetc%2fpasswd"
+        ));
+        assert!(contains_encoded_traversal("/%2E%2Fadmin"));
+        assert!(!contains_encoded_traversal("/%2fadmin/secret"));
+        assert!(!contains_encoded_traversal("/file%2Etxt"));
+        assert!(!contains_encoded_traversal("/ordinary/path"));
+    }
+
+    #[test]
     fn authority_host_supports_ports_and_bracketed_ipv6() {
         assert_eq!(authority_host("example.com:8443"), "example.com");
+        assert_eq!(authority_host("example.com:"), "example.com");
         assert_eq!(authority_host("example.com"), "example.com");
         assert_eq!(authority_host("[2001:db8::1]:443"), "2001:db8::1");
         assert_eq!(authority_host("2001:db8::1"), "2001:db8::1");

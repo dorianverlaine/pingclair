@@ -41,7 +41,11 @@ impl PingclairConnectionFilter {
             return true;
         }
 
-        let ip = addr.ip();
+        // 🛡️ A dual-stack socket reports an IPv4 client as `::ffff:a.b.c.d`,
+        // and an IPv4 CIDR does not contain that IPv6 value. Normalize first:
+        // otherwise `deny 10.0.0.0/8` blocks every IPv4 listener but silently
+        // does nothing on the default `[::]` one.
+        let ip = crate::server::canonical_client_ip(addr.ip());
         for cidr in &self.blocked_cidrs {
             if cidr.contains(&ip) {
                 tracing::debug!("🚫 Blocked connection from {} (matched {})", ip, cidr);
@@ -99,6 +103,23 @@ mod tests {
         // Edge case: Allowed IP just outside CIDR
         let addr4: SocketAddr = "192.168.2.1:80".parse().unwrap();
         assert!(filter.should_accept(Some(&addr4)).await);
+    }
+
+    #[tokio::test]
+    async fn a_mapped_ipv4_peer_is_blocked_by_one() {
+        let blocked = vec!["127.0.0.1/32".parse().unwrap()];
+        let filter = PingclairConnectionFilter::new(blocked);
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:8080".parse().unwrap();
+        assert!(
+            !filter.should_accept(Some(&mapped)).await,
+            "an IPv4-mapped peer must match the IPv4 CIDR"
+        );
+        let mapped_private: SocketAddr = "[::ffff:10.1.2.3]:8080".parse().unwrap();
+        assert!(
+            !PingclairConnectionFilter::new(vec!["10.0.0.0/8".parse().unwrap()])
+                .should_accept(Some(&mapped_private))
+                .await
+        );
     }
 
     #[tokio::test]

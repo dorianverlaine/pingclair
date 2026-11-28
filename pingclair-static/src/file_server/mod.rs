@@ -53,7 +53,6 @@ mod serve;
 mod stream;
 mod validators;
 
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -320,10 +319,15 @@ pub struct FileServer {
     /// Prebuilt response metadata per file identity (path, mtime, size).
     /// The values themselves are immutable `Arc`s, so a hit clones one
     /// pointer and a few `HeaderValue`s instead of reformatting dates,
-    /// ETags, and content lengths on every request. Read via `ArcSwap` so a
-    /// hit is one atomic load and never takes a lock; the write mutex is
-    /// only contended on a cache miss. Bounded by a hard entry cap.
-    meta_cache: ArcSwap<HashMap<MetaKey, Arc<FileMeta>>>,
+    /// ETags, and content lengths on every request. Bounded by a hard entry
+    /// cap.
+    ///
+    /// 🔒 A `RwLock` rather than `ArcSwap`: the map is mutated on a miss, and
+    /// the old copy-on-write publication cloned every entry on **every** miss
+    /// once the cache held thousands of files. Reads take the lock only for a
+    /// hash lookup and a pointer clone; the lock is never held across an
+    /// `.await`.
+    meta_cache: std::sync::RwLock<HashMap<MetaKey, Arc<FileMeta>>>,
     meta_write: Mutex<()>,
     /// 🧮 All routes compete for the same metadata slots, including during reload.
     meta_budget: Arc<Budget>,
@@ -471,7 +475,7 @@ impl FileServer {
             ),
             config,
             meta_budget: METADATA.clone(),
-            meta_cache: ArcSwap::from_pointee(HashMap::new()),
+            meta_cache: std::sync::RwLock::new(HashMap::new()),
             meta_write: Mutex::new(()),
             compress_cache: Mutex::new(BodyCache::new(COMPRESSED.clone())),
             content_cache: Mutex::new(BodyCache::new(CONTENT.clone())),

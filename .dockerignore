@@ -11,6 +11,29 @@
 /target
 **/target
 
+# 🔐 Private material that a build context must never carry. `.gitignore`
+# already keeps it out of the repository; a local `docker build` reads the
+# working tree, not git, so these patterns are what stops certificate keys,
+# environment files, and security review notes from reaching the daemon. The
+# `**/` forms are repeated because a bare `*.pem` only matches the context
+# root; the recursive pattern is what also catches a fixture deeper in the tree.
+security-findings/
+.plan-snapshots/
+verification/
+*.pem
+*.key
+.env*
+**/*.pem
+**/*.key
+**/.env*
+
+# 🚫 Vendored trees whose `.gitignore` override is absent: they are local
+# experiments, not part of the dependency graph. The four maintained vendor
+# trees — `quiche`, `pingora-core`, `pingora-proxy`, and `foundations-compat` —
+# stay in the context because `[patch.crates-io]` reads them.
+vendor/h2/
+vendor/pingora-header-serde/
+
 # 📄 Evidence and planning material the binary never reads.
 benchmarks/results
 docs

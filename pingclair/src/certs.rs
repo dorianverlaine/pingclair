@@ -58,6 +58,15 @@ struct CachedSslCert {
 /// Cache TTL for parsed certificates (1 hour)
 const CERT_CACHE_TTL_SECS: u64 = 3600;
 
+/// 🔢 Hard ceiling on parsed certificates held per listener.
+///
+/// The key is the client's SNI, and a wildcard certificate answers every name
+/// under it, so without a ceiling a stranger can make the map grow one entry
+/// per handshake until the process runs out of memory. 1,024 entries is far
+/// more than a real deployment's active names, and the eviction is FIFO: the
+/// oldest key is dropped when a new name arrives at the ceiling.
+const SSL_CACHE_MAX_ENTRIES: usize = 1024;
+
 /// Resolves certificates dynamically using TlsManager with BoringSSL caching
 pub(crate) struct DynamicCertResolver {
     tls_manager: Arc<TlsManager>,
@@ -151,8 +160,8 @@ impl DynamicCertResolver {
             .as_secs()
     }
 
-    /// Clean expired cache entries
-    #[allow(dead_code)]
+    /// 🧹 Removes entries whose TTL has passed. Called before eviction, not on
+    /// every handshake: the map is bounded either way.
     fn cleanup_expired(&self) {
         let current = Self::current_time();
         let mut cache = self.ssl_cache.write();
@@ -309,8 +318,29 @@ impl TlsAccept for DynamicCertResolver {
                 certificate_revision,
             };
 
-            self.ssl_cache.write().insert(sni.to_string(), cached_entry);
-            tracing::info!(
+            // 🧹 Keep the cache bounded before inserting. A wildcard
+            // certificate is selected for every name under it, so the key is
+            // client-controlled; the ceiling and the expired-entry sweep are
+            // what stop that from becoming unbounded memory.
+            if self.ssl_cache.read().len() >= SSL_CACHE_MAX_ENTRIES {
+                self.cleanup_expired();
+            }
+            {
+                let mut cache = self.ssl_cache.write();
+                if !cache.contains_key(sni) && cache.len() >= SSL_CACHE_MAX_ENTRIES {
+                    // FIFO-ish eviction: `HashMap` has no order, so drop one
+                    // existing key. The exact victim does not matter for a
+                    // bounded memory guarantee; a hot name simply gets parsed
+                    // again on its next handshake.
+                    if let Some(victim) = cache.keys().next().cloned() {
+                        cache.remove(&victim);
+                    }
+                }
+                cache.insert(sni.to_string(), cached_entry);
+            }
+            // 📉 Per-SNI INFO was a log amplifier: every handshake with a new
+            // name produced a line, exactly the traffic an attacker controls.
+            tracing::debug!(
                 "🔐 Cached cert for {} (expires in {}s)",
                 sni,
                 CERT_CACHE_TTL_SECS

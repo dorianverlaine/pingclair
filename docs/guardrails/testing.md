@@ -18,8 +18,8 @@
 
   > 🎯 **The operable rule**: duplicated build configuration gets **deleted**,
   > not kept in sync by discipline. The root one was removed on 2026-08-05,
-  > `deployment/Dockerfile` is the only one left, and the `docker-image` job in
-  > `ci.yml` builds it every time.
+  > `deployment/Dockerfile` is the only one left, and the `build` job in
+  > `.github/workflows/docker.yml` builds it every time.
 
 - **A green unit test can be checking the right thing at the wrong layer.**
   When `lb_policy header X-Session` was added on 2026-08-04, it came with

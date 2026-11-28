@@ -375,7 +375,11 @@ jobs:
     # `always()` here is about the dispatch path above, where the job this needs
     # is skipped because there is nothing to build — the mirror still has to run.
     needs: [publish-release]
-    if: ${{ always() && (github.event_name != 'push' || needs.publish-release.result == 'success') }}
+    # 🛡️ A dispatch runs the `publish_r2_release.py` from the selected ref with
+    # the R2 publisher credentials. Restrict that path to `main`: a recovery
+    # mirror of an old tag does not need arbitrary branch code to have the
+    # bucket token, and a protected environment alone is not a ref check.
+    if: ${{ always() && (github.event_name != 'push' || needs.publish-release.result == 'success') && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # 🔐 The publisher credential lives in an environment rather than in the

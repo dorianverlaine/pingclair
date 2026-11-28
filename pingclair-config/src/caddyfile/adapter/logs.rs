@@ -6,6 +6,40 @@ use super::args::{parse_positive_usize, parse_required_duration};
 use crate::caddyfile::parser::ast::*;
 use crate::caddyfile::parser::caddy_ast::{Block, Directive};
 
+/// 🔎 Applies one `format filter` field operation.
+///
+/// Only `delete` is implemented. `mask`, `hash` and `replace` used to be
+/// accepted and silently ignored, which is worse than refusing them: an
+/// operator who wrote `mask` on a custom credential header got the value
+/// written to disk in clear text. A load error is visible; a secret in a log
+/// is not.
+fn apply_filter_operation(
+    filter: &mut LogFilter,
+    field: String,
+    operation: Option<&str>,
+) -> Result<(), AdapterError> {
+    match operation {
+        Some("delete") => {
+            filter.exclude.push(field);
+            Ok(())
+        }
+        Some(operation @ ("mask" | "hash" | "replace")) => Err(AdapterError::UnsupportedFeature(
+            "log format filter".into(),
+            format!(
+                "`{operation}` on `{field}` is not implemented; only `delete` is supported,                      so this configuration is refused instead of logging the value in clear text"
+            ),
+        )),
+        Some(other) => Err(AdapterError::InvalidArgument(
+            "log format filter".into(),
+            format!("unknown operation `{other}` on `{field}` (expected delete)"),
+        )),
+        None => Err(AdapterError::InvalidArgument(
+            "log format filter".into(),
+            format!("`{field}` needs an operation; only `delete` is supported"),
+        )),
+    }
+}
+
 // MARK: - Log Block
 
 /// 🔢 Refuses a permission value the runtime could not apply.
@@ -187,23 +221,24 @@ pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
                                     && let Some(fields_block) = fb_d.block
                                 {
                                     for field_d in fields_block.directives {
-                                        // field_name "delete" → exclude field
-                                        if field_d.args.first().map(|a| a.as_str())
-                                            == Some("delete")
-                                        {
-                                            filter.exclude.push(field_d.name);
-                                        }
+                                        apply_filter_operation(
+                                            &mut filter,
+                                            field_d.name,
+                                            field_d.args.first().map(String::as_str),
+                                        )?;
                                     }
                                 } else {
                                     // 🔎 Flat filter directives name a field
                                     // path and an operation, e.g.
                                     // `request>headers>Authorization delete`.
-                                    // `delete` is honoured; the replace/hash/
-                                    // mask operations are parsed and ignored
-                                    // until the formatter implements them.
-                                    if fb_d.args.first().map(|a| a.as_str()) == Some("delete") {
-                                        filter.exclude.push(fb_d.name.clone());
-                                    }
+                                    // `delete` is honoured; the other
+                                    // operations are refused rather than
+                                    // silently logging the value.
+                                    apply_filter_operation(
+                                        &mut filter,
+                                        fb_d.name,
+                                        fb_d.args.first().map(String::as_str),
+                                    )?;
                                 }
                             }
                             format.filter = Some(filter);
