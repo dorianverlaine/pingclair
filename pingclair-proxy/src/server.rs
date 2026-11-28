@@ -5504,7 +5504,10 @@ impl PingclairProxy {
                 Ok(false)
             }
             HandlerConfig::Pipeline { handlers } => {
-                let mut current_path = path.to_string();
+                // 🏎️ Borrow the routed path until a handler actually rewrites
+                // it. The old `to_string()` allocated on every pipeline even
+                // when no element changed the URI.
+                let mut current_path = std::borrow::Cow::Borrowed(path);
                 // 🧭 A file server must not shadow a proxy in the same chain:
                 // the proxy runs in Pingora's upstream phase, after local
                 // handlers. The answer is computed at most once per request,
@@ -5517,7 +5520,7 @@ impl PingclairProxy {
                         element_precompile,
                         session,
                         ctx,
-                        &current_path,
+                        current_path.as_ref(),
                     ) {
                         MatcherVerdict::Match => {}
                         MatcherVerdict::NoMatch => continue,
@@ -5537,7 +5540,7 @@ impl PingclairProxy {
                                     precompile,
                                     session,
                                     ctx,
-                                    &current_path,
+                                    current_path.as_ref(),
                                 );
                                 shadowed_by_proxy = Some(value);
                                 value
@@ -5552,7 +5555,7 @@ impl PingclairProxy {
                             session,
                             ctx,
                             handler,
-                            &current_path,
+                            current_path.as_ref(),
                             route_index,
                             element_precompile,
                         )
@@ -5560,10 +5563,17 @@ impl PingclairProxy {
                     {
                         return Ok(true);
                     }
-                    current_path = ctx
-                        .rewritten_path
-                        .take()
-                        .unwrap_or_else(|| session.req_header().uri.path().to_string());
+                    current_path = match ctx.rewritten_path.take() {
+                        Some(rewritten) => std::borrow::Cow::Owned(rewritten),
+                        None => {
+                            let current = session.req_header().uri.path();
+                            if current == current_path.as_ref() {
+                                current_path
+                            } else {
+                                std::borrow::Cow::Owned(current.to_string())
+                            }
+                        }
+                    };
                 }
                 Ok(false)
             }
