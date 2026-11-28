@@ -28,9 +28,9 @@
 //!   [`IN_MEMORY_CERT_SENTINEL`]. Because the lookup is a callback rather than
 //!   a snapshot, an ACME renewal applies to the next handshake with no
 //!   restart.
-//! - 🧭 Every HTTP/3 request is dispatched to a tokio task that reuses
-//!   [`PingclairProxy::match_route_index`] (the same route matcher as the
-//!   H1/H2 path). Response bytes flow back over a per-connection channel and
+//! - 🧭 Every HTTP/3 request is dispatched to a tokio task that reuses the
+//!   same router as the H1/H2 path. Response bytes flow back over a
+//!   per-connection channel and
 //!   are written through quiche with real flow control (pending buffers +
 //!   writable-stream events), so large static files and upstream responses
 //!   are streamed, never buffered whole.

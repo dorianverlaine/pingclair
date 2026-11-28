@@ -2580,57 +2580,6 @@ impl PingclairProxy {
         tracing::info!("♻️ Configuration reloaded successfully");
     }
 
-    /// Resolve a request to a handler state
-    /// Used by HTTP/3 server to reuse routing logic
-    pub fn match_route(
-        &self,
-        host: &str,
-        path: &str,
-        method: &str,
-        headers: &pingora_http::RequestHeader,
-        addresses: RequestAddresses,
-        vars: Option<&mut std::collections::BTreeMap<String, String>>,
-    ) -> Option<(Arc<ProxyState>, Option<usize>, Option<HandlerConfig>)> {
-        self.match_route_index(host, path, method, headers, addresses, vars)
-            .map(|(state, route_index)| {
-                let handler = route_index
-                    .and_then(|index| state.config.routes.get(index))
-                    .map(|route| route.handler.clone());
-                (state, route_index, handler)
-            })
-    }
-
-    /// 🧭 Resolves a route without cloning its complete handler tree.
-    pub(crate) fn match_route_index(
-        &self,
-        host: &str,
-        path: &str,
-        method: &str,
-        headers: &pingora_http::RequestHeader,
-        addresses: RequestAddresses,
-        vars: Option<&mut std::collections::BTreeMap<String, String>>,
-    ) -> Option<(Arc<ProxyState>, Option<usize>)> {
-        // 🏠 Resolves the immutable state published for this virtual host.
-        let state = self.get_state(host)?;
-
-        // 🔐 Matches the HTTPS transport used by the in-process H3 adapter.
-        let protocol = "https";
-
-        let route_index = state
-            .router
-            .match_normalized_request(
-                path,
-                method,
-                &headers.headers,
-                host,
-                addresses,
-                protocol,
-                vars,
-            )
-            .map(|route| route.index);
-        Some((state, route_index))
-    }
-
     /// 🔄 The `Location` for a request whose `Host` matches no site, when it
     /// arrived on the plaintext port an automatic HTTPS redirect owns.
     ///
@@ -2692,6 +2641,7 @@ impl PingclairProxy {
     /// 1. Exact hostname match (`api.example.com`)
     /// 2. Wildcard match (`*.example.com`) — checks all registered wildcard hosts
     /// 3. Default catch-all server
+    #[cfg(test)]
     pub(crate) fn get_state(&self, host: &str) -> Option<Arc<ProxyState>> {
         self.listener_policy.generation().routes().get(host)
     }
