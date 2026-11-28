@@ -379,3 +379,84 @@ async fn cli_stdin_startup_survives_reload_signals() {
         );
     }
 }
+
+/// 🚫 A configuration with nothing to serve is refused by both commands.
+///
+/// A Docker `restart: unless-stopped` restarted the old process forever while
+/// systemd's `Restart=on-failure` treated its exit 0 as a clean stop, and
+/// neither supervisor could see that the file named nothing. The refusal must
+/// happen before a listener is attempted, and both commands must agree.
+#[test]
+fn cli_refuses_a_configuration_with_nothing_to_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.Pingclairfile");
+    std::fs::write(&empty, "").unwrap();
+    let store = dir.path().join("store");
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+
+    let validate = Command::new(bin)
+        .args(["validate", empty.to_str().unwrap()])
+        .env("PINGCLAIR_TLS_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        !validate.status.success(),
+        "`validate` accepted a configuration with no site, listener, or admin API"
+    );
+    let message = String::from_utf8_lossy(&validate.stderr);
+    assert!(
+        message.contains("serves nothing") && message.contains("allow_empty"),
+        "the refusal must name the problem and the escape hatch: {message}"
+    );
+
+    let run = Command::new(bin)
+        .args(["run", empty.to_str().unwrap()])
+        .env("PINGCLAIR_TLS_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        !run.status.success(),
+        "`run` exited successfully without ever listening"
+    );
+    let message = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        message.contains("serves nothing"),
+        "`run` must report the same refusal as `validate`: {message}"
+    );
+}
+
+/// 🧯 `allow_empty` is the explicit opt-in for an idle process.
+///
+/// The escape hatch exists so an operator who really means "serve nothing"
+/// gets a document that validates, and a process that exits 0 deliberately
+/// rather than one a supervisor mistakes for a failed start.
+#[test]
+fn cli_allow_empty_accepts_an_explicitly_idle_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let idle = dir.path().join("idle.Pingclairfile");
+    std::fs::write(&idle, "{\n\tallow_empty\n}\n").unwrap();
+    let store = dir.path().join("store");
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+
+    let validate = Command::new(bin)
+        .args(["validate", idle.to_str().unwrap()])
+        .env("PINGCLAIR_TLS_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        validate.status.success(),
+        "`allow_empty` must make an idle document valid: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+
+    let run = Command::new(bin)
+        .args(["run", idle.to_str().unwrap()])
+        .env("PINGCLAIR_TLS_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "an explicitly idle process must exit 0: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

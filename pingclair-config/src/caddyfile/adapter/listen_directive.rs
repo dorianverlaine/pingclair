@@ -309,6 +309,9 @@ mod tests {
     #[test]
     fn validation_refuses_more_than_one_default_bind() {
         let mut config = pingclair_core::config::PingclairConfig::default();
+        // 🧪 This test is about a global option, not about serving; the
+        // explicitly empty document says so.
+        config.global.allow_empty = true;
         config.global.default_bind = vec!["127.0.0.1".to_string(), "::1".to_string()];
         let error = crate::compiler::validate_config(&config)
             .expect_err("refused")

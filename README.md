@@ -145,6 +145,27 @@ through the Admin API, or restart to hand ownership back to the file.
 See the [installation guide](https://pingclair.com/start/install/) for Docker,
 service management, verification, removal, and troubleshooting.
 
+### Release binaries and containers
+
+The `pingclair-linux-x86_64.tar.gz` and `pingclair-linux-aarch64.tar.gz` assets
+are dynamically linked Linux binaries built on Ubuntu 24.04. They require glibc
+2.39 or newer and the GNU C++ runtime — `libstdc++.so.6`, `libgcc_s.so.1`, and
+`libm.so.6` alongside `libc.so.6`. `ldd pingclair` lists what a given host must
+provide. Copying the tarball's binary into `FROM scratch` or a distroless image
+fails with `no such file or directory`, because the dynamic loader is part of
+the glibc the image is missing.
+
+For containers, use the published image, which already carries that runtime:
+
+```bash
+docker run --rm ghcr.io/dorianverlaine/pingclair:latest version
+```
+
+The image is built from [`deployment/Dockerfile`](deployment/Dockerfile), runs
+as the unprivileged `pingclair` user, and keeps its state on the
+`/var/lib/pingclair` volume. Pin a version tag rather than `latest` for a
+deployment.
+
 ### Build from source
 
 Building the current branch requires the repository's pinned Rust toolchain:

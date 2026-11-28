@@ -84,6 +84,9 @@ mod tests {
     fn expected_underscore_headers_reject_invalid_entries_on_all_paths() {
         for entry in ["x-probe", "*", "x_*_bad", "x_é", "x_ bad", "x_:bad"] {
             let mut config = PingclairConfig::default();
+            // 🧪 This test is about header spelling, not about serving; the
+            // explicitly empty document says so.
+            config.global.allow_empty = true;
             config.global.expected_underscore_headers = vec![entry.to_owned()];
             assert!(validate(&config).is_err(), "global: {entry}");
             config.global.expected_underscore_headers.clear();

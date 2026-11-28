@@ -70,6 +70,13 @@ pub struct GlobalBlock {
     /// answer. See [`pingclair_core::config::MetricsOptions::merge`].
     pub metrics_options: pingclair_core::config::MetricsOptions,
     pub auto_https: Option<AutoHttpsMode>,
+    /// 🚫 Whether an otherwise empty document is a deliberate choice rather
+    /// than a configuration that failed to say what to serve.
+    ///
+    /// A Pingclairfile with no site, no `layer4` listener, and no enabled
+    /// Admin API is refused by `validate` and `run`; this global flag is the
+    /// explicit opt-in for a process that is meant to sit idle.
+    pub allow_empty: bool,
     pub admin: Option<AdminDirective>,
     /// 🔐 Caddy's global `local_certs` toggle: default automation uses the
     /// built-in local authority instead of public ACME.

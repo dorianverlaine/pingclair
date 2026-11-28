@@ -14,6 +14,47 @@ fact.
 
 ## [Unreleased]
 
+### 🚫 A configuration with nothing to serve is refused
+
+`pingclair validate` and `pingclair run` no longer accept a configuration that
+names no HTTP site, no `layer4` listener, and no enabled Admin API. Such a
+document used to print a warning and exit 0, so Docker's
+`restart: unless-stopped` restarted it forever while systemd's
+`Restart=on-failure` treated it as a clean stop, and an orchestration layer
+could not tell it apart from a successful shutdown or a configuration file that
+was never found. The refusal is in the shared validation path, so `run`,
+`validate`, a signal reload, and the Admin `/load` endpoint all agree.
+
+A process that is genuinely meant to sit idle opts in with the global
+`allow_empty` flag — `{ allow_empty }` in a Pingclairfile, or
+`"global": {"allow_empty": true}` in JSON — and then exits 0 by design.
+
+### 🔐 Certificate storage is only prepared when a listener terminates TLS
+
+A pure L4 relay, or a plaintext-only HTTP site, no longer creates or probes the
+certificate store, builds the AutoHTTPS manager, or starts the renewal daemon.
+Startup on a read-only root filesystem used to fail with
+`TLS store … cannot be created: Read-only file system` for a process that never
+terminates TLS and never asks for a certificate. Whether a listener needs TLS
+is now decided by the same `requires_tls_on` call the listener phase uses, so
+the certificate machinery and the sockets cannot disagree.
+
+### 🔧 Startup reports HTTP sites and L4 listeners separately
+
+The startup line said `Configured 0 server(s)` for a correct L4-only
+configuration, where "server" means an HTTP site. It now reads
+`Configured 0 HTTP site(s), 1 L4 listener(s)`, so an operator can see that the
+L4 route was loaded.
+
+### 📦 Release binary runtime requirements
+
+The Linux release tarballs are dynamically linked against glibc 2.39 or newer
+and the GNU C++ runtime; a `FROM scratch` image fails with `no such file or
+directory` because the loader is not there. README now states the required
+libraries and points container deployments at the published
+`ghcr.io/dorianverlaine/pingclair` image. No binary changed: this is the
+documentation the artifact always needed.
+
 ### 🚨 `reverse_proxy` works inside `handle_errors`
 
 An error route can now answer through its own reverse proxy on HTTP/1.1,

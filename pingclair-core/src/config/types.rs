@@ -84,6 +84,22 @@ pub struct PingclairConfig {
     pub logging: LoggingConfig,
 }
 
+impl PingclairConfig {
+    /// 🚫 Whether anything would answer if this configuration were run.
+    ///
+    /// An HTTP site, an L4 listener, and an enabled Admin API each count. A
+    /// document with none of the three is not a server configuration: it
+    /// starts, logs that it has nothing to do, and exits 0, which a supervisor
+    /// cannot distinguish from a successful stop or a deploy that found the
+    /// wrong file. Both `validate` and `run` therefore refuse it unless
+    /// [`GlobalConfig::allow_empty`] says the idle process is intentional.
+    pub fn serves_anything(&self) -> bool {
+        !self.servers.is_empty()
+            || !self.layer4.is_empty()
+            || self.admin.as_ref().is_some_and(|admin| admin.enabled)
+    }
+}
+
 /// 🧭 What an addressed `servers <address> { … }` block asked of one listener.
 ///
 /// 📌 `None` means "the operator said nothing about this listener", which is
@@ -196,6 +212,17 @@ pub struct GlobalConfig {
     /// Global auto-HTTPS setting
     #[serde(default)]
     pub auto_https: AutoHttpsMode,
+
+    /// 🚫 Whether a configuration with nothing to serve is accepted on purpose.
+    ///
+    /// A document with no HTTP site, no L4 listener, and no enabled Admin API
+    /// describes a process that would start, log a warning, and exit 0. A
+    /// supervisor cannot tell that apart from a successful stop or a broken
+    /// deploy, so it is refused by default. This toggle is the explicit escape
+    /// hatch for a process that is genuinely meant to sit idle — for example a
+    /// placeholder instance during a staged migration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_empty: bool,
 
     /// 🔐 Whether default automation uses the built-in local authority
     /// instead of public ACME, matching Caddy's global `local_certs` option.
@@ -499,6 +526,7 @@ impl Default for GlobalConfig {
             https_port: default_https_port(),
             metrics: false,
             auto_https: AutoHttpsMode::default(),
+            allow_empty: false,
             local_certs: false,
             blocked_ips: Vec::new(),
             trusted_proxies: Vec::new(),

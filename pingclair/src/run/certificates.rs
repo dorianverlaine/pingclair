@@ -26,11 +26,76 @@ pub(super) struct PreparedCertificates {
     pub(super) manual: Vec<(String, String, String)>,
 }
 
+/// 🔐 Whether any configured site terminates TLS on any of its listeners.
+///
+/// This asks the runtime's own rule, `ServerConfig::requires_tls_on`, for
+/// every derived address, because "the site has a `tls` block" is not the
+/// question: a `tls` block on a site whose only listener is the plaintext port
+/// terminates nothing, and a site with no `tls` block still terminates TLS on
+/// the HTTPS port. Validation and the listener phase use the same call, so
+/// this answer cannot disagree with whether a TLS context is installed.
+fn terminates_tls(config: &pingclair_core::config::PingclairConfig) -> bool {
+    let http_port = config.global.http_port;
+    let https_port = config.global.https_port;
+    config.servers.iter().any(|server| {
+        server
+            .listen_addresses(http_port, https_port)
+            .iter()
+            .any(|address| server.requires_tls_on(address, http_port, https_port))
+    })
+}
+
 /// 🔐 Prepares every certificate source the configuration names, or refuses
 /// the configuration with a message naming what cannot be served.
+///
+/// A process whose listeners all speak plaintext has no certificate source to
+/// prepare. That case returns an inert manager before any store path is
+/// created or probed, so a read-only root filesystem is not a startup failure
+/// for a relay that never terminates TLS.
 pub(super) fn prepare(
     config: &pingclair_core::config::PingclairConfig,
 ) -> anyhow::Result<PreparedCertificates> {
+    // 🏛️ `pki` and `acme_server` parse, validate and serialise; this build
+    // never acts as a certificate authority. A site carrying an ACME server
+    // would answer other clients' RFC 8555 requests and issue nothing, which
+    // is a worse answer than saying so — those clients would retry against a
+    // server that looks alive.
+    //
+    // 📌 Checked before the no-TLS early return too: an `acme_server` handler
+    // on a plaintext site is just as unservable, and skipping certificate
+    // preparation must not turn that refusal into a 500 at request time.
+    // 🚫 Refused here rather than in `validate_config` for the same reason as
+    // `client_auth` and DNS-01: `adapt` translating a configuration is honest,
+    // serving one it cannot honour is not.
+    let acme_server_sites = acme_server_sites(config);
+    if !acme_server_sites.is_empty() {
+        anyhow::bail!(
+            "site(s) {} configure `acme_server`, and Pingclair does not act as a certificate \
+             authority issuing to other clients; refusing to start rather than answer ACME \
+             requests that can never produce a certificate. The `pki` block itself is accepted \
+             and unused",
+            acme_server_sites.join(", ")
+        );
+    }
+
+    // 📴 `ocsp_stapling off` is the one spelling this build accepts, and it
+    // names the behaviour already in force rather than changing it: no OCSP
+    // response is stapled onto a handshake here. That is worth one startup line
+    // because it is otherwise only discoverable by inspecting a handshake with
+    // an external tool, and because the operator asked for something — silence
+    // would leave them thinking the setting had taken effect on a stapler that
+    // exists.
+    //
+    // 📌 Announced before the no-TLS early return: the option describes the
+    // whole process, and its line was promised even when no listener happens
+    // to terminate TLS.
+    if config.global.ocsp_stapling_off {
+        tracing::info!(
+            "📴 OCSP stapling: off — this build staples no OCSP response onto a handshake, \
+             so the option describes what the server already does"
+        );
+    }
+
     // 🔐 Initialize every certificate source below one configurable persistent store.
     // 🗄️ The global `storage file_system <path>` option, when the config has
     // one, decides where every certificate source below lives. It is resolved
@@ -40,6 +105,28 @@ pub(super) fn prepare(
         .to_string_lossy()
         .to_string();
     let tls_store_path = std::path::Path::new(&tls_store_path_str);
+
+    // 🧯 No TLS listener means nothing will ever ask for a certificate: no
+    // store to open, no ACME manager to build, no renewal daemon to start.
+    // Skipping all three is what makes a pure L4 relay work on a read-only
+    // root filesystem without naming a store it never uses.
+    if !terminates_tls(config) {
+        tracing::info!(
+            "🔐 No listener terminates TLS; certificate store, ACME, and renewal are not \
+             initialized"
+        );
+        let tls_runtime = tokio::runtime::Runtime::new()
+            .expect("Failed to create runtime for TLS manager initialization");
+        let tls_manager = std::sync::Arc::new(
+            pingclair_tls::manager::TlsManager::new_without_certificates(tls_store_path),
+        );
+        return Ok(PreparedCertificates {
+            runtime: tls_runtime,
+            manager: tls_manager,
+            manual: Vec::new(),
+        });
+    }
+
     // 🗄️ Said out loud because it is the one setting whose effect is invisible
     // from the outside: two deployments that name the same store share a trust
     // root, and two that do not mint their own with no visible difference
@@ -92,19 +179,6 @@ pub(super) fn prepare(
                 .map(|(name, ratio)| format!("{name}={ratio}"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
-    }
-    // 📴 `ocsp_stapling off` is the one spelling this build accepts, and it
-    // names the behaviour already in force rather than changing it: no OCSP
-    // response is stapled onto a handshake here. That is worth one startup line
-    // because it is otherwise only discoverable by inspecting a handshake with
-    // an external tool, and because the operator asked for something — silence
-    // would leave them thinking the setting had taken effect on a stapler that
-    // exists.
-    if config.global.ocsp_stapling_off {
-        tracing::info!(
-            "📴 OCSP stapling: off — this build staples no OCSP response onto a handshake, \
-             so the option describes what the server already does"
         );
     }
     // 🔗 `preferred_chains` is refused by `validate_config` — the ACME client
@@ -192,25 +266,8 @@ pub(super) fn prepare(
         }
     }
 
-    // 🏛️ `pki` and `acme_server` parse, validate and serialise; this build
-    // never acts as a certificate authority. A site carrying an ACME server
-    // would answer other clients' RFC 8555 requests and issue nothing, which
-    // is a worse answer than saying so — those clients would retry against a
-    // server that looks alive.
-    //
-    // 🚫 Refused here rather than in `validate_config` for the same reason as
-    // `client_auth` and DNS-01: `adapt` translating a configuration is honest,
-    // serving one it cannot honour is not.
-    let acme_server_sites = acme_server_sites(config);
-    if !acme_server_sites.is_empty() {
-        anyhow::bail!(
-            "site(s) {} configure `acme_server`, and Pingclair does not act as a certificate \
-             authority issuing to other clients; refusing to start rather than answer ACME \
-             requests that can never produce a certificate. The `pki` block itself is accepted \
-             and unused",
-            acme_server_sites.join(", ")
-        );
-    }
+    // 🏛️ `pki` and `acme_server` were checked before certificate preparation,
+    // because the refusal does not depend on a TLS listener existing.
 
     // 📡 DNS-01: build one provider per site that asked for it, and publish
     // which challenge proves which name. Everything expensive — the API client,

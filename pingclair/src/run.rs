@@ -76,7 +76,11 @@ pub(crate) fn run_server_with_adapter(
     // Enhanced diagnostic logging
     tracing::info!("🚀 Starting Pingclair v{}", env!("PINGCLAIR_VERSION"));
     tracing::info!("📄 Loaded configuration from: {}", config_path);
-    tracing::info!("🔧 Configured {} server(s)", config.servers.len());
+    tracing::info!(
+        "🔧 Configured {} HTTP site(s), {} L4 listener(s)",
+        config.servers.len(),
+        config.layer4.len()
+    );
 
     // 📊 Collection is off unless the configuration says `metrics`, matching
     // Caddy. Deciding it here, once, is what lets request paths skip metric
@@ -143,13 +147,23 @@ pub(crate) fn run_server_with_adapter(
         tracing::info!("🔐 Auto HTTPS: disabled");
     }
 
-    // 📡 An admin-only process must stay alive even without data-plane listeners.
-    if config.servers.is_empty()
-        && config.layer4.is_empty()
-        && !config.admin.as_ref().is_some_and(|admin| admin.enabled)
-    {
-        tracing::warn!("⚠️ No HTTP servers, L4 listeners, or admin API configured!");
-        return Ok(());
+    // 📡 An admin-only process must stay alive even without data-plane
+    // listeners. A configuration with no site, no L4 listener, and no Admin
+    // API has nothing to keep alive, so it is either an explicit choice
+    // (`allow_empty`) or a mistake the loader should already have caught.
+    if !config.serves_anything() {
+        if config.global.allow_empty {
+            tracing::warn!(
+                "⚠️ No HTTP servers, L4 listeners, or admin API configured; `allow_empty` is \
+                 set, so this process is deliberately idle and exits now"
+            );
+            return Ok(());
+        }
+        anyhow::bail!(
+            "🚫 No HTTP servers, L4 listeners, or admin API configured; refusing to start a \
+             process that would exit without serving. Add a site or listener, enable the Admin \
+             API, or set `allow_empty` if an idle process is intentional."
+        );
     }
 
     // 🧮 Every Pingora knob is chosen deliberately; see `server_conf`.
