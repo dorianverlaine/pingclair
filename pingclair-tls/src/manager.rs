@@ -153,6 +153,23 @@ impl TlsManager {
         }
     }
 
+    /// 🧯 Creates a manager for a process that terminates no TLS.
+    ///
+    /// No certificate store is opened, no ACME manager is constructed, and the
+    /// challenge journal stays in memory, so startup touches no data
+    /// directory. A pure L4 relay or a plaintext-only HTTP site has nothing to
+    /// resolve a certificate for; constructing the persistent manager there
+    /// turned a read-only root filesystem into a startup failure for a feature
+    /// the operator never asked to use.
+    ///
+    /// The path is retained for the internal authority, which only a handshake
+    /// reaches — impossible while no listener terminates TLS. A process that
+    /// needs certificates must build the persistent manager instead, which is
+    /// why a reload cannot introduce the first TLS listener.
+    pub fn new_without_certificates(store_path: impl AsRef<std::path::Path>) -> Self {
+        Self::new_with_memory_challenges(None, store_path.as_ref())
+    }
+
     /// 🧪 Creates a TLS manager whose public issuance goes to a given issuer.
     ///
     /// The same shape as [`Self::new_with_memory_challenges`] and for the same

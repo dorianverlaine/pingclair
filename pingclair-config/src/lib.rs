@@ -298,6 +298,7 @@ fn merge_globals(
         metrics,
         metrics_options,
         auto_https,
+        allow_empty,
         local_certs,
         blocked_ips,
         trusted_proxies,
@@ -381,6 +382,13 @@ fn merge_globals(
     if auto_https != default.auto_https {
         claims.claim("auto_https", path)?;
         into.auto_https = auto_https;
+    }
+    // 🚫 A deliberate empty configuration is a whole-document choice, so any
+    // file saying so applies to the merged result rather than being lost when
+    // that file contributed no site.
+    if allow_empty {
+        claims.claim("allow_empty", path)?;
+        into.allow_empty = true;
     }
     if local_certs != default.local_certs {
         claims.claim("local_certs", path)?;

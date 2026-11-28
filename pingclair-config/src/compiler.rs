@@ -349,6 +349,9 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
 
     // 🌐 Port overrides flow straight into the runtime config; every
     // hard-coded 80/443 derivation consults these instead.
+    if global.allow_empty {
+        config.global.allow_empty = true;
+    }
     if let Some(port) = global.http_port {
         config.global.http_port = port;
     }
@@ -1040,6 +1043,23 @@ fn validate_cache_ceiling_agrees(config: &PingclairConfig) -> CompileResult<()> 
 }
 
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
+    // 🚫 A configuration with nothing to serve is refused here, where `run`,
+    // `validate`, the Admin `/load` endpoint, and a reload all pass, rather
+    // than at startup. The process it used to produce logged a warning and
+    // exited 0, which `Restart=on-failure` reads as a clean stop and
+    // `restart: unless-stopped` reads as a process to restart forever — the
+    // supervisor cannot see the difference between "nothing to do" and "the
+    // configuration file was the wrong one".
+    if !config.serves_anything() && !config.global.allow_empty {
+        return Err(CompileError::InvalidServer {
+            message: "configuration serves nothing: it has no HTTP site, no L4 listener, and \
+                      no enabled Admin API. A process started from it would exit without ever \
+                      listening, which a supervisor cannot tell apart from a successful stop. \
+                      Add a site or listener, enable the Admin API, or set `allow_empty` \
+                      (global option `{ allow_empty }`) if an idle process is intentional."
+                .to_string(),
+        });
+    }
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
     for server in &config.servers {
@@ -3848,6 +3868,7 @@ mod tests {
                         }
                     }
                 },
+                "global": { "allow_empty": true },
                 "servers": []
             }"#,
         )
@@ -4265,7 +4286,12 @@ mod tests {
 
         // 🎯 `admin off` compiles to a disabled block with an empty listen. It
         // binds nothing, so there is nothing to judge — refusing it would make
-        // turning the Admin API off impossible.
+        // turning the Admin API off impossible. A site keeps the document from
+        // being empty for the unrelated rule this case exists to check.
+        config.servers.push(pingclair_core::config::ServerConfig {
+            listen: vec![":8080".to_string()],
+            ..Default::default()
+        });
         config.admin = Some(pingclair_core::config::AdminConfig {
             listen: String::new(),
             enabled: false,
@@ -4286,6 +4312,9 @@ mod tests {
     #[test]
     fn preferred_chains_is_refused_while_it_cannot_be_honoured() {
         let mut config = PingclairConfig::default();
+        // 🧪 This test is about a global option, not about serving; the
+        // explicitly empty document says so.
+        config.global.allow_empty = true;
         assert!(validate_config(&config).is_ok());
 
         config.global.preferred_chains =
@@ -4303,6 +4332,9 @@ mod tests {
     #[test]
     fn blocked_ips_refuses_an_entry_that_is_not_a_network() {
         let mut config = PingclairConfig::default();
+        // 🧪 This test is about a global option, not about serving; the
+        // explicitly empty document says so.
+        config.global.allow_empty = true;
         config.global.blocked_ips = vec!["10.0.0.0/8".to_string(), "not-an-ip".to_string()];
         let message = validate_config(&config)
             .expect_err("a malformed block-list entry must be refused")

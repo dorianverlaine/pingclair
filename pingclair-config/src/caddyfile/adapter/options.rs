@@ -136,6 +136,22 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                         global.metrics_options.merge(&parsed);
                     }
                 }
+                // 🚫 A configuration that names nothing to serve is refused by
+                // `validate` and `run`, because a process with no listener is
+                // indistinguishable from a clean stop to a supervisor. This
+                // bare flag is the documented way to say the idle process is
+                // intentional, so it takes no argument: `allow_empty off` would
+                // read like the default and quietly mean nothing.
+                "allow_empty" => {
+                    if !sub.args.is_empty() {
+                        return Err(AdapterError::ArgumentCount(
+                            "allow_empty".into(),
+                            0,
+                            sub.args.len(),
+                        ));
+                    }
+                    global.allow_empty = true;
+                }
                 "auto_https" => {
                     let arg = sub
                         .args

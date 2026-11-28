@@ -228,3 +228,126 @@ mod route_order;
 
 #[path = "layer4_dynamic.rs"]
 mod dynamic;
+
+/// 🧯 A pure L4 relay starts without touching certificate storage.
+///
+/// The reported deployment ran on a read-only root filesystem with no
+/// `PINGCLAIR_TLS_STORE`: no HTTP site, no TLS termination, one TCP relay, and
+/// `auto_https off`. Startup still created the certificate store and failed
+/// with `Read-only file system`, for a feature the configuration never used.
+///
+/// 📌 The store path here sits under a regular file, so any attempt to create
+/// it fails exactly as the read-only mount did. The process must still reach
+/// readiness and keep running.
+#[cfg(unix)]
+#[tokio::test]
+async fn pure_l4_starts_without_certificate_storage() {
+    use std::os::unix::net::UnixDatagram;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+    let l4_port = free_port();
+    // 🚫 A file where the store's parent directory would be: `create_dir_all`
+    // and the write probe both fail, as they did on the read-only rootfs.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let store = blocked.join("state");
+
+    let socket = dir.path().join("notify.sock");
+    let notify = UnixDatagram::bind(&socket).unwrap();
+    notify.set_nonblocking(true).unwrap();
+
+    let config_path = dir.path().join("Pingclairfile");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{{\n    auto_https off\n    layer4 {{\n        :{l4_port} {{\n            \
+             route {{\n                proxy {}\n            }}\n        }}\n    }}\n}}\n",
+            backend.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 🪵 The default process log is stdout; stderr is kept for the panic or
+    // startup error that explains an early exit.
+    let log_path = dir.path().join("startup.log");
+    let stdout = std::fs::File::create(&log_path).unwrap();
+    let stderr_path = dir.path().join("stderr.log");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_pingclair"))
+            .args(["run", config_path.to_str().unwrap()])
+            .current_dir(dir.path())
+            .env("RUST_LOG", "info")
+            .env("PINGCLAIR_TLS_STORE", &store)
+            .env("NOTIFY_SOCKET", &socket)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap(),
+    );
+    let logged = || {
+        format!(
+            "{}\n{}",
+            std::fs::read_to_string(&log_path).unwrap_or_default(),
+            std::fs::read_to_string(&stderr_path).unwrap_or_default()
+        )
+    };
+
+    let mut ready = false;
+    for _ in 0..200 {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "pure L4 startup exited before readiness:\n{}",
+            logged()
+        );
+        let mut message = [0; 512];
+        if let Ok(length) = notify.recv(&mut message)
+            && String::from_utf8_lossy(&message[..length]).contains("READY=1")
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "the pure L4 process never announced readiness:\n{}",
+        logged()
+    );
+    // 📌 The log is the interface an operator reads, and both halves are part
+    // of the report: L4 loaded, and no certificate machinery was initialized.
+    let log = logged();
+    assert!(
+        log.contains("Configured 0 HTTP site(s), 1 L4 listener(s)"),
+        "startup did not report the L4 listener separately from HTTP sites:\n{log}"
+    );
+    assert!(
+        log.contains("No listener terminates TLS; certificate store, ACME, and renewal are not"),
+        "startup did not say why certificate storage was skipped:\n{log}"
+    );
+    for line in [
+        "Initializing CertStore",
+        "Initializing AutoHTTPS Manager",
+        "Starting Renewal Daemon",
+        "TLS store:",
+    ] {
+        assert!(
+            !log.contains(line),
+            "pure L4 startup initialized {line}:\n{log}"
+        );
+    }
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "pure L4 process exited after readiness:\n{log}"
+    );
+}

@@ -134,6 +134,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     // MARK: - Implemented
     implemented("acme_dns"),
     implemented("admin"),
+    implemented("allow_empty"),
     implemented("auto_https"),
     implemented("client_ip_headers"),
     implemented("debug"),
