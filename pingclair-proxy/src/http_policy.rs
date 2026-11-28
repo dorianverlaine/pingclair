@@ -2,8 +2,8 @@
 // Copyright 2026 Dorian Verlaine
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -1016,6 +1016,29 @@ impl PartialEq for HeaderReplacement {
 
 impl Eq for HeaderReplacement {}
 
+/// 🧮 Compiled proxy replacement patterns, keyed by their configured text.
+///
+/// `header_down >Field find replace` was compiling its regex on every
+/// response. The pattern set is configuration-sized and immutable, so a small
+/// bounded cache moves the compilation off the response path without adding a
+/// per-request field to the config schema.
+const PROXY_REPLACEMENT_CACHE_LIMIT: usize = 256;
+static PROXY_REPLACEMENT_REGEXES: LazyLock<Mutex<HashMap<String, std::sync::Arc<Regex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compiled_proxy_regex(pattern: &str) -> Result<std::sync::Arc<Regex>, regex::Error> {
+    let mut cache = PROXY_REPLACEMENT_REGEXES.lock().unwrap();
+    if let Some(compiled) = cache.get(pattern) {
+        return Ok(std::sync::Arc::clone(compiled));
+    }
+    let compiled = std::sync::Arc::new(Regex::new(pattern)?);
+    if cache.len() >= PROXY_REPLACEMENT_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), std::sync::Arc::clone(&compiled));
+    Ok(compiled)
+}
+
 impl ResponseHeaderPolicy {
     /// 📝 Replaces a downstream header with one normalized value.
     pub(crate) fn set(&mut self, name: impl AsRef<str>, value: impl Into<String>) {
@@ -1181,19 +1204,15 @@ impl ResponseHeaderPolicy {
     /// (`server.rs`, `apply_request_headers`). Leaving `header_down` without it
     /// would mean the three-argument spelling compiles into a field nothing
     /// reads, which is the silent no-op this whole option was fixed to stop
-    /// being. Moving both callers onto a compiled-at-publication table is the
-    /// precompilation work the issue tracks on its own.
+    /// being. Patterns go through the bounded shared cache above rather than
+    /// compiling on every response.
     pub(crate) fn merge_proxy_replacements(
         &mut self,
         replacements: &[pingclair_core::config::HeaderReplacement],
     ) {
         for entry in replacements {
-            match Regex::new(&entry.search_regexp) {
-                Ok(pattern) => self.replace(
-                    entry.field.clone(),
-                    std::sync::Arc::new(pattern),
-                    entry.replace.clone(),
-                ),
+            match compiled_proxy_regex(&entry.search_regexp) {
+                Ok(pattern) => self.replace(entry.field.clone(), pattern, entry.replace.clone()),
                 Err(error) => {
                     // 🚫 A pattern that does not compile must not rewrite
                     // nothing quietly: the operator asked for a rewrite and gets
