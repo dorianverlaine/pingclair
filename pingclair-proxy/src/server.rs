@@ -182,6 +182,13 @@ pub struct RequestContext {
     /// the `remote_ip` matcher compares. A PROXY-protocol source counts as the
     /// peer, because that header replaces the connection's address.
     pub remote_ip: Option<IpAddr>,
+    /// 🛡️ Identity facts resolved once in `request_filter`: the immediate
+    /// peer, the address it actually connected from, and the sanitized
+    /// forwarding chain. The upstream phase used to resolve these again,
+    /// reparsing X-Forwarded-For/Forwarded five times per proxied request.
+    pub(crate) transport_peer_ip: Option<IpAddr>,
+    pub(crate) transport_client: Option<std::net::SocketAddr>,
+    pub(crate) forwarded_for: Option<String>,
     /// 🌐 Verified downstream request scheme forwarded to the upstream.
     pub request_scheme: &'static str,
     /// Upstream response status (for access log)
@@ -352,6 +359,9 @@ impl Default for RequestContext {
             streaming_response: false,
             verified_client_ip: None,
             remote_ip: None,
+            transport_peer_ip: None,
+            transport_client: None,
+            forwarded_for: None,
             request_scheme: "http",
             response_status: 0,
             response_bytes: 0,
@@ -7608,6 +7618,18 @@ impl ProxyHttp for PingclairProxy {
             self.downstream_identity(session, &session.req_header().headers);
         ctx.verified_client_ip = Some(verified_client_ip);
         ctx.remote_ip = Some(transport_client_ip.ip());
+        ctx.transport_peer_ip = Some(transport_peer_ip);
+        ctx.transport_client = Some(transport_client_ip);
+        if self.trusted_proxies.contains(transport_peer_ip) {
+            // 🛡️ Resolve the forwarding chain now, from the same headers the
+            // upstream phase will see. A trusted peer is the only case where
+            // this value exists; untrusted peers never get one.
+            ctx.forwarded_for = Some(self.trusted_proxies.forwarded_for_with_fallback(
+                transport_peer_ip,
+                transport_client_ip.ip(),
+                &session.req_header().headers,
+            ));
+        }
 
         // 🛡️ Framing is settled before anything else reads the request, because
         // a message whose length two parsers can read differently must not be
@@ -8921,9 +8943,20 @@ impl ProxyHttp for PingclairProxy {
         }
 
         // 🛡️ Untrusted peers cannot smuggle a forged forwarding chain upstream.
-        let (transport_peer_ip, transport_client_ip, resolved_client_ip) =
-            self.downstream_identity(session, &downstream_headers.headers);
-        let client_ip = ctx.verified_client_ip.unwrap_or(resolved_client_ip);
+        // The identity was resolved once in `request_filter`; reuse it instead
+        // of parsing the same headers again here.
+        let (transport_peer_ip, transport_client_ip) =
+            match (ctx.transport_peer_ip, ctx.transport_client) {
+                (Some(peer), Some(client)) => (peer, client),
+                _ => {
+                    let (peer, client, _) =
+                        self.downstream_identity(session, &downstream_headers.headers);
+                    (peer, client)
+                }
+            };
+        let client_ip = ctx
+            .verified_client_ip
+            .unwrap_or_else(|| transport_client_ip.ip());
 
         // 🌐 Every forwarding header below starts from the same address;
         // format it once and clone the `HeaderValue` (a shared-bytes
@@ -8931,11 +8964,13 @@ impl ProxyHttp for PingclairProxy {
         let client_ip_value = ip_header_value(client_ip);
         if !has_header_up("X-Forwarded-For") {
             let xff = if self.trusted_proxies.contains(transport_peer_ip) {
-                let value = self.trusted_proxies.forwarded_for_with_fallback(
-                    transport_peer_ip,
-                    transport_client_ip.ip(),
-                    &downstream_headers.headers,
-                );
+                let value = ctx.forwarded_for.clone().unwrap_or_else(|| {
+                    self.trusted_proxies.forwarded_for_with_fallback(
+                        transport_peer_ip,
+                        transport_client_ip.ip(),
+                        &downstream_headers.headers,
+                    )
+                });
                 http::HeaderValue::from_str(&value).map_err(|_| {
                     pingora_core::Error::explain(
                         pingora_core::ErrorType::InvalidHTTPHeader,
