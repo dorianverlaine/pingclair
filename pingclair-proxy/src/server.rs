@@ -10085,12 +10085,16 @@ impl ProxyHttp for PingclairProxy {
         // to the process-wide tracing output.
         if let Some(state) = ctx.state.as_ref() {
             let log_names = ctx.request_vars.log_names();
-            let selected: Vec<_> = if log_names.is_empty() {
-                state.log_targets.select(host).collect()
+            // 🏎️ Only the existence question needs an answer before the
+            // entry is built; walk the selection again to write it. This
+            // avoids a per-request `Vec` even though the common case has one
+            // destination.
+            let has_destinations = if log_names.is_empty() {
+                state.log_targets.select(host).next().is_some()
             } else {
-                state.log_targets.select_named(log_names).collect()
+                state.log_targets.select_named(log_names).next().is_some()
             };
-            if selected.is_empty() {
+            if !has_destinations {
                 // 🪵 No configured destination matched this host, so preserve
                 // the process-wide tracing fallback below.
             } else {
@@ -10215,8 +10219,14 @@ impl ProxyHttp for PingclairProxy {
 
                 // 🪵 One borrowed entry is formatted separately per destination,
                 // because destinations may select different headers and fields.
-                for destination in selected {
-                    destination.log(&entry);
+                if log_names.is_empty() {
+                    for destination in state.log_targets.select(host) {
+                        destination.log(&entry);
+                    }
+                } else {
+                    for destination in state.log_targets.select_named(log_names) {
+                        destination.log(&entry);
+                    }
                 }
                 return;
             }
