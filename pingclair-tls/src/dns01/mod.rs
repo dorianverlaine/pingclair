@@ -23,7 +23,15 @@
 //! minutes apart at best, so it is written to be obvious rather than fast —
 //! the propagation wait alone is measured in tens of seconds.
 
+pub mod alidns;
 pub mod cloudflare;
+pub mod dnspod;
+
+mod clock;
+mod credentials;
+mod http;
+mod locks;
+mod record;
 
 use crate::acme::{AcmeError, ChallengeHandler, ChallengeResponse, ChallengeType};
 use async_trait::async_trait;

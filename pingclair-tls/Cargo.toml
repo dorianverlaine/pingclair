@@ -35,6 +35,16 @@ hyper-util = { version = "0.1", features = ["client", "client-legacy", "tokio"] 
 hyper-rustls = { version = "0.27", features = ["http1", "webpki-roots"] }
 http-body-util = "0.1"
 
+# 🔐 Request signing for the AliDNS and DNSPod DNS-01 providers. Both crates
+# are already in the dependency tree — `ring` through `rustls`, which the
+# Cloudflare provider's client already names, and `base64` through
+# `instant-acme` — so declaring them here only makes their APIs reachable and
+# adds nothing to the resolved graph. Deliberately not `hmac` + `sha1` +
+# `sha2`: three new crates to compute the same HMAC-SHA1 and HMAC-SHA256 that
+# `ring` already provides.
+ring = "0.17"
+base64 = "0.22"
+
 # 🔎 Checking a TXT record has propagated. Already in the tree via the proxy's
 # dynamic upstream resolution.
 hickory-resolver.workspace = true
