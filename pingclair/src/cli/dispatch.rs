@@ -194,11 +194,15 @@ const ADMIN_API_MODULES: [&str; 3] = [
 ///
 /// 🛡️ The runtime half is unmeasured here, deliberately: proving an ACME
 /// DNS-01 challenge needs a public zone and an API token, and neither was
-/// available. What is claimed is narrower and checked — the provider is
-/// implemented (`pingclair-tls/src/dns01/cloudflare.rs`), the adapter accepts
-/// `dns cloudflare <token>`, and any other provider name is refused by name at
-/// startup.
-const PLUGIN_MODULES: [&str; 1] = ["dns.providers.cloudflare"];
+/// available. What is claimed is narrower and checked — the providers are
+/// implemented (`pingclair-tls/src/dns01/cloudflare.rs`,
+/// `alidns.rs`, `dnspod.rs`), the adapter accepts `dns <provider> <args>`,
+/// and any other provider name is refused by name at startup.
+const PLUGIN_MODULES: [&str; 3] = [
+    "dns.providers.alidns",
+    "dns.providers.cloudflare",
+    "dns.providers.dnspod",
+];
 
 /// 🚩 Facts about this build that are not modules and have no Caddy module ID.
 ///

@@ -1217,6 +1217,43 @@ pub fn refuse_unservable_handlers(config: &PingclairConfig) -> CompileResult<()>
     Ok(())
 }
 
+/// 📡 Refuses a DNS provider this build cannot serve, or one named without
+/// the arguments it needs.
+///
+/// 📌 The argument count is checked here rather than only in the provider's
+/// constructor because `validate` and the Admin `/load` endpoint both reach
+/// this path, and a document that parses but cannot be provisioned should be
+/// refused before a process is restarted around it. The values themselves are
+/// never part of the message: they are credentials.
+fn validate_dns_provider(
+    provider: &pingclair_core::config::DnsProviderConfig,
+) -> CompileResult<()> {
+    let required = match provider.name.as_str() {
+        // ☁️ Cloudflare keeps its own constructor message; the count is left
+        // to that message so the refusal an operator already sees does not
+        // move between layers.
+        "cloudflare" => return Ok(()),
+        "alidns" | "dnspod" => 2,
+        other => {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns` and `dnspod`"
+                ),
+            });
+        }
+    };
+    if provider.arguments.len() < required {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `{}` needs {required} arguments (the credential pair) and got {}; see `docs/dns01-providers.md`",
+                provider.name,
+                provider.arguments.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     // 🚫 A configuration with nothing to serve is refused here, where `run`,
     // `validate`, the Admin `/load` endpoint, and a reload all pass, rather
@@ -1457,36 +1494,27 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         });
     }
 
-    // 📡 One DNS provider is implemented. Every other upstream name is a real
-    // module there and nothing here, so the refusal names what this build does
-    // ship rather than calling the word unknown — an operator told `route53` is
-    // unrecognised would go looking for the right spelling of something that
-    // does not exist. Checked on the global options and on every site, because
-    // a site may name its own.
+    // 📡 Three DNS providers are implemented. Every other upstream name is a
+    // real module there and nothing here, so the refusal names what this build
+    // does ship rather than calling the word unknown — an operator told
+    // `route53` is unrecognised would go looking for the right spelling of
+    // something that does not exist. Checked on the global options and on
+    // every site, because a site may name its own.
     let global_providers = config
         .global
         .dns
         .iter()
-        .chain(config.global.acme_dns.iter().flatten())
-        .map(|provider| provider.name.as_str());
+        .chain(config.global.acme_dns.iter().flatten());
     let site_providers = config.servers.iter().filter_map(|server| {
         server
             .tls
             .as_ref()
             .and_then(|tls| tls.dns_challenge.as_ref())
             .and_then(|challenge| challenge.provider.as_ref())
-            .map(|provider| provider.name.as_str())
     });
-    for name in global_providers.chain(site_providers) {
-        if name != "cloudflare" {
-            return Err(CompileError::InvalidServer {
-                message: format!(
-                    "DNS provider `{name}` is not implemented yet (tracked in #357); this build ships `cloudflare` only"
-                ),
-            });
-        }
+    for provider in global_providers.chain(site_providers) {
+        validate_dns_provider(provider)?;
     }
-
     // 🔗 Refused rather than warned about. This build's ACME client downloads
     // whichever chain the authority offers first and cannot ask for another
     // (`instant-acme` 0.8.5, verified 2026-08-12), so honouring the setting is

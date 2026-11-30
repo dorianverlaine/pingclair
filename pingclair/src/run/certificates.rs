@@ -307,7 +307,7 @@ pub(super) fn prepare(
                 server_config.names.iter().map(String::as_str).collect()
             };
 
-            let provider = build_dns_provider(provider_config).map_err(|problem| {
+            let provider = build_dns_provider(provider_config, challenge).map_err(|problem| {
                 anyhow::anyhow!(
                     "site {} asks for the DNS-01 challenge, and its provider cannot be used: \
                      {problem}",
@@ -397,13 +397,25 @@ fn configures_acme_server(handler: &pingclair_core::config::HandlerConfig) -> bo
 
 /// 📡 Builds the DNS provider a site named, or says why it cannot be used.
 ///
-/// 🚫 One provider is implemented. Every other name upstream defines is a real
-/// module there and nothing here, so the refusal names what is available rather
-/// than calling the word unknown — an operator told `route53` is unrecognised
-/// would go looking for the right spelling of something that does not exist.
+/// 🚫 Three providers are implemented. Every other name upstream defines is a
+/// real module there and nothing here, so the refusal names what is available
+/// rather than calling the word unknown — an operator told `route53` is
+/// unrecognised would go looking for the right spelling of something that does
+/// not exist.
+///
+/// 🏢 The optional zone and request deadline belong to the challenge, not to
+/// one provider, so they are applied here for all three. A provider that
+/// ignores them would be a configuration knob that does nothing, which is the
+/// failure this repository refuses everywhere else.
 fn build_dns_provider(
     config: &pingclair_core::config::DnsProviderConfig,
+    challenge: &pingclair_core::config::DnsChallengeConfig,
 ) -> anyhow::Result<Arc<dyn pingclair_tls::dns01::DnsProvider>> {
+    let zone = challenge.zone.clone();
+    let timeout = challenge
+        .request_timeout_secs
+        .map(std::time::Duration::from_secs);
+
     match config.name.as_str() {
         "cloudflare" => {
             let token = config.arguments.first().ok_or_else(|| {
@@ -413,13 +425,53 @@ fn build_dns_provider(
             })?;
             let provider = pingclair_tls::dns01::cloudflare::CloudflareProvider::new(
                 token.expose().to_string(),
-            )?;
+            )?
+            .with_zone(zone)
+            .with_request_timeout(timeout);
+            Ok(Arc::new(provider))
+        }
+        "alidns" => {
+            let id = credential_at(config, 0, "AccessKey ID", "alidns")?;
+            let secret = credential_at(config, 1, "AccessKey secret", "alidns")?;
+            let options = pingclair_tls::dns01::alidns::AliDnsOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::alidns::AliDnsProvider::with_options(id, secret, options)?;
+            Ok(Arc::new(provider))
+        }
+        "dnspod" => {
+            let id = credential_at(config, 0, "SecretId", "dnspod")?;
+            let secret = credential_at(config, 1, "SecretKey", "dnspod")?;
+            let options = pingclair_tls::dns01::dnspod::DnspodOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::dnspod::DnspodProvider::with_options(id, secret, options)?;
             Ok(Arc::new(provider))
         }
         other => anyhow::bail!(
-            "DNS provider `{other}` is not implemented; this build ships `cloudflare` only"
+            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns` and `dnspod`"
         ),
     }
+}
+
+/// 🔐 One credential argument, named in the refusal without printing it.
+fn credential_at(
+    config: &pingclair_core::config::DnsProviderConfig,
+    index: usize,
+    label: &str,
+    provider: &str,
+) -> anyhow::Result<String> {
+    config
+        .arguments
+        .get(index)
+        .map(|value| value.expose().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the {provider} provider needs a {label}: `dns {provider} <{label}> <secret>`"
+            )
+        })
 }
 
 #[cfg(test)]

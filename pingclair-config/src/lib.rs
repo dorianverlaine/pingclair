@@ -652,6 +652,49 @@ mod tests {
         }
     }
 
+    /// 📡 The three providers this build ships are accepted; a provider named
+    /// with too few arguments is refused before startup.
+    ///
+    /// 📌 The second half is the one that saves an operator a restart loop: a
+    /// `dns alidns <id>` line is structurally valid, and without this check the
+    /// refusal would arrive when the first certificate is ordered.
+    #[test]
+    fn the_shipped_dns_providers_are_accepted_and_incomplete_ones_are_refused() {
+        for source in [
+            "example.com {
+	tls {
+		dns alidns access-key-id access-key-secret
+	}
+}",
+            "example.com {
+	tls {
+		dns dnspod secret-id secret-key
+	}
+}",
+        ] {
+            assert!(compile(source).is_ok(), "{source}");
+        }
+
+        for source in [
+            "example.com {
+	tls {
+		dns alidns only-the-id
+	}
+}",
+            "example.com {
+	tls {
+		dns dnspod only-the-id
+	}
+}",
+        ] {
+            let error = compile(source).expect_err("the credential pair is required");
+            assert!(
+                error.to_string().contains("needs 2 arguments"),
+                "the refusal has to name the missing credential: {error}"
+            );
+        }
+    }
+
     /// 🧩 `adapt` converts; `compile` also validates.
     ///
     /// The distinction is the point. A document can be structurally sound and
