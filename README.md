@@ -113,8 +113,12 @@ sudo pc service reload
 ```
 
 🔁 Reload, not restart, is the zero-downtime way to apply a configuration:
-the running process swaps it in while every connection keeps being served.
-A restart (`systemctl restart pingclair`) has a brief gap instead. The old
+the running process swaps it in while every connection keeps being served,
+waits for the server's verdict over the service control socket, and exits
+non-zero with the rejection reason if a process-wide or listener-topology
+change requires a restart instead (installations upgrading from an older unit
+file should update `/etc/systemd/system/pingclair.service` from
+`scripts/pingclair.service`). A restart (`systemctl restart pingclair`) has a brief gap instead. The old
 process stops accepting the moment it receives SIGTERM, lets running
 requests finish for at most `grace_period` (default 30 s), and exits; only
 then can systemd start the new one, and new connections are refused in

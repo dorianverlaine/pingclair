@@ -59,15 +59,25 @@ pub(crate) fn notify_systemd_stopping() {
     notify_systemd("STOPPING=1\nSTATUS=Draining\n");
 }
 
+/// 🔁 `STATUS=` prefix when a reload was rejected and requires a process restart.
+pub(crate) const STATUS_RELOAD_REJECTED_RESTART_PREFIX: &str =
+    "Reload rejected (restart required):";
+/// 🚫 `STATUS=` prefix when a reload was rejected without needing a restart.
+pub(crate) const STATUS_RELOAD_REJECTED_PREFIX: &str = "Reload rejected:";
+/// ❌ `STATUS=` prefix when reload config loading or compilation failed.
+pub(crate) const STATUS_RELOAD_FAILED_PREFIX: &str = "Reload failed:";
+/// ⏭️ `STATUS=` marker when disk reload was ignored (for example, Admin API ownership).
+pub(crate) const STATUS_RELOAD_IGNORED_MARKER: &str = "reload ignored:";
+
 /// 📣 Replaces the unit's status line, which is what `systemctl status` shows
 /// next to `Status:`.
 ///
-/// **Why it matters**: `systemctl reload pingclair` sends a signal and returns
-/// — systemd learns that `kill` exited, never whether the server accepted the
-/// file it read afterwards. For a unit whose reload is a signal, this line is
-/// the only place the outcome appears, so the reload path publishes
-/// `Serving (reloaded …)`, `Reload rejected: …`, or `Reload failed: …` here
-/// instead of leaving the status at whatever startup said.
+/// **Why it matters**: synchronous `ExecReload=` exits with the control verdict,
+/// and `pc service reload` still reads `StatusText` from `systemctl show` so it
+/// can explain rejections and distinguish `restart required` refusals from
+/// fixable in-place failures (`Serving (reloaded …)`,
+/// `Reload rejected (restart required): …`, `Reload rejected: …`, or
+/// `Reload failed: …`).
 pub(crate) fn notify_systemd_status(status: &str) {
     notify_systemd(&status_datagram(status));
 }

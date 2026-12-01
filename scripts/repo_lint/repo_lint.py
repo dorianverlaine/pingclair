@@ -30,17 +30,26 @@ INSTALLER_PATH = ROOT / "scripts" / "install.sh"
 # the shell cannot expand anything into it.
 INSTALLER_UNIT_MARKER = "cat > /etc/systemd/system/pingclair.service <<'EOF'"
 INSTALLER_UNIT_TERMINATOR = "EOF"
-# 🔑 Lines the installed unit cannot get wrong. `ExecReload` shipped the signal
-# the server drops for months, and the restart policy is what decides whether a
-# rejected configuration leaves a failed unit or a five-second restart loop.
+# 🔑 Lines the installed unit cannot get wrong. `ExecReload` must be the single
+# synchronous control client rather than async `kill`, and the restart policy
+# decides whether a rejected configuration leaves a failed unit or a restart loop.
+CANONICAL_EXEC_RELOAD = "ExecReload=/usr/local/bin/pingclair service apply-reload"
 REQUIRED_UNIT_LINES = (
-    "ExecReload=/bin/kill -USR1 $MAINPID",
+    "RuntimeDirectory=pingclair",
+    "RuntimeDirectoryMode=0700",
+    CANONICAL_EXEC_RELOAD,
     "Restart=on-failure",
     "RestartPreventExitStatus=1",
 )
 # 🚫 Directives the installed unit must not carry, each with the failure it
 # caused or would cause.
 FORBIDDEN_UNIT_LINE_PREFIXES = {
+    # 🚫 Async `kill` (`-HUP` or `-USR1`) exits 0 before the server compiles or
+    # validates the reloaded file, so `systemctl reload` hides rejections (#349).
+    "ExecReload=/bin/kill": (
+        "async `kill` exits 0 before the server accepts or rejects the reloaded "
+        "configuration (#349)"
+    ),
     # 🚫 `ExecStartPre` looks like the safe place to check a configuration, and
     # it is the trap: systemd applies `RestartPreventExitStatus=` to the main
     # process, not to a failing pre-command, so a configuration the compiler
@@ -113,31 +122,49 @@ def manifest_errors(text: str, is_root: bool) -> list[str]:
 
 
 def active_unit_lines(text: str) -> list[str]:
-    """Return the unit's directives, with blank lines and comments dropped.
+    """Return normalized unit directives, dropping blank and comment lines.
 
     A comment may name a directive on purpose — the unit explains why
-    `ExecStartPre` is absent — so the forbidden check reads directives only.
+    `ExecStartPre` is absent — so checks read active directives only, and
+    spaces around `=` are stripped so formatting cannot smuggle banned values.
     """
-    return [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
+    lines: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        key, sep, value = stripped.partition("=")
+        lines.append(f"{key.strip()}={value.lstrip()}" if sep else stripped)
+    return lines
 
 
 def unit_errors(text: str) -> list[str]:
     """Return the invariants the canonical service unit must keep."""
+    lines = active_unit_lines(text)
     errors = [
         f"the service unit must contain `{line}`"
         for line in REQUIRED_UNIT_LINES
-        if line not in text
+        if line not in lines
     ]
-    errors.extend(
-        f"the service unit must not carry `{line}…`: {reason}"
-        for line in active_unit_lines(text)
-        for prefix, reason in FORBIDDEN_UNIT_LINE_PREFIXES.items()
-        if line.startswith(prefix)
-    )
+    for line in lines:
+        for prefix, reason in FORBIDDEN_UNIT_LINE_PREFIXES.items():
+            if line.startswith(prefix):
+                errors.append(f"the service unit must not carry `{line}…`: {reason}")
+
+    exec_reloads = [line for line in lines if line.partition("=")[0] == "ExecReload"]
+    if len(exec_reloads) > 1:
+        errors.append(
+            "the service unit must declare exactly one `ExecReload=` directive "
+            f"(`{CANONICAL_EXEC_RELOAD}`), found {len(exec_reloads)}"
+        )
+    for line in exec_reloads:
+        if line != CANONICAL_EXEC_RELOAD and not any(
+            line.startswith(prefix) for prefix in FORBIDDEN_UNIT_LINE_PREFIXES
+        ):
+            errors.append(
+                f"the service unit must not carry extra or non-canonical `{line}`: "
+                "reload must run only the synchronous control client (#349)"
+            )
     return errors
 
 

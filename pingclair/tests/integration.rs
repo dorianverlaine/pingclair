@@ -46,6 +46,10 @@ mod dns01_tls_auto;
 #[path = "integration/idn.rs"]
 mod idn;
 
+// 🔌 Synchronous service control-socket reload contract (#349).
+#[path = "integration/service_reload.rs"]
+mod service_reload;
+
 #[path = "integration/cli_args.rs"]
 mod cli_args;
 

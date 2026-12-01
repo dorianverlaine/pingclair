@@ -44,7 +44,7 @@ mod certificates;
 mod http3;
 mod listeners;
 #[cfg(unix)]
-mod reload;
+pub(crate) mod reload;
 mod server_conf;
 mod sites;
 
@@ -435,20 +435,35 @@ pub(crate) fn run_server_with_adapter(
         )
     });
 
-    // 🔔 SIGUSR1 reloads the configuration file; see `reload`.
+    // 🔌 Bind the Unix control socket synchronously before readiness so
+    // `systemctl reload pingclair` (`ExecReload=`) can never race startup.
     #[cfg(unix)]
-    match reload_signals {
-        Ok(signals) => {
-            bg_handle.spawn(reload::listen_for_reload(
-                signals,
-                config_path.clone(),
-                adapter,
-                config_publisher.clone(),
-                api_changed.clone(),
-            ));
+    let control_listener = crate::control::resolve_server_socket_path()
+        .map(crate::control::ControlSocketListener::bind)
+        .transpose()?;
+
+    // 🔔 SIGUSR1 and the control socket share one serialized disk-reload path.
+    #[cfg(unix)]
+    {
+        let reload_executor = Arc::new(reload::ReloadExecutor::new(
+            config_path.clone(),
+            adapter,
+            config_publisher.clone(),
+            api_changed.clone(),
+        ));
+        match reload_signals {
+            Ok(signals) => {
+                bg_handle.spawn(reload::listen_for_reload(
+                    signals,
+                    Arc::clone(&reload_executor),
+                ));
+            }
+            Err(error) => {
+                tracing::error!("❌ Failed to claim the reload signals: {error}");
+            }
         }
-        Err(error) => {
-            tracing::error!("❌ Failed to claim the reload signals: {error}");
+        if let Some(listener) = control_listener {
+            bg_handle.spawn(listener.serve(reload_executor));
         }
     }
 
