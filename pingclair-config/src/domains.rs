@@ -9,10 +9,11 @@
 //! (`xn--...`) form, and `validate` (called from `validate_config`) rejects any
 //! malformed IDNA or hostname before routing or certificate setup runs.
 
-use crate::compiler::{CompileError, CompileResult};
+use crate::compiler::{CompileError, CompileResult, is_valid_srv_label};
 use pingclair_core::config::{
-    HandlerConfig, Layer4Dynamic, Matcher, PingclairConfig, is_ip_literal, normalize_domain_host,
-    normalize_domain_pattern, normalize_host_matcher_entry, normalize_site_name,
+    DynamicUpstreamConfig, HandlerConfig, Layer4Dynamic, Matcher, PingclairConfig,
+    normalize_admin_origin, normalize_cors_origin, normalize_domain_host, normalize_domain_pattern,
+    normalize_host_matcher_entry, normalize_host_or_hostport, normalize_site_name,
     normalize_strict_domain_host,
 };
 use std::net::SocketAddr;
@@ -23,6 +24,14 @@ use std::net::SocketAddr;
 /// ASCII A-labels where valid, leaving invalid values intact for `validate` to
 /// reject with the caller's spelling.
 pub(crate) fn normalize(config: &mut PingclairConfig) {
+    if let Some(admin) = config.admin.as_mut() {
+        for origin in &mut admin.origins {
+            if let Ok(normalized) = normalize_admin_origin(origin) {
+                *origin = normalized;
+            }
+        }
+    }
+
     for server in &mut config.servers {
         if let Some(name) = server.name.as_mut()
             && !name.is_empty()
@@ -159,12 +168,41 @@ fn normalize_handler(handler: &mut HandlerConfig) {
                     option.address = normalized;
                 }
             }
+            if let Some(dynamic) = proxy.dynamic_upstream.as_deref_mut() {
+                match dynamic {
+                    DynamicUpstreamConfig::A(source) => {
+                        if let Ok(normalized) = normalize_strict_domain_host(&source.name) {
+                            source.name = normalized;
+                        }
+                    }
+                    DynamicUpstreamConfig::Srv(source) => {
+                        if let Ok(normalized) = normalize_domain_host(&source.name) {
+                            source.name = normalized;
+                        }
+                        if let Some(service) = source.service.as_mut()
+                            && is_valid_srv_label(service)
+                        {
+                            *service = service.to_ascii_lowercase();
+                        }
+                        if let Some(proto) = source.proto.as_mut()
+                            && is_valid_srv_label(proto)
+                        {
+                            *proto = proto.to_ascii_lowercase();
+                        }
+                    }
+                }
+            }
             if let Some(health_check) = proxy.health_check.as_mut()
                 && let Some(host) = health_check.host.as_mut()
                 && !host.contains('{')
                 && let Ok(normalized) = normalize_host_or_hostport(host)
             {
                 *host = normalized;
+            }
+            for entry in &mut proxy.handle_response {
+                for inner in &mut entry.handlers {
+                    normalize_handler(inner);
+                }
             }
         }
         HandlerConfig::ForwardAuth(auth) => {
@@ -179,6 +217,19 @@ fn normalize_handler(handler: &mut HandlerConfig) {
                 && let Ok(normalized) = normalize_domain_host(sni)
             {
                 *sni = normalized;
+            }
+        }
+        HandlerConfig::AccessControl(access) => {
+            normalize_hostnames(&mut access.allowed_referers);
+            normalize_hostnames(&mut access.denied_referers);
+        }
+        HandlerConfig::Cors {
+            allowed_origins, ..
+        } => {
+            for origin in allowed_origins {
+                if let Ok(normalized) = normalize_cors_origin(origin) {
+                    *origin = normalized;
+                }
             }
         }
         HandlerConfig::Pipeline { handlers }
@@ -230,15 +281,13 @@ fn normalize_handler(handler: &mut HandlerConfig) {
         | HandlerConfig::LogName { .. }
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::RateLimit { .. }
-        | HandlerConfig::Cors { .. }
-        | HandlerConfig::AccessControl(_)
         | HandlerConfig::TryFiles { fallback: None, .. }
         | HandlerConfig::Plugin { .. } => {}
     }
 }
 
 /// 🔌 Normalizes the host portion of a static proxy upstream (`scheme://host:port`),
-/// leaving Unix socket paths, IP literals, schemes, and ports intact.
+/// leaving Unix socket paths, bare `:port` shorthand, IP literals, schemes, and ports intact.
 pub(crate) fn normalize_upstream_address(
     address: &str,
 ) -> Result<String, pingclair_core::config::InvalidDomainName> {
@@ -251,41 +300,35 @@ pub(crate) fn normalize_upstream_address(
         .find_map(|prefix| trimmed.strip_prefix(prefix).map(|rest| (prefix, rest)))
         .unwrap_or(("", trimmed));
 
+    if let Some(port) = rest.strip_prefix(':')
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+    {
+        // Bare `:port` upstreams map to `127.0.0.1:port` in the runtime.
+        return Ok(format!("{scheme}{rest}"));
+    }
+
     let normalized_rest = normalize_host_or_hostport(rest)?;
     Ok(format!("{scheme}{normalized_rest}"))
 }
 
-fn normalize_host_or_hostport(
-    authority: &str,
-) -> Result<String, pingclair_core::config::InvalidDomainName> {
-    if is_ip_literal(authority) {
-        return Ok(authority.to_ascii_lowercase());
-    }
-    let port_sep = match authority.rfind(']') {
-        Some(bracket) => authority[bracket..].rfind(':').map(|off| bracket + off),
-        None => authority.rfind(':'),
-    };
-    if let Some(index) = port_sep {
-        let host = &authority[..index];
-        let port = &authority[index + 1..];
-        if host.is_empty() && port.parse::<u16>().is_ok() {
-            // Bare `:port` upstreams map to `127.0.0.1:port` in the runtime.
-            return Ok(authority.to_string());
-        }
-        if is_ip_literal(host) {
-            return Ok(format!("{}:{port}", host.to_ascii_lowercase()));
-        }
-        let normalized_host = normalize_domain_host(host)?;
-        return Ok(format!("{normalized_host}:{port}"));
-    }
-    normalize_domain_host(authority)
-}
-
 // MARK: - Validation
 
-/// 🛡️ Fails closed on any malformed IDNA label or hostname in site names,
-/// matchers, `default_sni`, DNS-01 override domains, and logger hostnames.
+/// 🛡️ Fails closed on any malformed IDNA label or hostname in Admin origins,
+/// site names, matchers, handlers (`access_control`, `cors`, `reverse_proxy`,
+/// `forward_auth`), `default_sni`, DNS-01 override domains, and logger hostnames.
 pub(crate) fn validate(config: &PingclairConfig) -> CompileResult<()> {
+    if let Some(admin) = &config.admin {
+        for origin in &admin.origins {
+            if let Err(error) = normalize_admin_origin(origin) {
+                return Err(CompileError::InvalidServer {
+                    message: format!("admin `origins` entry `{origin}` is invalid: {error}"),
+                });
+            }
+        }
+    }
+
     for server in &config.servers {
         let site_label = server
             .name
@@ -338,8 +381,193 @@ pub(crate) fn validate(config: &PingclairConfig) -> CompileResult<()> {
         for named in &server.named_logs {
             validate_log_hostnames(site_label, &named.config.hostnames)?;
         }
+        for route in &server.routes {
+            validate_handler(site_label, &route.handler)?;
+        }
+        for error_route in &server.error_routes {
+            for element in &error_route.handlers {
+                validate_handler(site_label, &element.handler)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn validate_handler(site_label: &str, handler: &HandlerConfig) -> CompileResult<()> {
+    match handler {
+        HandlerConfig::AccessControl(access) => {
+            for referer in &access.allowed_referers {
+                if let Err(error) = normalize_host_matcher_entry(referer) {
+                    return Err(CompileError::InvalidRoute {
+                        message: format!(
+                            "site `{site_label}` `access_control` allow_referer has {error}"
+                        ),
+                    });
+                }
+            }
+            for referer in &access.denied_referers {
+                if let Err(error) = normalize_host_matcher_entry(referer) {
+                    return Err(CompileError::InvalidRoute {
+                        message: format!(
+                            "site `{site_label}` `access_control` deny_referer has {error}"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::Cors {
+            allowed_origins, ..
+        } => {
+            for origin in allowed_origins {
+                if let Err(error) = normalize_cors_origin(origin) {
+                    return Err(CompileError::InvalidRoute {
+                        message: format!("site `{site_label}` `cors` origin has {error}"),
+                    });
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::ReverseProxy(proxy) => {
+            if let Some(dynamic) = proxy.dynamic_upstream.as_deref() {
+                match dynamic {
+                    DynamicUpstreamConfig::A(source) => {
+                        if let Err(error) = normalize_strict_domain_host(&source.name) {
+                            return Err(CompileError::InvalidRoute {
+                                message: format!(
+                                    "site `{site_label}` `dynamic a` upstream has {error}"
+                                ),
+                            });
+                        }
+                    }
+                    DynamicUpstreamConfig::Srv(source) => {
+                        if let Err(error) = normalize_domain_host(&source.name) {
+                            return Err(CompileError::InvalidRoute {
+                                message: format!(
+                                    "site `{site_label}` `dynamic srv` upstream has {error}"
+                                ),
+                            });
+                        }
+                        if let Some(service) = source.service.as_deref()
+                            && !is_valid_srv_label(service)
+                        {
+                            return Err(CompileError::InvalidRoute {
+                                message: format!(
+                                    "site `{site_label}` `dynamic srv` service `{service}` is not a valid DNS label"
+                                ),
+                            });
+                        }
+                        if let Some(proto) = source.proto.as_deref()
+                            && !is_valid_srv_label(proto)
+                        {
+                            return Err(CompileError::InvalidRoute {
+                                message: format!(
+                                    "site `{site_label}` `dynamic srv` proto `{proto}` is not a valid DNS label"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(health) = &proxy.health_check
+                && let Some(host) = health.host.as_deref()
+                && !host.contains('{')
+                && let Err(error) = normalize_host_or_hostport(host)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("site `{site_label}` `health_check` host has {error}"),
+                });
+            }
+            if let Some(sni) = proxy.upstream_tls.server_name.as_deref()
+                && !sni.contains('{')
+                && let Err(error) = normalize_domain_host(sni)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("site `{site_label}` `upstream_tls` server_name has {error}"),
+                });
+            }
+            for entry in &proxy.handle_response {
+                for inner in &entry.handlers {
+                    validate_handler(site_label, inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::ForwardAuth(auth) => {
+            if !auth.upstream.contains('{')
+                && let Err(error) = normalize_upstream_address(&auth.upstream)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("site `{site_label}` `forward_auth` upstream has {error}"),
+                });
+            }
+            if let Some(sni) = auth
+                .upstream_tls
+                .as_ref()
+                .and_then(|tls| tls.server_name.as_deref())
+                && !sni.contains('{')
+                && let Err(error) = normalize_domain_host(sni)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!(
+                        "site `{site_label}` `forward_auth` upstream_tls server_name has {error}"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_handler(site_label, &element.handler)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_handler(site_label, inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => validate_handler(site_label, fallback),
+        HandlerConfig::Intercept { handlers } => {
+            for entry in handlers {
+                for inner in &entry.handlers {
+                    validate_handler(site_label, inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::FileServer { .. }
+        | HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::CopyResponseHeaders { .. }
+        | HandlerConfig::Redirect { .. }
+        | HandlerConfig::Rewrite { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestHeaders { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Respond { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::Headers { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Vars { .. }
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogAppend(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::RateLimit { .. }
+        | HandlerConfig::TryFiles { fallback: None, .. }
+        | HandlerConfig::Plugin { .. } => Ok(()),
+    }
 }
 
 fn validate_log_hostnames(site_label: &str, hostnames: &[String]) -> CompileResult<()> {
@@ -541,5 +769,140 @@ mod tests {
         }))
         .unwrap();
         assert!(crate::compiler::validate_config(&direct_bad).is_err());
+
+        for bad_surface in [
+            "example.test {\n access_control {\n deny_referer 例子..测试\n }\n respond \"ok\"\n}\n",
+            "example.test {\n access_control {\n allow_referer xn--!\n }\n respond \"ok\"\n}\n",
+            "example.test {\n cors https://xn--!\n respond \"ok\"\n}\n",
+            "example.test {\n cors https://例子..测试\n respond \"ok\"\n}\n",
+            "{\n admin :2019 {\n origins https://xn--!\n }\n}\nexample.test {\n respond \"ok\"\n}\n",
+            "{\n admin :2019 {\n origins 例子..测试\n }\n}\nexample.test {\n respond \"ok\"\n}\n",
+            "example.test {\n reverse_proxy {\n dynamic a {\n name xn--!\n port 8080\n }\n }\n}\n",
+            "example.test {\n reverse_proxy {\n dynamic srv _api._tcp.xn--!\n }\n}\n",
+            "example.test {\n reverse_proxy https://127.0.0.1:8443 {\n health_check {\n path /health\n host xn--!\n }\n }\n}\n",
+            "example.test {\n forward_auth https://127.0.0.1:8443 {\n tls_server_name *.例子.测试\n }\n}\n",
+        ] {
+            assert!(
+                crate::compile(bad_surface).is_err(),
+                "expected fail-closed refusal for:\n{bad_surface}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_access_control_cors_admin_dynamic_health_and_local_idn_sites() {
+        let dsl = r#"
+        {
+            admin 127.0.0.1:2019 {
+                origins https://例子.测试 例子.测试:2019
+            }
+        }
+
+        https://例子.ｌｏｃａｌ {
+            respond "local-default"
+        }
+
+        例子.ｉｎｔｅｒｎａｌ {
+            tls {
+                http3 off
+            }
+            respond "local-options"
+        }
+
+        例子.测试 {
+            tls internal
+            access_control {
+                allow_referer *.例子.测试
+                deny_referer 坏.例子.测试
+            }
+            cors https://例子.测试
+            reverse_proxy {
+                dynamic a 后端.例子.测试 8080
+            }
+        }
+
+        例え.テスト {
+            tls internal
+            reverse_proxy https://127.0.0.1:8443 {
+                health_check {
+                    path /health
+                    host 上游.例子.测试
+                }
+            }
+        }
+        "#;
+
+        let compiled = crate::compile(dsl).expect("all IDN config surfaces compile");
+        assert_eq!(
+            compiled.admin.as_ref().unwrap().origins,
+            vec![
+                "https://xn--fsqu00a.xn--0zwm56d",
+                "xn--fsqu00a.xn--0zwm56d:2019"
+            ]
+        );
+
+        let local_default = &compiled.servers[0];
+        assert_eq!(local_default.name.as_deref(), Some("xn--fsqu00a.local"));
+        let local_tls = local_default.tls.as_ref().unwrap();
+        assert!(local_tls.internal && !local_tls.auto);
+
+        let local_with_opts = &compiled.servers[1];
+        assert_eq!(
+            local_with_opts.name.as_deref(),
+            Some("xn--fsqu00a.internal")
+        );
+        let opts_tls = local_with_opts.tls.as_ref().unwrap();
+        assert!(opts_tls.internal && !opts_tls.auto && !opts_tls.http3);
+
+        let app_site = &compiled.servers[2];
+        let HandlerConfig::Pipeline { handlers } = &app_site.routes[0].handler else {
+            panic!("expected Pipeline");
+        };
+        let has_cors = handlers.iter().any(|el| {
+            matches!(
+                &el.handler,
+                HandlerConfig::Cors { allowed_origins, .. }
+                    if allowed_origins == &vec!["https://xn--fsqu00a.xn--0zwm56d".to_string()]
+            )
+        });
+        assert!(has_cors, "expected normalized CORS origin in {handlers:?}");
+
+        let has_access = handlers.iter().any(|el| {
+            matches!(
+                &el.handler,
+                HandlerConfig::AccessControl(access)
+                    if access.allowed_referers == vec!["*.xn--fsqu00a.xn--0zwm56d"]
+                        && access.denied_referers == vec!["xn--7es.xn--fsqu00a.xn--0zwm56d"]
+            )
+        });
+        assert!(
+            has_access,
+            "expected normalized access_control referers in {handlers:?}"
+        );
+
+        let has_dynamic_a = handlers.iter().any(|el| {
+            matches!(
+                &el.handler,
+                HandlerConfig::ReverseProxy(proxy)
+                    if matches!(
+                        proxy.dynamic_upstream.as_deref(),
+                        Some(pingclair_core::config::DynamicUpstreamConfig::A(source))
+                            if source.name == "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d"
+                    )
+            )
+        });
+        assert!(
+            has_dynamic_a,
+            "expected normalized dynamic A host in {handlers:?}"
+        );
+
+        let health_site = &compiled.servers[3];
+        let HandlerConfig::ReverseProxy(proxy) = &health_site.routes[0].handler else {
+            panic!("expected ReverseProxy");
+        };
+        assert_eq!(
+            proxy.health_check.as_ref().and_then(|h| h.host.as_deref()),
+            Some("xn--fhq779e.xn--fsqu00a.xn--0zwm56d")
+        );
     }
 }

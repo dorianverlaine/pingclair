@@ -1488,7 +1488,9 @@ pub(crate) fn evaluate_cors(
     let wildcard_origin = allowed_origins.iter().any(|value| value == "*");
     let origin_allowed = allowed_origins.is_empty()
         || wildcard_origin
-        || allowed_origins.iter().any(|value| value == origin);
+        || allowed_origins
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(origin));
     if !origin_allowed {
         return CorsDecision::PassThrough;
     }

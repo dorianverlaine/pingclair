@@ -15,6 +15,7 @@ async fn verified_h3_request(
     sni: &str,
     host: &str,
     path: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Result<H3Response, String> {
     let mut store_builder =
         boring::x509::store::X509StoreBuilder::new().expect("X509 store builder");
@@ -83,12 +84,15 @@ async fn verified_h3_request(
         if let Some(h3_conn) = h3.as_mut()
             && !sent
         {
-            let headers = vec![
+            let mut headers = vec![
                 quiche::h3::Header::new(b":method", b"GET"),
                 quiche::h3::Header::new(b":scheme", b"https"),
                 quiche::h3::Header::new(b":authority", host.as_bytes()),
                 quiche::h3::Header::new(b":path", path.as_bytes()),
             ];
+            for (name, value) in extra_headers {
+                headers.push(quiche::h3::Header::new(name.as_bytes(), value.as_bytes()));
+            }
             let stream = h3_conn.send_request(&mut conn, &headers, true).unwrap();
             request_stream = Some(stream);
             sent = true;
@@ -181,6 +185,7 @@ async fn h3_routes_and_verifies_certificates_for_unicode_sites_and_host_matchers
 
         https://例子.测试 {{
             tls internal
+            cors https://例子.测试
             @sub host 子.例子.测试 例子.测试
             handle @sub {{
                 respond "zh-matched"
@@ -253,18 +258,27 @@ async fn h3_routes_and_verifies_certificates_for_unicode_sites_and_host_matchers
         }
     });
 
-    // 1. Exact Unicode site queried by its xn-- SNI and :authority verifies the matching SAN cert
-    //    and triggers the normalized `host` matcher.
+    // 1. Exact Unicode site queried by its xn-- SNI and :authority verifies the matching SAN cert,
+    //    triggers the normalized `host` matcher, and reflects the normalized CORS origin.
     let zh = verified_h3_request(
         address,
         &authority,
         "xn--fsqu00a.xn--0zwm56d",
         "xn--fsqu00a.xn--0zwm56d",
         "/",
+        &[("origin", "https://xn--fsqu00a.xn--0zwm56d")],
     )
     .await
     .expect("exact Unicode H3 site answers with verified A-label cert");
     assert_eq!((zh.status, zh.body.as_slice()), (200, &b"zh-matched"[..]));
+    assert!(
+        zh.headers
+            .iter()
+            .any(|(k, v)| k == "access-control-allow-origin"
+                && v == "https://xn--fsqu00a.xn--0zwm56d"),
+        "expected Unicode CORS Allow-Origin over H3: {:?}",
+        zh.headers
+    );
 
     // 2. Wildcard Unicode site verifies wildcard SAN `*.xn--r8jz45g.xn--zckzah` and routes.
     let jp = verified_h3_request(
@@ -273,6 +287,7 @@ async fn h3_routes_and_verifies_certificates_for_unicode_sites_and_host_matchers
         "sub.xn--r8jz45g.xn--zckzah",
         "sub.xn--r8jz45g.xn--zckzah",
         "/",
+        &[],
     )
     .await
     .expect("wildcard Unicode H3 site answers with verified wildcard SAN cert");

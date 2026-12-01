@@ -17,6 +17,7 @@ plus the few words Pingclair adds for capabilities upstream has no word for.
 | `basic.pingclair` | The smallest useful site. |
 | `reverse_proxy.pingclair` | A reverse proxy with upstream policy. |
 | `full_featured.pingclair` | A tour of the directives this build implements. |
+| `idn.pingclair` | Unicode internationalized domain names across HTTP, TLS, access rules, and Layer 4. |
 | `layer4.pingclair` | TCP routing by TLS ClientHello, in the global `layer4` block. |
 | `extensions.pingclair` | The words Pingclair adds: `deny`, `send_timeout`, `keepalive_requests`, `negotiate markdown`. |
 | `public/` | Static files the examples point at, fetched by `scripts/install.sh`. |

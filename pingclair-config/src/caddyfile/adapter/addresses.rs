@@ -7,15 +7,7 @@ use crate::caddyfile::parser::ast::*;
 /// 🏠 Whether a site name is a localhost-style host or an IP literal, which
 /// Caddy serves over HTTPS with a locally-trusted certificate by default.
 pub(super) fn is_local_https_default(name: &str) -> bool {
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
-    trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed
-            .rsplit_once('.')
-            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost") || tld.eq_ignore_ascii_case("local") || tld.eq_ignore_ascii_case("internal"))
-        // 🔐 Site names keep IPv6 brackets (`[::1]`), and an IP literal is one
-        // with or without them; checking only the bare form served
-        // `https://[::1]` without TLS.
-        || is_ip_literal(name)
+    pingclair_core::config::is_local_https_host(name)
 }
 
 /// 🚫 Rejects a site address that cannot mean anything, before it becomes a

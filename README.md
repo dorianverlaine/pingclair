@@ -275,6 +275,27 @@ required TCP and UDP ports to be reachable. Follow the
 [HTTPS guide](https://pingclair.com/start/https/) before enabling it on a live
 host.
 
+Unicode internationalized domain names (IDNs) and `*.` wildcards are normalized
+once at load and validation time into lowercase ASCII A-labels (`xn--...`)
+across site names, `@host` matchers, TLS certificates, `cors` and `admin`
+origins, `access_control` referer rules, upstreams, and Layer 4 (`tls sni`,
+static upstreams, `dynamic a`). Malformed IDNA labels fail validation rather
+than loading unnormalized:
+
+```caddyfile
+例子.测试, *.例え.テスト {
+    tls internal
+    cors https://例子.测试
+    access_control {
+        deny_referer 坏.例子.测试
+    }
+    respond "ok"
+}
+```
+
+See [examples/idn.pingclair](examples/idn.pingclair) for a full example covering
+HTTP routing, `tls internal`, access control, and Layer 4 SNI matching.
+
 ### Command-line modes
 
 For temporary local use, Pingclair also provides direct commands that do not

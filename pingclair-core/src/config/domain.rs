@@ -156,6 +156,151 @@ pub fn normalize_host_matcher_entry(raw: &str) -> Result<String, InvalidDomainNa
     normalize_domain_pattern(raw)
 }
 
+/// 🏠 Whether `raw` selects a loopback or local-authority domain (or IP literal)
+/// that defaults to Pingclair's internal certificate authority rather than public ACME.
+///
+/// Unicode U-labels (including fullwidth ASCII such as `例子.ｌｏｃａｌ`) are normalized
+/// before inspecting the TLD so automatic-HTTPS policy agrees with canonical routing names.
+pub fn is_local_https_host(raw: &str) -> bool {
+    let canonical_storage;
+    let candidate = if let Ok(normalized) = normalize_site_name(raw) {
+        canonical_storage = normalized;
+        canonical_storage.as_str()
+    } else {
+        raw.trim()
+    };
+    let trimmed = strip_single_root_dot(candidate);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.rsplit_once('.').is_some_and(|(_, tld)| {
+            tld.eq_ignore_ascii_case("localhost")
+                || tld.eq_ignore_ascii_case("local")
+                || tld.eq_ignore_ascii_case("internal")
+        })
+        || is_ip_literal(trimmed)
+}
+
+/// 🔌 Normalizes an authority formatted as `host` or `host:port` (supporting
+/// IPv4, IPv6, bracketed IPv6, and Unicode/ASCII hostnames).
+pub fn normalize_host_or_hostport(authority: &str) -> Result<String, InvalidDomainName> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return Err(InvalidDomainName::new(
+            authority,
+            "hostname cannot be empty",
+        ));
+    }
+    if is_ip_literal(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return Err(InvalidDomainName::new(authority, "malformed IPv6 host"));
+        };
+        if !is_ip_literal(host) {
+            return Err(InvalidDomainName::new(authority, "malformed IPv6 host"));
+        }
+        return match after {
+            "" => Ok(format!("[{}]", host.to_ascii_lowercase())),
+            _ => match after.strip_prefix(':') {
+                Some(port)
+                    if !port.is_empty()
+                        && port.bytes().all(|byte| byte.is_ascii_digit())
+                        && port.parse::<u16>().is_ok() =>
+                {
+                    Ok(format!("[{}]:{port}", host.to_ascii_lowercase()))
+                }
+                _ => Err(InvalidDomainName::new(authority, "invalid host port")),
+            },
+        };
+    }
+    if trimmed.matches(':').count() > 1 {
+        return Err(InvalidDomainName::new(
+            authority,
+            "unbracketed IPv6 or extra colon in host",
+        ));
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return Err(InvalidDomainName::new(authority, "invalid host port"));
+        }
+        if host.is_empty() {
+            return Err(InvalidDomainName::new(
+                authority,
+                "hostname cannot be empty",
+            ));
+        }
+        if is_ip_literal(host) {
+            return Ok(format!("{}:{port}", host.to_ascii_lowercase()));
+        }
+        let normalized_host = normalize_domain_host(host)?;
+        return Ok(format!("{normalized_host}:{port}"));
+    }
+    normalize_domain_host(trimmed)
+}
+
+fn normalize_origin_internal(
+    raw: &str,
+    allow_trailing_slash: bool,
+) -> Result<String, InvalidDomainName> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InvalidDomainName::new(raw, "origin cannot be empty"));
+    }
+    let (scheme, rest) = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        ("http://", &trimmed[7..])
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        ("https://", &trimmed[8..])
+    } else if trimmed.contains("://") {
+        return Err(InvalidDomainName::new(
+            raw,
+            "only http:// and https:// origin schemes are supported",
+        ));
+    } else {
+        ("", trimmed)
+    };
+
+    let authority = if allow_trailing_slash && !scheme.is_empty() {
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        rest
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(InvalidDomainName::new(
+            raw,
+            "origin contains invalid authority, path, or control characters",
+        ));
+    }
+    let normalized_authority = normalize_host_or_hostport(authority)?;
+    Ok(format!("{scheme}{normalized_authority}"))
+}
+
+/// 🌐 Normalizes one CORS `allowed_origins` entry (`*`, `http(s)://host[:port]`, or `host[:port]`).
+pub fn normalize_cors_origin(raw: &str) -> Result<String, InvalidDomainName> {
+    if raw.trim() == "*" {
+        return Ok("*".to_string());
+    }
+    normalize_origin_internal(raw, false)
+}
+
+/// 🛡️ Normalizes one Admin API `origins` entry (`http(s)://host[:port][/]` or `host[:port]`).
+pub fn normalize_admin_origin(raw: &str) -> Result<String, InvalidDomainName> {
+    normalize_origin_internal(raw, true)
+}
+
 fn is_valid_ascii_dns_host(host: &str, allow_underscores: bool) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
@@ -270,5 +415,60 @@ mod tests {
             normalize_strict_domain_host("后端.例子.测试").unwrap(),
             "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d"
         );
+    }
+
+    #[test]
+    fn local_https_host_normalizes_fullwidth_and_unicode_domains() {
+        for local in [
+            "localhost",
+            "Ｌｏｃａｌｈｏｓｔ",
+            "app.localhost",
+            "例子.ｌｏｃａｌｈｏｓｔ",
+            "例子.ｌｏｃａｌ",
+            "*.例子.ｌｏｃａｌ",
+            "测试.ｉｎｔｅｒｎａｌ",
+            "127.0.0.1",
+            "[::1]",
+        ] {
+            assert!(is_local_https_host(local), "{local} should use internal CA");
+        }
+        for public in ["例子.测试", "app.example.com", "*.例子.测试"] {
+            assert!(!is_local_https_host(public), "{public} should not be local");
+        }
+    }
+
+    #[test]
+    fn host_or_hostport_and_origins_normalize_and_fail_closed() {
+        assert_eq!(
+            normalize_host_or_hostport("后端.例子.测试:8443").unwrap(),
+            "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d:8443"
+        );
+        assert_eq!(
+            normalize_host_or_hostport("[::1]:8443").unwrap(),
+            "[::1]:8443"
+        );
+        assert!(normalize_host_or_hostport(":8080").is_err());
+        assert!(normalize_host_or_hostport("xn--!").is_err());
+        assert!(normalize_host_or_hostport("例子.测试:99999").is_err());
+
+        assert_eq!(normalize_cors_origin("*").unwrap(), "*");
+        assert_eq!(
+            normalize_cors_origin("HTTPS://例子.测试:8443").unwrap(),
+            "https://xn--fsqu00a.xn--0zwm56d:8443"
+        );
+        assert!(normalize_cors_origin("https://xn--!").is_err());
+        assert!(normalize_cors_origin("https://例子.测试/path").is_err());
+        assert!(normalize_cors_origin("ftp://例子.测试").is_err());
+
+        assert_eq!(
+            normalize_admin_origin("http://例子.测试:2019/").unwrap(),
+            "http://xn--fsqu00a.xn--0zwm56d:2019"
+        );
+        assert_eq!(
+            normalize_admin_origin("例子.测试:2019").unwrap(),
+            "xn--fsqu00a.xn--0zwm56d:2019"
+        );
+        assert!(normalize_admin_origin("*").is_err());
+        assert!(normalize_admin_origin("例子..测试").is_err());
     }
 }

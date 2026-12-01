@@ -19,13 +19,16 @@ fact.
 Configuration loading and validation now normalize valid Unicode domain names
 and `*.` wildcards (for example `例子.测试`, `例え.テスト`, `실례.테스트`, and
 `*.例子.测试`) to canonical lowercase ASCII A-labels (`xn--...`) on both
-Pingclairfile and JSON/Admin `/load` paths (#352). Site names, `@host` matchers,
-`default_sni`, `dns_challenge_override_domain`, `log { hostnames … }`, static
-reverse-proxy upstreams (`upstream_tls` `server_name`, `health_check`), and
-Layer 4 (`tls sni`, static upstreams, and `dynamic a`) now match incoming
-punycode SNI and `Host`/`:authority` headers consistently across HTTP/1.1,
-HTTP/2, HTTP/3, ACME, `tls internal`, and TCP L4 routing. Malformed IDNA labels
-fail closed during `validate_config`.
+Pingclairfile and JSON/Admin `/load` paths (#352). Site names (including
+fullwidth `.local` / `.localhost` / `.internal` internal-CA defaults), `@host`
+matchers, `default_sni`, `dns_challenge_override_domain`, `log { hostnames … }`,
+`access_control` referer rules (`allow_referer` / `deny_referer`), `cors` and
+`admin` origins, static and `dynamic a` / `dynamic srv` upstreams
+(`upstream_tls` `server_name`, `health_check` `host`, `forward_auth`), and
+Layer 4 (`tls sni`, static upstreams, and `dynamic a`) all match incoming
+punycode SNI, `Host`/`:authority`, `Referer`, and `Origin` headers consistently
+across HTTP/1.1, HTTP/2, HTTP/3, ACME, `tls internal`, and TCP L4 routing.
+Malformed IDNA labels fail closed during `validate_config`.
 
 ### 📡 `tls { dns … }` and non-issuer `tls` blocks enable automatic HTTPS
 

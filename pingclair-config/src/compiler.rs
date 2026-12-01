@@ -157,14 +157,14 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
         {
             // 🔐 The global `local_certs` option moves every default policy
             // onto the built-in local authority, exactly as a `tls internal`
-            // on the site would; a site that named localhost or an IP
-            // literal already lands there.
+            // on the site would; a site that named localhost, a local-only
+            // suffix (`.localhost`, `.local`, `.internal`), or an IP literal
+            // already lands there.
             let internal = config.global.local_certs
-                || server_config.names.iter().any(|name| {
-                    name == "localhost"
-                        || name.ends_with(".localhost")
-                        || pingclair_core::config::is_ip_literal(name)
-                });
+                || server_config
+                    .site_names()
+                    .iter()
+                    .any(|name| pingclair_core::config::is_local_https_host(name));
             let automatic = TlsConfig {
                 auto: !internal,
                 internal,
@@ -2274,6 +2274,11 @@ fn validate_dynamic_upstream(
 ) -> CompileResult<()> {
     let (refresh_secs, resolvers, fallback_delay_ms) = match source {
         pingclair_core::config::DynamicUpstreamConfig::A(source) => {
+            if let Err(error) = pingclair_core::config::normalize_strict_domain_host(&source.name) {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic A upstream has {error}"),
+                });
+            }
             if !matches!(
                 source.versions.as_deref(),
                 None | Some("ip" | "ip4" | "ip6" | "ipv4" | "ipv6")
@@ -2288,11 +2293,32 @@ fn validate_dynamic_upstream(
                 source.fallback_delay_ms,
             )
         }
-        pingclair_core::config::DynamicUpstreamConfig::Srv(source) => (
-            source.refresh_secs,
-            source.resolvers.as_slice(),
-            source.fallback_delay_ms,
-        ),
+        pingclair_core::config::DynamicUpstreamConfig::Srv(source) => {
+            if let Err(error) = pingclair_core::config::normalize_domain_host(&source.name) {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV upstream has {error}"),
+                });
+            }
+            if let Some(service) = source.service.as_deref()
+                && !is_valid_srv_label(service)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV service `{service}` is not a valid DNS label"),
+                });
+            }
+            if let Some(proto) = source.proto.as_deref()
+                && !is_valid_srv_label(proto)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV proto `{proto}` is not a valid DNS label"),
+                });
+            }
+            (
+                source.refresh_secs,
+                source.resolvers.as_slice(),
+                source.fallback_delay_ms,
+            )
+        }
     };
 
     if refresh_secs == Some(0) {
@@ -2316,6 +2342,16 @@ fn validate_dynamic_upstream(
         });
     }
     Ok(())
+}
+
+pub(crate) fn is_valid_srv_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// 🛡️ Rejects unsafe retry, overload, and circuit-breaker policies.
@@ -3156,12 +3192,19 @@ fn validate_health_check(health: &pingclair_core::config::HealthCheckConfig) -> 
             message: "health_check cannot validate a response body with method HEAD".to_string(),
         });
     }
-    if health.host.as_ref().is_some_and(|host| {
-        host.is_empty() || host.len() > 253 || host.bytes().any(|byte| byte.is_ascii_control())
-    }) {
-        return Err(CompileError::InvalidRoute {
-            message: "health_check host must be a non-empty, control-free hostname".to_string(),
-        });
+    if let Some(host) = health.host.as_deref() {
+        if host.is_empty() || host.len() > 253 || host.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(CompileError::InvalidRoute {
+                message: "health_check host must be a non-empty, control-free hostname".to_string(),
+            });
+        }
+        if !host.contains('{')
+            && let Err(error) = pingclair_core::config::normalize_host_or_hostport(host)
+        {
+            return Err(CompileError::InvalidRoute {
+                message: format!("health_check host has {error}"),
+            });
+        }
     }
     // 🛡️ Both the number of names and the total number of values are bounded.
     // Counting names alone was enough while a name held one value; now that a

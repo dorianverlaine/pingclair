@@ -248,6 +248,31 @@ async fn json_admin_load_and_cli_normalize_unicode_and_reject_invalid_idna() {
             "例子..测试",
         ),
         ("bad_punycode", "xn--! {\n respond \"ok\"\n}\n", "xn--!"),
+        (
+            "bad_dynamic_a",
+            "example.test {\n tls internal\n reverse_proxy {\n dynamic a {\n name xn--!\n port 8080\n }\n }\n}\n",
+            "xn--!",
+        ),
+        (
+            "bad_health_check_host",
+            "example.test {\n tls internal\n reverse_proxy https://127.0.0.1:8443 {\n health_check {\n path /health\n host xn--!\n }\n }\n}\n",
+            "xn--!",
+        ),
+        (
+            "bad_access_control_referer",
+            "example.test {\n tls internal\n access_control {\n deny_referer 例子..测试\n }\n respond \"ok\"\n}\n",
+            "例子..测试",
+        ),
+        (
+            "bad_cors_origin",
+            "example.test {\n tls internal\n cors https://xn--!\n respond \"ok\"\n}\n",
+            "xn--!",
+        ),
+        (
+            "bad_admin_origin",
+            "{\n admin :2019 {\n origins https://xn--!\n }\n}\nexample.test {\n tls internal\n respond \"ok\"\n}\n",
+            "xn--!",
+        ),
     ] {
         let bad_path = dir.path().join(format!("{label}.pingclair"));
         std::fs::write(&bad_path, bad_source).unwrap();
@@ -457,4 +482,156 @@ async fn layer4_routes_unicode_sni_matching_wire_punycode() {
     })
     .await
     .unwrap();
+}
+
+/// 🔐 Real-binary end-to-end checks for:
+/// - `access_control { deny_referer 坏.例子.测试 }` blocking punycode `Referer` with 403;
+/// - `cors https://例子.测试` reflecting punycode `Origin`;
+/// - `https://例子.ｌｏｃａｌ` defaulting to internal CA TLS (`xn--fsqu00a.local`);
+/// - `admin { origins https://例子.测试; enforce_origin }` permitting punycode `Origin`.
+#[tokio::test]
+async fn idn_access_control_cors_admin_and_local_tls_end_to_end() {
+    // 1. Live HTTP `access_control` + `cors` + Admin IDN `origins` check.
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+    let dir = tempfile::tempdir().unwrap();
+    let tls_store = dir.path().join("tls");
+    std::fs::create_dir(&tls_store).unwrap();
+
+    let admin_port = free_port();
+    let http_port = free_port();
+    let https_port = free_port();
+    let cfg_path = dir.path().join("Pingclairfile");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+            {{
+                admin 127.0.0.1:{admin_port} {{
+                    origins https://例子.测试 例子.测试
+                    enforce_origin
+                }}
+                http_port {http_port}
+                https_port {https_port}
+            }}
+
+            http://127.0.0.1:{http_port} {{
+                cors https://例子.测试
+                access_control {{
+                    deny_referer 坏.例子.测试
+                }}
+                respond "allowed"
+            }}
+            "#
+        ),
+    )
+    .unwrap();
+
+    let mut child = ChildGuard(
+        Command::new(bin)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .env("PINGCLAIR_TLS_STORE", &tls_store)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn pingclair run"),
+    );
+
+    let client = no_proxy_client();
+    let mut ready = false;
+    for _ in 0..200 {
+        assert!(child.0.try_wait().unwrap().is_none(), "pingclair exited");
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{http_port}/"))
+            .send()
+            .await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "IDN access/cors/admin server failed to become ready");
+
+    let blocked = client
+        .get(format!("http://127.0.0.1:{http_port}/"))
+        .header("Referer", "https://xn--7es.xn--fsqu00a.xn--0zwm56d/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "Unicode `deny_referer` must reject punycode Referer with 403"
+    );
+
+    let allowed = client
+        .get(format!("http://127.0.0.1:{http_port}/"))
+        .header("Referer", "https://xn--fsqu00a.xn--0zwm56d/")
+        .header("Origin", "https://xn--fsqu00a.xn--0zwm56d")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://xn--fsqu00a.xn--0zwm56d")
+    );
+    assert_eq!(allowed.text().await.unwrap(), "allowed");
+
+    let admin_ok = client
+        .get(format!("http://127.0.0.1:{admin_port}/config/"))
+        .header("Host", "xn--fsqu00a.xn--0zwm56d")
+        .header("Origin", "https://xn--fsqu00a.xn--0zwm56d")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_ok.status(), reqwest::StatusCode::OK);
+
+    let admin_forbidden = client
+        .get(format!("http://127.0.0.1:{admin_port}/config/"))
+        .header("Host", "xn--fsqu00a.xn--0zwm56d")
+        .header("Origin", "https://unconfigured.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+    drop(child);
+
+    // 2. Fullwidth `.ｌｏｃａｌ` defaults to the internal authority without explicit `tls internal`.
+    let local_config = r#"
+        {
+            admin off
+            http_port __PINGCLAIR_TEST_HTTP_PORT__
+        }
+
+        https://例子.ｌｏｃａｌ:__PINGCLAIR_TEST_PORT__ {
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "local-idn-ok"
+        }
+    "#;
+    let mut local_server = TestServer::new_pingclairfile(local_config);
+    assert!(
+        local_server.wait_until_tls_ready("xn--fsqu00a.local").await,
+        "fullwidth `.ｌｏｃａｌ` site must start with internal CA cert"
+    );
+    let local_addr = local_server.address(0);
+    let sans = tokio::task::spawn_blocking(move || {
+        leaf_dns_sans(&presented_server_certificate(
+            local_addr,
+            "xn--fsqu00a.local",
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(
+        sans.iter().any(|s| s == "xn--fsqu00a.local"),
+        "expected `xn--fsqu00a.local` SAN: {sans:?}"
+    );
 }

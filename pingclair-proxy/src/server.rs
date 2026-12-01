@@ -57,9 +57,14 @@ use crate::overload::{AdmissionError, RouteAdmission, RouteProtection, UpstreamA
 use crate::upstream::{DynamicDialPlan, HostName, Scheme, UpstreamSpec};
 use crate::{HealthChecker, LoadBalancer, Strategy, Upstream, UpstreamEntry};
 use bytes::{Bytes, BytesMut};
-use ipnet::IpNet;
 use pingclair_core::config::Encoding;
 use regex::Regex;
+
+// 🛡️ Route-level IP, referer-host, and User-Agent access policies.
+mod access_control;
+use access_control::RouteAccessControl;
+#[cfg(test)]
+use access_control::{host_matches_rule, referer_host};
 
 // 🛡️ Which forwarding headers name the client, and when to believe them.
 mod trusted_proxy;
@@ -934,139 +939,6 @@ pub(crate) fn compile_route_upstream_tls(
     }
 }
 
-/// Pre-compiled request access rules. Parsing and regex compilation happen
-/// only on configuration load/hot reload, never on the request path.
-struct RouteAccessControl {
-    allowed_ips: Vec<IpNet>,
-    denied_ips: Vec<IpNet>,
-    allowed_referers: Vec<String>,
-    denied_referers: Vec<String>,
-    allowed_user_agents: Vec<Regex>,
-    denied_user_agents: Vec<Regex>,
-    invalid: bool,
-}
-
-impl RouteAccessControl {
-    fn from_config(config: &AccessControlConfig) -> Self {
-        let mut invalid = false;
-        let parse_ips = |rules: &[String], invalid: &mut bool| {
-            rules
-                .iter()
-                .filter_map(|rule| {
-                    match rule
-                        .parse::<IpNet>()
-                        .or_else(|_| rule.parse::<IpAddr>().map(IpNet::from))
-                    {
-                        Ok(network) => Some(network),
-                        Err(error) => {
-                            tracing::error!(
-                                rule,
-                                %error,
-                                "🧯 Invalid access-control IP/CIDR rule"
-                            );
-                            *invalid = true;
-                            None
-                        }
-                    }
-                })
-                .collect()
-        };
-        let parse_regexes = |rules: &[String], invalid: &mut bool| {
-            rules
-                .iter()
-                .filter_map(|rule| match Regex::new(rule) {
-                    Ok(regex) => Some(regex),
-                    Err(error) => {
-                        tracing::error!(
-                            rule,
-                            %error,
-                            "🧯 Invalid access-control User-Agent regex"
-                        );
-                        *invalid = true;
-                        None
-                    }
-                })
-                .collect()
-        };
-        Self {
-            allowed_ips: parse_ips(&config.allowed_ips, &mut invalid),
-            denied_ips: parse_ips(&config.denied_ips, &mut invalid),
-            allowed_referers: config
-                .allowed_referers
-                .iter()
-                .map(|value| value.to_ascii_lowercase())
-                .collect(),
-            denied_referers: config
-                .denied_referers
-                .iter()
-                .map(|value| value.to_ascii_lowercase())
-                .collect(),
-            allowed_user_agents: parse_regexes(&config.allowed_user_agents, &mut invalid),
-            denied_user_agents: parse_regexes(&config.denied_user_agents, &mut invalid),
-            invalid,
-        }
-    }
-
-    fn allows(&self, remote_ip: &str, headers: &http::HeaderMap) -> bool {
-        if self.invalid {
-            return false;
-        }
-        let ip = remote_ip.parse::<IpAddr>().ok();
-        if self
-            .denied_ips
-            .iter()
-            .any(|network| ip.is_some_and(|ip| network.contains(&ip)))
-        {
-            return false;
-        }
-        if !self.allowed_ips.is_empty()
-            && !self
-                .allowed_ips
-                .iter()
-                .any(|network| ip.is_some_and(|ip| network.contains(&ip)))
-        {
-            return false;
-        }
-
-        let referer = headers
-            .get(http::header::REFERER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(referer_host);
-        if self
-            .denied_referers
-            .iter()
-            .any(|rule| referer.is_some_and(|host| host_matches_rule(host, rule)))
-        {
-            return false;
-        }
-        if !self.allowed_referers.is_empty()
-            && !self
-                .allowed_referers
-                .iter()
-                .any(|rule| referer.is_some_and(|host| host_matches_rule(host, rule)))
-        {
-            return false;
-        }
-
-        let user_agent = headers
-            .get(http::header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        if self
-            .denied_user_agents
-            .iter()
-            .any(|regex| regex.is_match(user_agent))
-        {
-            return false;
-        }
-        self.allowed_user_agents.is_empty()
-            || self
-                .allowed_user_agents
-                .iter()
-                .any(|regex| regex.is_match(user_agent))
-    }
-}
-
 /// 🛡️ A policy hoisted out of a route's handler tree at load, keeping the
 /// element matcher it was written under.
 ///
@@ -1105,17 +977,6 @@ pub(crate) struct RateLimitVerdict {
     pub headers: Vec<(String, String)>,
     /// 🚫 Whether any limiter refused the request (RFC 6585 §4).
     pub reject: bool,
-}
-
-fn referer_host(referer: &str) -> Option<&str> {
-    let authority = referer.split_once("://")?.1.split('/').next()?;
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    if let Some(bracketed) = host.strip_prefix('[') {
-        return bracketed.split_once(']').map(|(host, _)| host);
-    }
-    Some(host.split(':').next().unwrap_or(host))
 }
 
 /// 🌐 Canonicalises an IPv4-mapped IPv6 address into plain IPv4.
@@ -1262,15 +1123,6 @@ fn redirect_authority(host: &str) -> Option<String> {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     });
     well_formed.then(|| host.to_string())
-}
-
-fn host_matches_rule(host: &str, rule: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    if let Some(suffix) = rule.strip_prefix("*.") {
-        host.ends_with(suffix) && host.len() > suffix.len()
-    } else {
-        host == rule
-    }
 }
 
 /// 🧭 Groups one rewrite handler's immutable matching and replacement rules.
