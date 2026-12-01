@@ -11,8 +11,10 @@
 //! `(fqdn, value)` gives both properties with one mechanism.
 //!
 //! 🧹 A `Weak` entry means the map does not grow with every certificate the
-//! process ever issued: the lock lives while a caller holds it and disappears
-//! with the last `Arc`.
+//! process ever issued: the lock lives while a caller holds it and is swept on
+//! the next acquisition once the last `Arc` is gone. Everything in this file runs
+//! at issuance and renewal, never on a request path, so the sweep is a plain scan
+//! over the challenges in flight.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -42,6 +44,13 @@ impl KeyLocks {
             match guard.get(&key).and_then(Weak::upgrade) {
                 Some(existing) => existing,
                 None => {
+                    // 🧹 Dead entries are swept here rather than when a guard is
+                    // dropped, because a guard cannot run cleanup: once the last
+                    // `Arc` is gone the entry is indistinguishable from a live one
+                    // to every later caller, so the map would grow for the life of
+                    // the process, one entry per certificate ever issued. Sweeping
+                    // on a miss keeps the hit path a single lookup.
+                    guard.retain(|_, lock| lock.strong_count() > 0);
                     let created = Arc::new(AsyncMutex::new(()));
                     guard.insert(key, Arc::downgrade(&created));
                     created
@@ -49,6 +58,15 @@ impl KeyLocks {
             }
         };
         lock.lock_owned().await
+    }
+
+    /// 🗺️ How many challenges the map currently tracks, dead ones included.
+    ///
+    /// 📌 Test-only: the size is the property under test, and asserting on it is
+    /// the only way to see that a finished challenge leaves nothing behind.
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.inner.lock().len()
     }
 }
 
@@ -91,5 +109,33 @@ mod tests {
         let first = locks.acquire(("name".into(), "a".into())).await;
         let second = locks.acquire(("name".into(), "b".into())).await;
         drop((first, second));
+    }
+
+    /// 🧹 A finished challenge leaves nothing behind.
+    ///
+    /// 📌 The entry is a `Weak`, and nothing removes it once the last `Arc` is
+    /// gone, so without a sweep the map gained one entry per challenge value the
+    /// process ever published — a leak that is invisible until a daemon has been
+    /// renewing certificates for a year. The invariant is one entry per live
+    /// acquisition: the challenge being locked, and no history.
+    #[tokio::test]
+    async fn a_finished_challenge_leaves_no_entry_behind() {
+        let locks = KeyLocks::default();
+        for index in 0..1_000 {
+            drop(
+                locks
+                    .acquire((
+                        format!("_acme-challenge.{index}.example.com"),
+                        "value".into(),
+                    ))
+                    .await,
+            );
+            assert!(
+                locks.tracked() <= 1,
+                "{} finished challenges left {} entries behind",
+                index + 1,
+                locks.tracked()
+            );
+        }
     }
 }
