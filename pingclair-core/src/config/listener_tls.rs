@@ -36,20 +36,64 @@ pub fn listen_port(address: &str) -> Option<u16> {
         .and_then(|(_, port)| port.parse::<u16>().ok())
 }
 
-/// 🌐 Whether `name` is a concrete hostname or `*.suffix` wildcard a public
-/// CA can issue a certificate for, excluding catch-all spellings (`_`, `*`,
-/// and bare `:port` labels).
+/// 🌐 Whether `name` is a DNS hostname or `*.suffix` wildcard eligible for
+/// public ACME (`Identifier::Dns`) certificate issuance.
+///
+/// Rejects catch-all spellings (`_`, `*`, `:port`), IP literals, `localhost`
+/// and `.localhost` (RFC 6761 §6.3), bare single-label names, trailing/leading/
+/// empty labels (`example.com..`, `.example.com`, `a..b`), invalid label
+/// characters, all-numeric top-level labels, and malformed wildcards (`*`,
+/// `*.`, `*.com`, `a.*.b`).
 pub fn is_valid_public_issuance_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "_"
-        && name != "*"
-        && !name.starts_with(':')
-        // 🃏 A wildcard is allowed, but only the one shape a certificate can
-        // actually carry: `*.suffix`, never `a.*.b`.
-        && name
-            .strip_prefix("*.")
-            .is_none_or(|suffix| !suffix.is_empty() && !suffix.contains('*'))
-        && !name.trim_start_matches("*.").contains('*')
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    // 🃏 At most one leftmost `*.` wildcard prefix is valid for a TLS subject.
+    let host = match name.strip_prefix("*.") {
+        Some(rest) => rest,
+        None => name,
+    };
+    if host.is_empty() || host.contains('*') {
+        return false;
+    }
+    // 🚫 ACME uses `Identifier::Dns`, so IPv4/IPv6 literals never qualify.
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.starts_with('[') || unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    // 🚫 Public CAs cannot issue for reserved `.localhost` names (RFC 6761).
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .as_bytes()
+            .get(host.len().saturating_sub(".localhost".len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b".localhost"))
+    {
+        return false;
+    }
+    // 🏷️ Require at least two non-empty RFC 1123 labels so bare single-label
+    // names, `*.tld` wildcards, and empty labels (`example.com..`) are refused.
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    label_count >= 2 && !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl ServerConfig {
@@ -144,5 +188,53 @@ mod tests {
             config.requires_tls_on("[::]:443", 80, 443),
             "the TLS block must still apply to the HTTPS listener"
         );
+    }
+
+    /// 🌐 Public issuance accepts multi-label DNS names and `*.domain.tld`
+    /// wildcards while rejecting IPs, `localhost`, empty labels, and noise.
+    #[test]
+    fn public_issuance_name_requires_valid_public_dns_subject() {
+        for valid in [
+            "app.example.com",
+            "*.example.com",
+            "xn--bcher-kva.example",
+            "a-1.sub.example.test",
+        ] {
+            assert!(
+                is_valid_public_issuance_name(valid),
+                "{valid} should be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            "_",
+            "*",
+            ":443",
+            "not a hostname",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "127.0.0.999",
+            "localhost",
+            "app.localhost",
+            "*.localhost",
+            "*.LOCALHOST",
+            "example.com..",
+            "example.com.",
+            ".example.com",
+            "example..com",
+            "*.com",
+            "intranet",
+            "a.*.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "under_score.example.com",
+        ] {
+            assert!(
+                !is_valid_public_issuance_name(invalid),
+                "{invalid} should be rejected"
+            );
+        }
     }
 }

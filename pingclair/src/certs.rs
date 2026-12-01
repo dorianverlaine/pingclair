@@ -471,18 +471,30 @@ pub(crate) fn validate_tls_certificate_sources(
         };
 
         let has_manual = tls.cert.is_some() && tls.key.is_some();
-        let has_valid_auto = tls.auto
-            && site_names(server)
-                .iter()
-                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name));
-        if tls.internal || has_manual || has_valid_auto {
+        if tls.internal || has_manual {
             continue;
         }
 
         if tls.auto {
+            // 🚫 `auto_https off` turns off `AutoHttps` acquisition globally,
+            // so `tls.auto` cannot obtain a certificate under that mode.
+            if config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off {
+                anyhow::bail!(
+                    "site `{label}` requests automatic ACME certificate issuance, which cannot be \
+                     used while global `auto_https off` disables certificate acquisition; remove \
+                     `auto_https off` or configure `tls internal` or `tls <cert> <key>`"
+                );
+            }
+            let has_valid_auto = site_names(server)
+                .iter()
+                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name));
+            if has_valid_auto {
+                continue;
+            }
             anyhow::bail!(
-                "site `{label}` enables automatic public TLS but has no concrete hostname to \
-                 issue a certificate for; give it a domain name or configure a manual certificate"
+                "site `{label}` enables automatic public TLS but has no valid public DNS hostname \
+                 to issue a certificate for; provide a public domain name or configure \
+                 `tls internal` / a manual certificate"
             );
         }
         anyhow::bail!(
@@ -977,6 +989,37 @@ mod tests {
             }))
             .expect("json parses");
         assert!(validate_tls_certificate_sources(&no_issuer_json).is_err());
+
+        // 🚫 `auto_https off` + `tls { dns ... }` must be refused even when
+        // adapted directly without `validate_config`.
+        let auto_off_dns = pingclair_config::adapt(
+            "{\n auto_https off\n}\napp.example.test {\n tls {\n dns cloudflare dummy\n }\n respond \"ok\"\n}\n",
+        )
+        .expect("adapts");
+        let auto_off_err = validate_tls_certificate_sources(&auto_off_dns)
+            .expect_err("`auto_https off` disables ACME acquisition");
+        assert!(
+            auto_off_err.to_string().contains("auto_https off"),
+            "{auto_off_err}"
+        );
+
+        // 🚫 Invalid public DNS names (`127.0.0.1`, `localhost`, `example.com..`,
+        // spaces) must not pass as valid `tls.auto` sources.
+        for bad in ["127.0.0.1", "localhost", "example.com..", "not a hostname"] {
+            let bad_json: pingclair_core::config::PingclairConfig =
+                serde_json::from_value(serde_json::json!({
+                    "servers": [{
+                        "name": bad,
+                        "listen": [":443"],
+                        "tls": { "auto": true }
+                    }]
+                }))
+                .expect("json parses");
+            assert!(
+                validate_tls_certificate_sources(&bad_json).is_err(),
+                "`{bad}` must be refused"
+            );
+        }
 
         let dns_site = pingclair_config::compile(
             "app.example.test {\n tls {\n dns cloudflare token\n }\n respond \"ok\"\n}\n",

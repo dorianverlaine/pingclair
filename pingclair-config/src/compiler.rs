@@ -1663,9 +1663,27 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             });
         }
 
+        // 🚫 `auto_https off` disables public ACME acquisition globally, so a
+        // site whose only certificate source is `tls.auto` cannot obtain one.
+        if tls.auto
+            && !tls.internal
+            && tls.cert.is_none()
+            && config.global.auto_https == CoreAutoHttpsMode::Off
+        {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "site `{}` asks for automatic ACME certificate issuance, which cannot be used \
+                     while global `auto_https off` disables certificate acquisition; remove \
+                     `auto_https off` or configure `tls internal` or `tls <cert> <key>`",
+                    server.name.as_deref().unwrap_or("_")
+                ),
+            });
+        }
+
         // 🌐 Automatic public certificate issuance requires at least one
-        // concrete hostname or `*.suffix` wildcard; a port-only or catch-all
-        // site has no name a public CA can issue for.
+        // public multi-label DNS hostname or `*.suffix` wildcard; port-only
+        // sites, IP literals, `localhost`, and malformed names cannot be
+        // ordered through ACME `Identifier::Dns`.
         if tls.auto
             && !tls.internal
             && tls.cert.is_none()
@@ -1676,9 +1694,9 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         {
             return Err(CompileError::InvalidServer {
                 message: format!(
-                    "site `{}` asks for automatic public TLS but has no concrete hostname to \
-                     issue a certificate for; give it a domain name or configure a manual \
-                     certificate",
+                    "site `{}` asks for automatic public TLS but has no valid public DNS hostname \
+                     to issue a certificate for; provide a public domain name or configure \
+                     `tls internal` / a manual certificate",
                     server.name.as_deref().unwrap_or("_")
                 ),
             });

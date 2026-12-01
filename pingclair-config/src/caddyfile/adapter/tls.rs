@@ -714,7 +714,7 @@ mod dns_challenge_tests {
     fn the_site_options_all_reach_one_challenge() {
         let challenge = challenge_of(
             r#"
-            localhost {
+            app.example.test {
                 tls {
                     dns cloudflare secret-token
                     resolvers 1.1.1.1 8.8.8.8
@@ -867,9 +867,9 @@ mod dns_challenge_tests {
         assert!(!tls.internal);
         assert!(tls.dns_challenge.is_some());
 
-        // 📴 Explicit `tls { dns … }` keeps automatic issuance even when
-        // global `auto_https off` suppresses implicit TLS defaults elsewhere.
-        let with_auto_https_off = config_of(
+        // 🚫 `auto_https off` disables ACME acquisition globally, so combining
+        // it with `tls { dns … }` (whose only issuer is ACME) must fail closed.
+        let with_auto_https_off = crate::compile(
             r#"
             {
                 auto_https off
@@ -882,13 +882,11 @@ mod dns_challenge_tests {
                 respond "ok"
             }
             "#,
-        );
+        )
+        .expect_err("`auto_https off` + `tls { dns ... }` must be refused");
         assert!(
-            with_auto_https_off.servers[0]
-                .tls
-                .as_ref()
-                .is_some_and(|tls| tls.auto),
-            "explicit `tls {{ dns … }}` must enable `tls.auto` under `auto_https off`"
+            with_auto_https_off.to_string().contains("auto_https off"),
+            "refusal must name `auto_https off`: {with_auto_https_off}"
         );
 
         // 🏛️ Global `local_certs` must not convert an explicit DNS-01 site
@@ -969,6 +967,26 @@ mod dns_challenge_tests {
         )
         .expect_err("a port-only site has no hostname for DNS-01 issuance");
         assert!(nameless.to_string().contains("hostname"), "{nameless}");
+
+        // 🚫 IP literals, reserved `localhost` names, empty labels, and
+        // non-DNS strings cannot be ordered via ACME `Identifier::Dns`.
+        for invalid_name in ["localhost", "127.0.0.1", "example.com..", "not a hostname"] {
+            let json_cfg: pingclair_core::config::PingclairConfig =
+                serde_json::from_value(serde_json::json!({
+                    "servers": [{
+                        "name": invalid_name,
+                        "listen": [":443"],
+                        "tls": { "auto": true }
+                    }]
+                }))
+                .expect("json parses");
+            let error = crate::compiler::validate_config(&json_cfg)
+                .expect_err("invalid public issuance hostname must be refused");
+            assert!(
+                error.to_string().contains("hostname"),
+                "`{invalid_name}` refusal must mention hostname: {error}"
+            );
+        }
     }
 
     /// 🧭 JSON documents with `dns_challenge` and omitted `auto` normalize to

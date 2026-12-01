@@ -8,9 +8,20 @@
 //! public certificate hostnames, failing every TLS handshake even when a valid
 //! certificate already lived in the store.
 
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::TestServer;
+
+/// 🧹 Ensures a spawned child never outlives a failing test assertion.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 /// 📡 Builds a valid self-signed certificate for `domain` and writes it into
 /// `store_dir` in the format `CertStore` persists for public ACME certificates.
@@ -52,6 +63,57 @@ async fn seed_stored_certificate(
     store.store(&stored).await.expect("persist certificate");
 
     reqwest::Certificate::from_pem(cert_pem.as_bytes()).expect("reqwest root certificate")
+}
+
+/// ⏳ Runs `pingclair run` with a bounded wait so a regression that keeps
+/// serving turns into an immediate test failure rather than a suite timeout.
+fn run_expecting_quick_refusal(
+    bin: &str,
+    config_path: &std::path::Path,
+    store_dir: &std::path::Path,
+    log_dir: &std::path::Path,
+    label: &str,
+) -> String {
+    let stdout_path = log_dir.join(format!("{label}.stdout.log"));
+    let stderr_path = log_dir.join(format!("{label}.stderr.log"));
+    let stdout = std::fs::File::create(&stdout_path).expect("create stdout log");
+    let stderr = std::fs::File::create(&stderr_path).expect("create stderr log");
+
+    let mut child = ChildGuard(
+        Command::new(bin)
+            .args(["run", "-c"])
+            .arg(config_path)
+            .env("PINGCLAIR_TLS_STORE", store_dir)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn pingclair run"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll pingclair run") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`pingclair run` stayed alive instead of refusing {label}; stdout:\n{}\nstderr:\n{}",
+            std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+            std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let output = format!(
+        "{}{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    );
+    assert!(
+        !status.success(),
+        "`pingclair run` exited cleanly instead of refusing {label}:\n{output}"
+    );
+    output
 }
 
 /// 📡 A site with `tls { dns cloudflare … }` and no `auto` validates, loads
@@ -148,15 +210,16 @@ async fn dns01_site_without_explicit_auto_serves_stored_certificate() {
 }
 
 /// 🚫 Both `validate` and `run` refuse a TLS listener with no usable
-/// certificate source rather than starting a socket that drops handshakes.
+/// certificate source (including `auto_https off` combined with `tls { dns … }`)
+/// rather than starting a socket that drops handshakes.
 #[test]
 fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
     let dir = tempfile::tempdir().expect("temp dir");
     let bin = env!("CARGO_BIN_EXE_pingclair");
 
-    let dsl_path = dir.path().join("Pingclairfile");
+    let no_issuer_dsl = dir.path().join("no-issuer.Pingclairfile");
     std::fs::write(
-        &dsl_path,
+        &no_issuer_dsl,
         format!(
             "{{\n    admin off\n    auto_https off\n    http_port {}\n    https_port {}\n}}\n\
              app.example.test {{\n    tls {{\n        http3 off\n    }}\n    respond \"ok\"\n}}\n",
@@ -164,7 +227,19 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
             super::free_port(),
         ),
     )
-    .expect("write Pingclairfile");
+    .expect("write no-issuer Pingclairfile");
+
+    let auto_off_dns_dsl = dir.path().join("auto-off-dns.Pingclairfile");
+    std::fs::write(
+        &auto_off_dns_dsl,
+        format!(
+            "{{\n    admin off\n    auto_https off\n    http_port {}\n    https_port {}\n}}\n\
+             app.example.test {{\n    tls {{\n        dns cloudflare dummy\n    }}\n    respond \"ok\"\n}}\n",
+            super::free_port(),
+            super::free_port(),
+        ),
+    )
+    .expect("write auto-off-dns Pingclairfile");
 
     let json_path = dir.path().join("config.json");
     std::fs::write(
@@ -184,28 +259,152 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
     )
     .expect("write config.json");
 
-    for path in [&dsl_path, &json_path] {
+    let cases = [
+        ("no_issuer_dsl", &no_issuer_dsl, "certificate source"),
+        ("auto_off_dns_dsl", &auto_off_dns_dsl, "auto_https off"),
+        ("no_issuer_json", &json_path, "certificate source"),
+    ];
+    for (label, path, expected_phrase) in cases {
         let validate = Command::new(bin)
             .args(["validate", "-c"])
             .arg(path)
             .output()
             .expect("run validate");
+        let validate_err = String::from_utf8_lossy(&validate.stderr);
         assert!(
-            !validate.status.success(),
-            "validate must refuse a TLS listener with no certificate source: {}",
-            path.display()
+            !validate.status.success() && validate_err.contains(expected_phrase),
+            "validate must refuse {label} with `{expected_phrase}`; stderr:\n{validate_err}"
         );
 
-        let run = Command::new(bin)
-            .args(["run", "-c"])
-            .arg(path)
-            .env("PINGCLAIR_TLS_STORE", dir.path().join("store"))
-            .output()
-            .expect("run pingclair");
+        let run_output =
+            run_expecting_quick_refusal(bin, path, &dir.path().join("store"), dir.path(), label);
         assert!(
-            !run.status.success(),
-            "run must refuse a TLS listener with no certificate source: {}",
-            path.display()
+            run_output.contains(expected_phrase),
+            "run refusal for {label} must mention `{expected_phrase}`; output:\n{run_output}"
+        );
+    }
+}
+
+/// 🛡️ Admin `POST /load` rejects certless TLS listeners, `auto_https off` with
+/// automatic issuance, and invalid public issuance hostnames.
+#[tokio::test]
+async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
+    let admin_port = super::free_port();
+    let https_port = super::free_port();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config_path = dir.path().join("Pingclairfile");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{{\n    admin 127.0.0.1:{admin_port}\n    http_port {}\n    https_port {https_port}\n}}\n",
+            super::free_port()
+        ),
+    )
+    .expect("write bootstrap Pingclairfile");
+
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_pingclair"))
+            .args(["run", "-c"])
+            .arg(&config_path)
+            .env("PINGCLAIR_TLS_STORE", dir.path().join("tls"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn pingclair admin"),
+    );
+
+    let client = super::no_proxy_client();
+    let config_url = format!("http://127.0.0.1:{admin_port}/config/");
+    let mut base_doc = None;
+    for _ in 0..200 {
+        assert!(child.0.try_wait().unwrap().is_none(), "pingclair exited");
+        if let Ok(response) = client.get(&config_url).send().await
+            && response.status().is_success()
+        {
+            base_doc = Some(response.json::<serde_json::Value>().await.unwrap());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let base_doc = base_doc.expect("the Admin API never answered");
+    let listen_addr = format!("127.0.0.1:{https_port}");
+
+    let proposals = [
+        (
+            "certless_tls",
+            None,
+            "app.example.test",
+            serde_json::json!({}),
+            "certificate source",
+        ),
+        (
+            "auto_https_off_with_dns",
+            Some("off"),
+            "app.example.test",
+            serde_json::json!({
+                "dns_challenge": {
+                    "provider": { "name": "cloudflare", "arguments": ["dummy"] }
+                }
+            }),
+            "auto_https off",
+        ),
+        (
+            "ip_literal_auto",
+            None,
+            "127.0.0.1",
+            serde_json::json!({ "auto": true }),
+            "hostname",
+        ),
+        (
+            "trailing_double_dot_auto",
+            None,
+            "example.com..",
+            serde_json::json!({ "auto": true }),
+            "hostname",
+        ),
+        (
+            "space_hostname_auto",
+            None,
+            "not a hostname",
+            serde_json::json!({ "auto": true }),
+            "hostname",
+        ),
+    ];
+
+    for (label, auto_https_mode, name, tls, expected_phrase) in proposals {
+        let mut document = base_doc.clone();
+        if let Some(mode) = auto_https_mode {
+            document["global"]["auto_https"] = serde_json::json!(mode);
+        }
+        document["servers"] = serde_json::json!([{
+            "name": name,
+            "names": [name],
+            "listen": [listen_addr],
+            "tls": tls,
+            "routes": [{
+                "path": "/*",
+                "handler": { "type": "respond", "status": 200, "body": "ok" }
+            }]
+        }]);
+
+        let response = client
+            .post(format!("http://127.0.0.1:{admin_port}/load"))
+            .header("Content-Type", "application/json")
+            .body(document.to_string())
+            .send()
+            .await
+            .expect("send /load");
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        assert!(
+            (400..500).contains(&status) && body.contains(expected_phrase),
+            "/load must refuse {label} with `{expected_phrase}`; got {status}: {body}"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", https_port))
+                .await
+                .is_err(),
+            "rejected /load for {label} must not bind {listen_addr}"
         );
     }
 }
