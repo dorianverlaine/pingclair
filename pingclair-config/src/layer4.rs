@@ -4,7 +4,9 @@
 //! 🛡️ Shared L4 validation; JSON, DSL, reload and admin use the same gate.
 
 use crate::compiler::{CompileError, CompileResult};
-use pingclair_core::config::{PingclairConfig, covering_wildcard, normalize_listen_addr};
+use pingclair_core::config::{
+    PingclairConfig, covering_wildcard, normalize_domain_host, normalize_listen_addr,
+};
 use std::net::{IpAddr, SocketAddr};
 
 fn invalid(message: impl Into<String>) -> CompileError {
@@ -123,10 +125,7 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                 .map(|a| a.port() != 0)
                 .unwrap_or_else(|_| {
                     upstream.rsplit_once(':').is_some_and(|(host, port)| {
-                        !host.is_empty()
-                            && host.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
-                            })
+                        normalize_domain_host(host).is_ok()
                             && port.parse::<u16>().is_ok_and(|p| p != 0)
                     })
                 });
@@ -147,14 +146,9 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                     }
                 }
                 if let Some(tls) = &matcher.tls {
-                    if tls.sni.iter().any(|s| {
-                        s.is_empty()
-                            || !s.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
-                            })
-                    }) {
+                    if tls.sni.iter().any(|s| normalize_domain_host(s).is_err()) {
                         return Err(invalid(
-                            "layer4 sni requires exact ASCII names; wildcards and regex are unsupported",
+                            "layer4 sni requires exact ASCII or valid IDN DNS names; wildcards and regex are unsupported",
                         ));
                     }
                     if tls.alpn.iter().any(|s| s.is_empty() || s.len() > 255) {

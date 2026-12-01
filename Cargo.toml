@@ -56,8 +56,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 
-# DNS (dynamic upstreams)
+# DNS (dynamic upstreams & IDNA normalization)
 hickory-resolver = "0.26"
+idna = "1.1.0"
 
 # TLS / certificates
 rustls = { version = "0.23", features = ["ring"] }

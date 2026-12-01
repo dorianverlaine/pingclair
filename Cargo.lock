@@ -2814,6 +2814,7 @@ dependencies = [
  "bytes",
  "divan",
  "http",
+ "idna",
  "ipnet",
  "matchit",
  "pingclair-tls",

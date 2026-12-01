@@ -7,10 +7,11 @@ use crate::caddyfile::parser::ast::*;
 /// 🏠 Whether a site name is a localhost-style host or an IP literal, which
 /// Caddy serves over HTTPS with a locally-trusted certificate by default.
 pub(super) fn is_local_https_default(name: &str) -> bool {
-    name == "localhost"
-        || name.ends_with(".localhost")
-        || name.ends_with(".local")
-        || name.ends_with(".internal")
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost") || tld.eq_ignore_ascii_case("local") || tld.eq_ignore_ascii_case("internal"))
         // 🔐 Site names keep IPv6 brackets (`[::1]`), and an IP literal is one
         // with or without them; checking only the bare form served
         // `https://[::1]` without TLS.
@@ -302,11 +303,7 @@ pub(super) fn parse_server_address(addr: &str, global: &GlobalBlock) -> Option<P
 /// Whether `host` is an IP literal (bare or bracketed IPv6 included) rather
 /// than a hostname.
 pub(super) fn is_ip_literal(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok()
-        || host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .is_some_and(|h| h.parse::<std::net::IpAddr>().is_ok())
+    pingclair_core::config::is_ip_literal(host)
 }
 
 // MARK: - P2 Address Semantics Tests

@@ -48,10 +48,35 @@ pub fn is_valid_public_issuance_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 {
         return false;
     }
+    // 🌍 Support Unicode U-labels passed directly before config normalization,
+    // while still refusing trailing root dots (like `example.com.`) on raw
+    // subject checks and rejecting malformed punycode `xn--...` labels.
+    let base = name.strip_prefix("*.").unwrap_or(name);
+    let has_punycode_label = base.split('.').any(|label| {
+        label
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("xn--"))
+    });
+    let canonical_storage;
+    let candidate = if !name.is_ascii() || has_punycode_label {
+        if name.ends_with(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}']) {
+            return false;
+        }
+        let Ok(ascii) = super::domain::normalize_domain_pattern(name) else {
+            return false;
+        };
+        canonical_storage = ascii;
+        canonical_storage.as_str()
+    } else {
+        name
+    };
+    if candidate.is_empty() || candidate.len() > 253 {
+        return false;
+    }
     // 🃏 At most one leftmost `*.` wildcard prefix is valid for a TLS subject.
-    let host = match name.strip_prefix("*.") {
+    let host = match candidate.strip_prefix("*.") {
         Some(rest) => rest,
-        None => name,
+        None => candidate,
     };
     if host.is_empty() || host.contains('*') {
         return false;
@@ -230,6 +255,10 @@ mod tests {
             "*.example.com",
             "xn--bcher-kva.example",
             "a-1.sub.example.test",
+            "例子.测试",
+            "*.例子.测试",
+            "例え.テスト",
+            "실례.테스트",
         ] {
             assert!(
                 is_valid_public_issuance_name(valid),
@@ -261,6 +290,10 @@ mod tests {
             "-bad.example.com",
             "bad-.example.com",
             "under_score.example.com",
+            "例子..测试",
+            "例子.测试.",
+            "-例子.测试",
+            "xn--!",
         ] {
             assert!(
                 !is_valid_public_issuance_name(invalid),

@@ -5,6 +5,7 @@
 
 mod address_policy;
 mod bind;
+mod domain;
 mod ip_ranges;
 mod layer4;
 mod layer4_dynamic;
@@ -20,6 +21,10 @@ pub use address_policy::{
     is_public_unicast,
 };
 pub use bind::{bind_listeners, bind_socket_host};
+pub use domain::{
+    InvalidDomainName, is_ip_literal, normalize_domain_host, normalize_domain_pattern,
+    normalize_host_matcher_entry, normalize_site_name, normalize_strict_domain_host,
+};
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
 pub use layer4::{Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher};
 pub use layer4_dynamic::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};

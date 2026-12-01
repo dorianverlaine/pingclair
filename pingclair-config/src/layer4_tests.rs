@@ -49,7 +49,7 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                 dynamic: None,
                 matches: vec![Layer4Matcher {
                     tls: Some(Layer4TlsMatcher {
-                        sni: vec!["EXAMPLE.test".into()],
+                        sni: vec!["example.test".into()],
                         alpn: vec!["h2".into(), "http/1.1".into()],
                     }),
                     remote_ip: vec!["192.0.2.0/24".into(), "::1".into()],
@@ -361,5 +361,56 @@ fn layer4_rejects_invalid_admission_limits_in_dsl_and_json() {
         let decoded: PingclairConfig =
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         assert!(validate_declarations(&decoded).is_err());
+    }
+}
+
+#[test]
+fn layer4_normalizes_unicode_sni_and_upstream_to_a_labels_and_rejects_wildcards() {
+    let source = r#"{
+        layer4 {
+            :9443 {
+                @idn tls {
+                    sni 例子.测试 例え.テスト.
+                }
+                route @idn {
+                    proxy 后端.例子.测试:443
+                }
+                route {
+                    proxy 127.0.0.1:8443
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(source).expect("Unicode L4 config compiles");
+    let route = &config.layer4[0].routes[0];
+    assert_eq!(
+        route.matches[0].tls.as_ref().unwrap().sni,
+        vec![
+            "xn--fsqu00a.xn--0zwm56d".to_string(),
+            "xn--r8jz45g.xn--zckzah".to_string(),
+        ]
+    );
+    assert_eq!(route.upstream, "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d:443");
+
+    // JSON L4 inputs also normalize and still reject wildcards / malformed IDNs.
+    let mut doc = serde_json::to_value(&config).unwrap();
+    doc["layer4"][0]["routes"][0]["matches"][0]["tls"]["sni"][0] = serde_json::json!("실례.테스트");
+    let mut json_cfg: PingclairConfig = serde_json::from_value(doc).unwrap();
+    crate::compiler::normalize_global_options(&mut json_cfg);
+    crate::compiler::validate_config(&json_cfg).unwrap();
+    assert_eq!(
+        json_cfg.layer4[0].routes[0].matches[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .sni[0],
+        "xn--9n2bp8q.xn--9t4b11yi5a"
+    );
+
+    for bad_sni in ["*.例子.测试", "例子..测试", "xn--!", "127.0.0.1"] {
+        assert!(
+            crate::compile(&source.replace("例子.测试 例え.テスト.", bad_sni)).is_err(),
+            "L4 SNI must reject `{bad_sni}`"
+        );
     }
 }

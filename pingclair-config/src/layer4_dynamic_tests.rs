@@ -179,3 +179,26 @@ fn pool_budget_counts_distinct_full_policies_across_listeners() {
     config.layer4[256].routes[0] = config.layer4[0].routes[0].clone();
     crate::compiler::validate_config(&config).unwrap();
 }
+
+#[test]
+fn dynamic_l4_normalizes_unicode_names_and_rejects_invalid_idna() {
+    let mut doc = document();
+    doc["layer4"][0]["routes"][0]["dynamic"]["name"] = json!("后端.例子.测试.");
+    let mut config: PingclairConfig = serde_json::from_value(doc).unwrap();
+    crate::compiler::normalize_global_options(&mut config);
+    crate::compiler::validate_config(&config).unwrap();
+    let Layer4Dynamic::A(dns) = config.layer4[0].routes[0].dynamic.as_ref().unwrap();
+    assert_eq!(dns.name, "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d");
+
+    for bad in [
+        "under_score.例子.测试",
+        "*.例子.测试",
+        "例子..测试",
+        "-例子.测试",
+        "xn--!",
+    ] {
+        let mut invalid = document();
+        invalid["layer4"][0]["routes"][0]["dynamic"]["name"] = json!(bad);
+        assert!(check(invalid).is_err(), "dynamic L4 must reject `{bad}`");
+    }
+}

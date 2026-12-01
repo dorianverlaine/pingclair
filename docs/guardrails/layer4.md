@@ -55,10 +55,11 @@ build does.
 ```
 
 Matchers within a set use AND; values within a field and alternative matcher
-sets use OR. Routes use declaration order. SNI is an exact ASCII name compared
-without case; ALPN identifiers are case-sensitive. No match closes the stream.
-Non-TLS input may use the unconditional final route. A listener with no TLS
-matcher connects without preread, including server-first protocols.
+sets use OR. Routes use declaration order. SNI is an exact DNS name (Unicode
+IDNs normalize to lowercase ASCII A-labels at load time) compared without case;
+ALPN identifiers are case-sensitive. No match closes the stream. Non-TLS input
+may use the unconditional final route. A listener with no TLS matcher connects
+without preread, including server-first protocols.
 
 Defaults are `preread_timeout 30s`, `preread_buffer_size 16k`,
 `proxy_connect_timeout 60s`, `proxy_timeout 600s`, `proxy_buffer_size 16k`,
@@ -96,7 +97,8 @@ block that resolves a name in the background:
 }
 ```
 
-The source requires a fixed ASCII DNS name and nonzero port. `versions` accepts
+The source requires a fixed DNS name (ASCII or Unicode IDN, normalized to
+lowercase A-label at load time) and nonzero port. `versions` accepts
 `ipv4`, `ipv6` or `ip` (both, the default).
 Omitting `valid` preserves the minimum answer and CNAME TTL, including zero.
 An explicit positive `valid` overrides freshness. `stale` adds at most 300 seconds
