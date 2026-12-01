@@ -157,14 +157,14 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
         {
             // 🔐 The global `local_certs` option moves every default policy
             // onto the built-in local authority, exactly as a `tls internal`
-            // on the site would; a site that named localhost or an IP
-            // literal already lands there.
+            // on the site would; a site that named localhost, a local-only
+            // suffix (`.localhost`, `.local`, `.internal`), or an IP literal
+            // already lands there.
             let internal = config.global.local_certs
-                || block.names.iter().any(|name| {
-                    name == "localhost"
-                        || name.ends_with(".localhost")
-                        || name.parse::<std::net::IpAddr>().is_ok()
-                });
+                || server_config
+                    .site_names()
+                    .iter()
+                    .any(|name| pingclair_core::config::is_local_https_host(name));
             let automatic = TlsConfig {
                 auto: !internal,
                 internal,
@@ -228,6 +228,10 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
     // 📡 DNS-01 inheritance, once every site exists — the rule depends on what
     // each site said for itself, so it cannot be applied while parsing one.
     apply_global_dns_challenge(&mut config);
+
+    // 🌍 Convert valid Unicode domains and `*.` wildcards across all config
+    // fields into canonical lowercase ASCII A-labels once at compilation time.
+    crate::domains::normalize(&mut config);
 
     Ok(config)
 }
@@ -522,7 +526,7 @@ fn compile_encodings(server: &ServerBlock) -> CompileResult<Vec<CoreEncoding>> {
 /// 📌 One dot, not every trailing dot: `example.test..` is not a name, and
 /// quietly repairing it would invent a spelling the DNS never had.
 fn canonical_site_name(name: &str) -> String {
-    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+    pingclair_core::config::normalize_site_name(name).unwrap_or_else(|_| name.to_string())
 }
 
 fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
@@ -1132,6 +1136,10 @@ pub fn normalize_global_options(config: &mut PingclairConfig) {
             challenge.resolvers = resolvers.clone();
         }
     }
+
+    // 🌍 Mirror the Caddyfile compiler's canonical A-label normalization on
+    // JSON/Admin/multi-file configurations before shared validation runs.
+    crate::domains::normalize(config);
 }
 
 /// 🚫 Refuses handlers this build can parse but cannot serve.
@@ -1195,6 +1203,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 .to_string(),
         });
     }
+    crate::domains::validate(config)?;
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
     for server in &config.servers {
@@ -1618,6 +1627,11 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 crate::header_fields::validate_header_fields(&element.handler)?;
             }
         }
+        for rule in &server.vars_routes {
+            if let Some(matcher) = &rule.matcher {
+                validate_matcher(matcher)?;
+            }
+        }
 
         let Some(tls) = &server.tls else {
             continue;
@@ -1945,9 +1959,19 @@ fn pingclair_proxy_address_is_invalid(address: &str) -> bool {
     if candidate.matches(':').count() > 1 {
         return true;
     }
-    candidate
-        .rsplit_once(':')
-        .is_some_and(|(_, port)| port.is_empty() || port.parse::<u16>().is_err())
+    match candidate.rsplit_once(':') {
+        Some((host, port)) => {
+            port.is_empty()
+                || port.parse::<u16>().is_err()
+                || (!host.is_empty()
+                    && !pingclair_core::config::is_ip_literal(host)
+                    && pingclair_core::config::normalize_domain_host(host).is_err())
+        }
+        None => {
+            !pingclair_core::config::is_ip_literal(candidate)
+                && pingclair_core::config::normalize_domain_host(candidate).is_err()
+        }
+    }
 }
 
 /// 🚫 Rejects handlers the server cannot actually execute.
@@ -2250,6 +2274,11 @@ fn validate_dynamic_upstream(
 ) -> CompileResult<()> {
     let (refresh_secs, resolvers, fallback_delay_ms) = match source {
         pingclair_core::config::DynamicUpstreamConfig::A(source) => {
+            if let Err(error) = pingclair_core::config::normalize_strict_domain_host(&source.name) {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic A upstream has {error}"),
+                });
+            }
             if !matches!(
                 source.versions.as_deref(),
                 None | Some("ip" | "ip4" | "ip6" | "ipv4" | "ipv6")
@@ -2264,11 +2293,32 @@ fn validate_dynamic_upstream(
                 source.fallback_delay_ms,
             )
         }
-        pingclair_core::config::DynamicUpstreamConfig::Srv(source) => (
-            source.refresh_secs,
-            source.resolvers.as_slice(),
-            source.fallback_delay_ms,
-        ),
+        pingclair_core::config::DynamicUpstreamConfig::Srv(source) => {
+            if let Err(error) = pingclair_core::config::normalize_domain_host(&source.name) {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV upstream has {error}"),
+                });
+            }
+            if let Some(service) = source.service.as_deref()
+                && !is_valid_srv_label(service)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV service `{service}` is not a valid DNS label"),
+                });
+            }
+            if let Some(proto) = source.proto.as_deref()
+                && !is_valid_srv_label(proto)
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!("dynamic SRV proto `{proto}` is not a valid DNS label"),
+                });
+            }
+            (
+                source.refresh_secs,
+                source.resolvers.as_slice(),
+                source.fallback_delay_ms,
+            )
+        }
     };
 
     if refresh_secs == Some(0) {
@@ -2292,6 +2342,16 @@ fn validate_dynamic_upstream(
         });
     }
     Ok(())
+}
+
+pub(crate) fn is_valid_srv_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// 🛡️ Rejects unsafe retry, overload, and circuit-breaker policies.
@@ -2869,11 +2929,30 @@ fn validate_matcher(matcher: &pingclair_core::config::Matcher) -> CompileResult<
             validate_matcher(left)?;
             validate_matcher(right)
         }
+        pingclair_core::config::Matcher::Host(hosts) => {
+            if hosts.is_empty() {
+                return Err(CompileError::InvalidRoute {
+                    message: "host matcher requires at least one hostname".to_string(),
+                });
+            }
+            for host in hosts {
+                if let Err(error) = pingclair_core::config::normalize_host_matcher_entry(host) {
+                    return Err(CompileError::InvalidRoute {
+                        message: format!("host matcher has {error}"),
+                    });
+                }
+            }
+            Ok(())
+        }
         // 🧰 A `vars` matcher key in braces is a placeholder, and the same
         // short list answers it that answers a `file` matcher candidate.
         pingclair_core::config::Matcher::Vars { name, .. } => validate_vars_matcher_key(name),
         pingclair_core::config::Matcher::Not(inner) => validate_matcher(inner),
-        _ => Ok(()),
+        pingclair_core::config::Matcher::Path { .. }
+        | pingclair_core::config::Matcher::Method { .. }
+        | pingclair_core::config::Matcher::RemoteIp(_)
+        | pingclair_core::config::Matcher::ClientIp(_)
+        | pingclair_core::config::Matcher::Protocol(_) => Ok(()),
     }
 }
 
@@ -3113,12 +3192,19 @@ fn validate_health_check(health: &pingclair_core::config::HealthCheckConfig) -> 
             message: "health_check cannot validate a response body with method HEAD".to_string(),
         });
     }
-    if health.host.as_ref().is_some_and(|host| {
-        host.is_empty() || host.len() > 253 || host.bytes().any(|byte| byte.is_ascii_control())
-    }) {
-        return Err(CompileError::InvalidRoute {
-            message: "health_check host must be a non-empty, control-free hostname".to_string(),
-        });
+    if let Some(host) = health.host.as_deref() {
+        if host.is_empty() || host.len() > 253 || host.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(CompileError::InvalidRoute {
+                message: "health_check host must be a non-empty, control-free hostname".to_string(),
+            });
+        }
+        if !host.contains('{')
+            && let Err(error) = pingclair_core::config::normalize_host_or_hostport(host)
+        {
+            return Err(CompileError::InvalidRoute {
+                message: format!("health_check host has {error}"),
+            });
+        }
     }
     // 🛡️ Both the number of names and the total number of values are bounded.
     // Counting names alone was enough while a name held one value; now that a
@@ -3393,6 +3479,14 @@ fn validate_upstream_tls(tls: &pingclair_core::config::UpstreamTlsConfig) -> Com
             message: "upstream_tls cannot set insecure_skip_verify together with \
                       server_name: the name would be sent as SNI but never verified"
                 .to_string(),
+        });
+    }
+    if let Some(sni) = tls.server_name.as_deref()
+        && !sni.contains('{')
+        && let Err(error) = pingclair_core::config::normalize_domain_host(sni)
+    {
+        return Err(CompileError::InvalidRoute {
+            message: format!("upstream_tls server_name has {error}"),
         });
     }
     if tls

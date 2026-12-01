@@ -26,6 +26,7 @@
 
 pub mod caddyfile;
 pub mod compiler;
+mod domains;
 mod header_fields;
 mod https_port;
 mod layer4;

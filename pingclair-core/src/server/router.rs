@@ -527,11 +527,12 @@ fn evaluate_leaf(
         Matcher::Query { name, condition } => {
             bool_verdict(query_matches(request.path, name, condition, compiled))
         }
-        Matcher::Host(hosts) => bool_verdict(
+        Matcher::Host(hosts) => bool_verdict({
+            let request_host = request.host.strip_suffix('.').unwrap_or(request.host);
             hosts
                 .iter()
-                .any(|host| host.eq_ignore_ascii_case(request.host)),
-        ),
+                .any(|pattern| match_host_pattern(pattern, request_host))
+        }),
         // 🌐 Same ranges, different address: see `RequestAddresses`.
         Matcher::RemoteIp(ranges) => bool_verdict(ip_matches(ranges, request.addresses.remote_ip)),
         Matcher::ClientIp(ranges) => bool_verdict(ip_matches(ranges, request.addresses.client_ip)),
@@ -634,6 +635,30 @@ fn bool_verdict(matched: bool) -> MatcherVerdict {
     } else {
         MatcherVerdict::NoMatch
     }
+}
+
+/// 🏠 Matches a `Matcher::Host` entry against a canonicalized request host,
+/// supporting exact matches and single-label `*.suffix` wildcards.
+fn match_host_pattern(pattern: &str, request_host: &str) -> bool {
+    let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+    if pattern.eq_ignore_ascii_case(request_host) {
+        return true;
+    }
+    let Some(suffix) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    if request_host.len() <= suffix.len() + 1 {
+        return false;
+    }
+    let split = request_host.len() - suffix.len();
+    if !request_host.is_char_boundary(split) {
+        return false;
+    }
+    let (prefix, tail) = request_host.split_at(split);
+    tail.eq_ignore_ascii_case(suffix)
+        && prefix
+            .strip_suffix('.')
+            .is_some_and(|label| !label.is_empty() && !label.contains('.'))
 }
 
 // MARK: - File matcher
@@ -2388,5 +2413,39 @@ mod tests {
             evaluate_verdict(&compiled, &mut request),
             MatcherVerdict::NoMatch
         );
+    }
+
+    /// 🌍 Normalized IDN A-labels and single-label `*.` wildcards match
+    /// case-insensitively with optional trailing root dot.
+    #[test]
+    fn host_matcher_handles_punycode_and_single_label_wildcards() {
+        let exact =
+            CompiledMatcher::compile(&Matcher::Host(vec!["xn--fsqu00a.xn--0zwm56d".to_string()]));
+        let wildcard = CompiledMatcher::compile(&Matcher::Host(vec![
+            "*.xn--fsqu00a.xn--0zwm56d".to_string(),
+        ]));
+        let headers = HeaderMap::new();
+
+        for (matcher, host, expected) in [
+            (&exact, "xn--fsqu00a.xn--0zwm56d", true),
+            (&exact, "XN--FSQU00A.xn--0zwm56d.", true),
+            (&exact, "sub.xn--fsqu00a.xn--0zwm56d", false),
+            (&wildcard, "sub.xn--fsqu00a.xn--0zwm56d", true),
+            (&wildcard, "SUB.XN--FSQU00A.xn--0zwm56d.", true),
+            (&wildcard, "a.b.xn--fsqu00a.xn--0zwm56d", false),
+            (&wildcard, "xn--fsqu00a.xn--0zwm56d", false),
+        ] {
+            let mut request = MatcherRequest {
+                path: "/",
+                method: "GET",
+                headers: &headers,
+                host,
+                addresses: peer("10.0.0.1"),
+                protocol: "https",
+                vars: None,
+            };
+            let verdict = evaluate_verdict(matcher, &mut request);
+            assert_eq!(verdict == MatcherVerdict::Match, expected, "host `{host}`");
+        }
     }
 }

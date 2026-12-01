@@ -541,3 +541,53 @@ fn bandwidth_pacer_retains_only_counters() {
     assert_eq!(pacer.delay_for(500), None);
     assert_eq!(pacer.bytes, 1_000);
 }
+
+#[test]
+fn access_control_normalizes_and_fails_closed_on_idn_referers() {
+    let policy = RouteAccessControl::from_config(&AccessControlConfig {
+        allowed_ips: Vec::new(),
+        denied_ips: Vec::new(),
+        allowed_referers: vec!["*.例子.测试".into()],
+        denied_referers: vec!["坏.例子.测试".into()],
+        allowed_user_agents: Vec::new(),
+        denied_user_agents: Vec::new(),
+    });
+    assert!(!policy.invalid);
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::REFERER,
+        "https://good.xn--fsqu00a.xn--0zwm56d/page".parse().unwrap(),
+    );
+    assert!(policy.allows("127.0.0.1", &headers));
+
+    headers.insert(
+        http::header::REFERER,
+        "https://xn--7es.xn--fsqu00a.xn--0zwm56d/".parse().unwrap(),
+    );
+    assert!(!policy.allows("127.0.0.1", &headers));
+
+    headers.insert(
+        http::header::REFERER,
+        "https://xn--7es.xn--fsqu00a.xn--0zwm56d./".parse().unwrap(),
+    );
+    assert!(!policy.allows("127.0.0.1", &headers));
+
+    // A wildcard must match on a label boundary, not `notxn--...`.
+    headers.insert(
+        http::header::REFERER,
+        "https://prefixxn--fsqu00a.xn--0zwm56d/".parse().unwrap(),
+    );
+    assert!(!policy.allows("127.0.0.1", &headers));
+
+    let invalid_policy = RouteAccessControl::from_config(&AccessControlConfig {
+        allowed_ips: Vec::new(),
+        denied_ips: Vec::new(),
+        allowed_referers: Vec::new(),
+        denied_referers: vec!["xn--!".into()],
+        allowed_user_agents: Vec::new(),
+        denied_user_agents: Vec::new(),
+    });
+    assert!(invalid_policy.invalid);
+    assert!(!invalid_policy.allows("127.0.0.1", &http::HeaderMap::new()));
+}

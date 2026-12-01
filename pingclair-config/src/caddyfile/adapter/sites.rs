@@ -63,8 +63,9 @@ pub(super) fn adapt_server(
     let mut server = ServerBlock::new(strip_comma(&d.name));
     let mut names = vec![strip_comma(&d.name)];
     for arg in &d.args {
-        if arg.starts_with(':') || arg.contains(':') || arg.contains('.') || *arg == "localhost" {
-            names.push(strip_comma(arg));
+        let candidate = strip_comma(arg);
+        if !candidate.is_empty() {
+            names.push(candidate);
         }
     }
 
@@ -701,7 +702,8 @@ pub(super) fn adapt_server(
     // without the operator having to ask.
     if server.tls.is_none()
         && !d.name.starts_with("http://")
-        && is_local_https_default(&server.name)
+        && (is_local_https_default(&server.name)
+            || server.names.iter().any(|name| is_local_https_default(name)))
     {
         // 🧭 Defaulted rather than enumerated: this directive turns exactly one
         // thing on and everything else off, and spelling every field out meant

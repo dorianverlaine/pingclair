@@ -133,6 +133,10 @@ mod cache_parity;
 #[path = "h3_end_to_end/server_header.rs"]
 mod server_header;
 
+// 🌍 Unicode (IDN) sites, host matchers, and TLS certificate selection over HTTP/3.
+#[path = "h3_end_to_end/idn.rs"]
+mod idn;
+
 const ALPN: &[u8] = b"h3";
 
 fn self_signed_pem(names: &[&str]) -> (String, String) {

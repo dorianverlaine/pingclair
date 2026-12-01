@@ -147,7 +147,7 @@ impl Dns01Handler {
     /// dot is removed because providers expect the relative FQDN.
     pub fn with_override_domain(mut self, override_domain: Option<String>) -> Self {
         self.override_domain =
-            override_domain.map(|name| name.trim_end_matches('.').trim().to_string());
+            override_domain.map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase());
         self
     }
 

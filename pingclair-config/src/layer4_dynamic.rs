@@ -4,7 +4,9 @@
 //! 🛡️ Common dynamic L4 validation for every configuration entry point.
 
 use crate::compiler::{CompileError, CompileResult};
-use pingclair_core::config::{Layer4Dns, Layer4Dynamic, Layer4Route, PingclairConfig};
+use pingclair_core::config::{
+    Layer4Dns, Layer4Dynamic, Layer4Route, PingclairConfig, normalize_strict_domain_host,
+};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
@@ -38,22 +40,9 @@ pub(crate) fn validate_source(route: &Layer4Route) -> CompileResult<()> {
 }
 
 fn validate_dns(dns: &Layer4Dns) -> CompileResult<()> {
-    let name = dns.name.strip_suffix('.').unwrap_or(&dns.name);
-    if name.is_empty()
-        || name.len() > 253
-        || name.parse::<IpAddr>().is_ok()
-        || name.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
+    if normalize_strict_domain_host(&dns.name).is_err() {
         return Err(invalid(
-            "layer4 dynamic name requires a fixed ASCII DNS name, not an IP, wildcard, URL or variable",
+            "layer4 dynamic name requires a fixed ASCII DNS name or valid IDN, not an IP, wildcard, URL or variable",
         ));
     }
     if dns.port == 0 {
