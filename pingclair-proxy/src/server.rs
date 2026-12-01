@@ -5975,15 +5975,11 @@ impl PingclairProxy {
             HandlerConfig::ForwardAuth(config) => {
                 self.forward_auth(session, ctx, route_index, config).await
             }
-            // 🚫 Unreachable by construction — `validate_config` refuses a
-            // `plugin` handler, so no accepted configuration contains one.
-            // It is answered rather than ignored anyway: this used to be a
-            // wildcard arm that returned "not handled", which made an
-            // unimplemented handler indistinguishable from a route that
-            // deliberately falls through. A loud 500 beats a silent bypass.
-            // 🏛️ Same reasoning as `plugin` below: startup refuses a
-            // configuration with an ACME server, so this cannot be reached.
-            // Failing loudly keeps that true if the refusal is ever loosened.
+            // 🏛️ Unreachable by construction — `validate_config` refuses an
+            // `acme_server` handler at startup, so no accepted configuration
+            // contains one. Answered loudly rather than ignored so loosening
+            // that refusal without wiring execution fails closed with a 500
+            // instead of falling through silently.
             HandlerConfig::AcmeServer(_) => {
                 tracing::error!(
                     "🚫 An acme_server handler reached the request path, which startup should \
@@ -5992,17 +5988,6 @@ impl PingclairProxy {
                 Err(pingora_core::Error::explain(
                     pingora_core::ErrorType::InternalError,
                     "acme_server handler is not implemented",
-                ))
-            }
-            HandlerConfig::Plugin { name, .. } => {
-                tracing::error!(
-                    plugin = %name,
-                    "🚫 A plugin handler reached the request path, which validation should \
-                     have refused; failing closed"
-                );
-                Err(pingora_core::Error::explain(
-                    pingora_core::ErrorType::InternalError,
-                    "plugin handler is not implemented",
                 ))
             }
         }

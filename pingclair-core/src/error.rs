@@ -31,10 +31,6 @@ pub enum Error {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Plugin error
-    #[error("Plugin error: {0}")]
-    Plugin(String),
-
     /// Internal error
     #[error("Internal error: {0}")]
     Internal(String),

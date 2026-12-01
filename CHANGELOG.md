@@ -14,6 +14,15 @@ fact.
 
 ## [Unreleased]
 
+### 🧹 Removed unwired plugin stub crate and `HandlerConfig::Plugin` variant
+
+The unused `pingclair-plugin` workspace crate, the dead AST/IR `Plugin` handler
+variants (`Handler::Plugin` and `HandlerConfig::Plugin`), and their unreachable
+HTTP/1.1–HTTP/2 and HTTP/3 dispatcher branches have been removed (#364). Legacy
+JSON configurations containing `"type": "plugin"` now fail deserialization at the
+JSON door (including `POST /config/0`), and the third-party Caddy module
+boundary and refusal list are documented in `README.md`.
+
 ### 🧩 Third-party Caddy module directives render actionable diagnostics instead of typo errors
 
 Caddyfiles copied from custom Caddy builds containing third-party module

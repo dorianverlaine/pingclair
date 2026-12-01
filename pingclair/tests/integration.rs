@@ -9058,14 +9058,12 @@ fn admin_test_pingclairfile(readiness_path: &str, readiness_token: &str) -> Stri
     )
 }
 
-/// 🚫 An unimplemented handler must be refused at the Admin door.
+/// 🚫 A legacy JSON `"type": "plugin"` handler must be refused at the Admin door.
 ///
-/// `pingclair-plugin` is an unwired skeleton: no caller anywhere in the
-/// workspace. A configuration naming a plugin used to validate, install, and
-/// then do nothing at request time — the H1/H2 dispatcher fell through a
-/// wildcard arm that returned "not handled" without logging. An operator who
-/// wrote a plugin route to authenticate or filter got a route that was simply
-/// absent, and nothing ever said so.
+/// `HandlerConfig::Plugin` and `pingclair-plugin` were removed so the core
+/// config model no longer carries an unimplemented extension point: JSON
+/// payloads naming `"type": "plugin"` fail deserialization at the Admin boundary
+/// with HTTP 400 and leave the running configuration untouched.
 #[tokio::test]
 async fn test_admin_rejects_a_config_naming_an_unimplemented_plugin() {
     let mut server = TestServer::new_pingclairfile(&admin_test_pingclairfile(

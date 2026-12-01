@@ -426,10 +426,6 @@ pub fn execute_handler(config: &HandlerConfig, headers: &http::HeaderMap) -> Han
             // TryFiles requires filesystem access, handled at the proxy layer.
             Ok(HandlerResponse::status(200))
         }
-
-        HandlerConfig::Plugin { name, args: _ } => Err(HandlerError::Config(format!(
-            "Plugin {name} is not yet implemented"
-        ))),
     }
 }
 
