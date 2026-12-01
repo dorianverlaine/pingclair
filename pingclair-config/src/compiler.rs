@@ -138,7 +138,16 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
                 .listens
                 .iter()
                 .all(|listen| listen.force_plaintext || listen.port == Some(http_port));
-        if block.tls.is_none()
+        // 🔐 A `tls { … }` block that only tunes transport or policy options
+        // (such as `http3 off`, `client_auth`, `default_sni`, or
+        // `renewal_window_ratio`) still needs the site's default automatic
+        // certificate source when no explicit issuer (`auto`, `internal`, or
+        // `cert/key`) was written.
+        let has_explicit_cert_source = server_config
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.auto || tls.internal || tls.cert.is_some());
+        if !has_explicit_cert_source
             && !every_listener_is_the_http_port
             && config.global.auto_https != CoreAutoHttpsMode::Off
             && block
@@ -635,7 +644,13 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         // not to stop it — `tls you@example.com` and
         // `tls { acme_email you@example.com }` both mean "issue
         // automatically as this account".
-        if merged.acme_email.is_some() && merged.cert.is_none() && !merged.internal {
+        // 📡 A DNS-01 challenge (`tls { dns … }` or its options) is likewise
+        // an ACME challenge configuration, so without a manual cert or
+        // `internal` it enables automatic certificate management.
+        if (merged.acme_email.is_some() || merged.dns_challenge.is_some())
+            && merged.cert.is_none()
+            && !merged.internal
+        {
             merged.auto = true;
         }
         config.tls = Some(merged);
@@ -1067,12 +1082,25 @@ pub fn normalize_global_options(config: &mut PingclairConfig) {
     let auto_https_off = config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off;
 
     for server in &mut config.servers {
+        // 📧📡 A JSON document that sets an ACME email or DNS-01 challenge
+        // without an explicit `"auto": true` asks for automatic issuance the
+        // same way a Pingclairfile `tls { dns … }` or `tls { acme_email … }`
+        // block does.
+        if let Some(tls) = server.tls.as_mut()
+            && !tls.internal
+            && tls.cert.is_none()
+            && (tls.acme_email.is_some() || tls.dns_challenge.is_some())
+        {
+            tls.auto = true;
+        }
         if local_certs
             && let Some(tls) = server.tls.as_mut()
             && tls.auto
             && !tls.internal
             && tls.cert.is_none()
             && tls.key.is_none()
+            && tls.dns_challenge.is_none()
+            && tls.acme_email.is_none()
         {
             // 🔐 Same effect as a site-level `tls internal`: default
             // automation uses the persistent local authority instead of
@@ -1635,13 +1663,36 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             });
         }
 
+        // 🌐 Automatic public certificate issuance requires at least one
+        // concrete hostname or `*.suffix` wildcard; a port-only or catch-all
+        // site has no name a public CA can issue for.
+        if tls.auto
+            && !tls.internal
+            && tls.cert.is_none()
+            && !server
+                .site_names()
+                .iter()
+                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name))
+        {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "site `{}` asks for automatic public TLS but has no concrete hostname to \
+                     issue a certificate for; give it a domain name or configure a manual \
+                     certificate",
+                    server.name.as_deref().unwrap_or("_")
+                ),
+            });
+        }
+
         if !tls.internal {
             continue;
         }
 
-        if tls.auto || tls.cert.is_some() || tls.acme_email.is_some() {
+        if tls.auto || tls.cert.is_some() || tls.acme_email.is_some() || tls.dns_challenge.is_some()
+        {
             return Err(CompileError::InvalidServer {
-                message: "tls internal cannot be combined with auto, cert/key, or an ACME email"
+                message: "tls internal cannot be combined with auto, cert/key, an ACME email, \
+                          or DNS-01 options"
                     .to_string(),
             });
         }

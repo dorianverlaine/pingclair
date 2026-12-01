@@ -386,10 +386,16 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
     }
 
     // 🛡️ A local issuer must never fall through to manual or public issuance.
-    if tls.internal && (tls.auto || tls.cert.is_some() || tls.acme_email.is_some()) {
+    if tls.internal
+        && (tls.auto
+            || tls.cert.is_some()
+            || tls.acme_email.is_some()
+            || tls.dns_challenge.is_some())
+    {
         return Err(AdapterError::InvalidArgument(
             "tls".into(),
-            "internal cannot be combined with auto, cert/key, or an ACME email".into(),
+            "internal cannot be combined with auto, cert/key, an ACME email, or DNS-01 options"
+                .into(),
         ));
     }
 
@@ -836,6 +842,157 @@ mod dns_challenge_tests {
                 .is_none(),
             "an internally issued site acquired a DNS-01 challenge"
         );
+    }
+
+    /// 📡 `tls { dns … }` enables automatic public certificate management even
+    /// without an explicit `auto` keyword (#348).
+    #[test]
+    fn dns_block_enables_automatic_tls_without_explicit_auto() {
+        let config = config_of(
+            r#"
+            {
+                email admin@example.com
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let tls = config.servers[0].tls.as_ref().expect("tls config");
+        assert!(tls.auto, "dns challenge must enable automatic issuance");
+        assert!(!tls.internal);
+        assert!(tls.dns_challenge.is_some());
+
+        // 📴 Explicit `tls { dns … }` keeps automatic issuance even when
+        // global `auto_https off` suppresses implicit TLS defaults elsewhere.
+        let with_auto_https_off = config_of(
+            r#"
+            {
+                auto_https off
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        assert!(
+            with_auto_https_off.servers[0]
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.auto),
+            "explicit `tls {{ dns … }}` must enable `tls.auto` under `auto_https off`"
+        );
+
+        // 🏛️ Global `local_certs` must not convert an explicit DNS-01 site
+        // into an internal-CA site.
+        let with_local_certs = config_of(
+            r#"
+            {
+                local_certs
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let local_tls = with_local_certs.servers[0].tls.as_ref().expect("tls");
+        assert!(local_tls.auto && !local_tls.internal);
+    }
+
+    /// 🔐 A `tls { … }` block that only tunes transport or policy options keeps
+    /// the site's default automatic certificate policy.
+    #[test]
+    fn tls_options_without_issuer_keep_automatic_tls() {
+        let public_site = config_of(
+            r#"
+            app.example.com {
+                tls {
+                    http3 off
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let public_tls = public_site.servers[0].tls.as_ref().expect("tls");
+        assert!(public_tls.auto && !public_tls.internal && !public_tls.http3);
+
+        let local_site = config_of(
+            r#"
+            localhost {
+                tls {
+                    http3 off
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let local_tls = local_site.servers[0].tls.as_ref().expect("tls");
+        assert!(local_tls.internal && !local_tls.auto && !local_tls.http3);
+    }
+
+    /// 🚫 Contradictory internal + DNS-01 or nameless DNS-01 sites are refused.
+    #[test]
+    fn dns_challenge_rejects_internal_or_nameless_sites() {
+        let combined = crate::compile(
+            r#"
+            app.example.com {
+                tls {
+                    internal
+                    dns cloudflare token
+                }
+            }
+            "#,
+        )
+        .expect_err("internal and dns cannot be combined");
+        assert!(combined.to_string().contains("internal"), "{combined}");
+
+        let nameless = crate::compile(
+            r#"
+            :443 {
+                tls {
+                    dns cloudflare token
+                }
+            }
+            "#,
+        )
+        .expect_err("a port-only site has no hostname for DNS-01 issuance");
+        assert!(nameless.to_string().contains("hostname"), "{nameless}");
+    }
+
+    /// 🧭 JSON documents with `dns_challenge` and omitted `auto` normalize to
+    /// automatic TLS just like Pingclairfiles.
+    #[test]
+    fn json_dns_challenge_enables_automatic_tls_after_normalization() {
+        let mut config: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "app.example.com",
+                    "tls": {
+                        "dns_challenge": {
+                            "provider": {
+                                "name": "cloudflare",
+                                "arguments": ["secret-token"]
+                            }
+                        }
+                    }
+                }]
+            }))
+            .expect("json config parses");
+        crate::compiler::normalize_global_options(&mut config);
+        crate::compiler::validate_config(&config).expect("normalized json validates");
+        assert!(config.servers[0].tls.as_ref().is_some_and(|tls| tls.auto));
     }
 }
 

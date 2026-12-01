@@ -36,7 +36,33 @@ pub fn listen_port(address: &str) -> Option<u16> {
         .and_then(|(_, port)| port.parse::<u16>().ok())
 }
 
+/// 🌐 Whether `name` is a concrete hostname or `*.suffix` wildcard a public
+/// CA can issue a certificate for, excluding catch-all spellings (`_`, `*`,
+/// and bare `:port` labels).
+pub fn is_valid_public_issuance_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "_"
+        && name != "*"
+        && !name.starts_with(':')
+        // 🃏 A wildcard is allowed, but only the one shape a certificate can
+        // actually carry: `*.suffix`, never `a.*.b`.
+        && name
+            .strip_prefix("*.")
+            .is_none_or(|suffix| !suffix.is_empty() && !suffix.contains('*'))
+        && !name.trim_start_matches("*.").contains('*')
+}
+
 impl ServerConfig {
+    /// 🏠 Every name this site answers to: `names` when populated, or `name`
+    /// as a one-element fallback when `names` is empty.
+    pub fn site_names(&self) -> &[String] {
+        if self.names.is_empty() {
+            self.name.as_slice()
+        } else {
+            &self.names
+        }
+    }
+
     /// 🔐 Whether this site expects TLS on `address`; see the module rule.
     pub fn requires_tls_on(&self, address: &str, http_port: u16, https_port: u16) -> bool {
         let normalized = normalize_listen_addr(address);

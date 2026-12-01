@@ -428,25 +428,72 @@ pub(crate) fn public_issuance_domains(
         .flat_map(|server| {
             // 🧭 JSON documents may carry hostnames in `names` while `name`
             // stays the listener label; issuance must honor both shapes.
-            if server.names.is_empty() {
-                server.name.clone().into_iter().collect::<Vec<_>>()
-            } else {
-                server.names.clone()
-            }
+            server.site_names().iter().cloned()
         })
-        .filter(|name| {
-            !name.is_empty()
-                && name != "_"
-                && name != "*"
-                && !name.starts_with(':')
-                // 🃏 A wildcard is allowed, but only the one shape a
-                // certificate can actually carry: `*.suffix`, never `a.*.b`.
-                && name.strip_prefix("*.").is_none_or(|suffix| {
-                    !suffix.is_empty() && !suffix.contains('*')
-                })
-                && !name.trim_start_matches("*.").contains('*')
-        })
+        .filter(|name| pingclair_core::config::is_valid_public_issuance_name(name))
         .collect()
+}
+
+/// 🔐 Refuses any TLS-terminating site that has no usable certificate source.
+///
+/// A TLS listener with neither an internal authority, a manual cert/key pair,
+/// nor automatic ACME issuance on a concrete hostname would otherwise pass
+/// startup and drop every TLS handshake with no certificate (#348).
+pub(crate) fn validate_tls_certificate_sources(
+    config: &pingclair_core::config::PingclairConfig,
+) -> anyhow::Result<()> {
+    let http_port = config.global.http_port;
+    let https_port = config.global.https_port;
+
+    for server in &config.servers {
+        let tls_addresses: Vec<String> = server
+            .listen_addresses(http_port, https_port)
+            .into_iter()
+            .filter(|address| server.requires_tls_on(address, http_port, https_port))
+            .collect();
+        if tls_addresses.is_empty() {
+            continue;
+        }
+
+        let label = server
+            .name
+            .as_deref()
+            .or_else(|| server.names.first().map(String::as_str))
+            .filter(|name| !name.is_empty() && *name != "_")
+            .unwrap_or_else(|| tls_addresses[0].as_str());
+
+        let Some(tls) = &server.tls else {
+            anyhow::bail!(
+                "site `{label}` terminates TLS on {} but has no certificate source \
+                 (`tls auto`, `tls internal`, or `tls <cert> <key>`)",
+                tls_addresses.join(", ")
+            );
+        };
+
+        let has_manual = tls.cert.is_some() && tls.key.is_some();
+        let has_valid_auto = tls.auto
+            && site_names(server)
+                .iter()
+                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name));
+        if tls.internal || has_manual || has_valid_auto {
+            continue;
+        }
+
+        if tls.auto {
+            anyhow::bail!(
+                "site `{label}` enables automatic public TLS but has no concrete hostname to \
+                 issue a certificate for; give it a domain name or configure a manual certificate"
+            );
+        }
+        anyhow::bail!(
+            "site `{label}` terminates TLS on {} without a certificate source \
+             (`tls auto`, `tls internal`, or `tls <cert> <key>`); configure a certificate \
+             source or serve plaintext on a non-HTTPS port",
+            tls_addresses.join(", ")
+        );
+    }
+
+    Ok(())
 }
 
 /// 🚫 Collects the site names that asked to stay off HTTP/3.
@@ -902,6 +949,41 @@ mod tests {
         // 🚫 An empty bundle fails closed rather than reaching BoringSSL with
         // no leaf and surfacing as a confusing handshake error much later.
         assert!(parse_certificate_chain("").is_err());
+    }
+
+    /// 🔐 A TLS-terminating site without any certificate source is refused,
+    /// while a DNS-01 site without an explicit `auto` keyword is accepted.
+    #[test]
+    fn validate_tls_certificate_sources_refuses_tls_listener_without_issuer() {
+        let no_issuer_dsl = pingclair_config::compile(
+            "{\n auto_https off\n}\napp.example.test {\n tls {\n http3 off\n }\n respond \"x\"\n}\n",
+        )
+        .expect("compiles");
+        let error = validate_tls_certificate_sources(&no_issuer_dsl)
+            .expect_err("TLS listener with no certificate source must be refused");
+        assert!(
+            error.to_string().contains("no certificate source")
+                || error.to_string().contains("without a certificate source"),
+            "{error}"
+        );
+
+        let no_issuer_json: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "app.example.test",
+                    "listen": [":443"],
+                    "tls": {}
+                }]
+            }))
+            .expect("json parses");
+        assert!(validate_tls_certificate_sources(&no_issuer_json).is_err());
+
+        let dns_site = pingclair_config::compile(
+            "app.example.test {\n tls {\n dns cloudflare token\n }\n respond \"ok\"\n}\n",
+        )
+        .expect("compiles");
+        validate_tls_certificate_sources(&dns_site)
+            .expect("DNS-01 site enables automatic issuance and passes");
     }
 
     /// 🎫 Generates one throwaway self-signed certificate in PEM form.

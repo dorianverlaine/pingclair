@@ -40,6 +40,9 @@ mod encode_trailers;
 #[path = "integration/cli_tls_validate.rs"]
 mod cli_tls_validate;
 
+#[path = "integration/dns01_tls_auto.rs"]
+mod dns01_tls_auto;
+
 #[path = "integration/cli_args.rs"]
 mod cli_args;
 
