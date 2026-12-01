@@ -123,7 +123,7 @@ pub(crate) enum Commands {
         /// Print version information
         #[arg(long)]
         versions: bool,
-        /// Print package paths
+        /// Print package provenance (`pingclair`) and `caddy_module` counterparts
         #[arg(long)]
         packages: bool,
         /// Skip printing standard modules

@@ -34,21 +34,23 @@
 /// 🌐 How a third-party Caddy module's capability maps onto Pingclair.
 ///
 /// The variants force every listed module to carry an answer an operator can
-/// act on: a native equivalent, an accepted tracking issue, an external-process
-/// recipe, or a dated refusal with its reason.
+/// act on: a native equivalent or built-in migration path, an accepted tracking
+/// issue, an external-process recipe, or a refusal with its reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleStatus {
-    /// A directive or option in this build already provides equivalent behaviour.
-    Native(&'static str),
+    /// A directive or option in this build already covers this capability.
+    Native {
+        /// Built-in Pingclair directive or option spelling checked by tests.
+        directive: &'static str,
+        /// How the built-in capability maps onto the Caddy module's surface.
+        reason: &'static str,
+    },
     /// Accepted direction tracked by an open GitHub issue, not implemented yet.
     Tracked(u32),
     /// The decision belongs outside the HTTP server process; the string gives the recipe.
     OutOfProcess(&'static str),
-    /// Deliberately excluded from Pingclair, with a one-sentence reason and decision date.
-    Refused {
-        reason: &'static str,
-        decided: &'static str,
-    },
+    /// Deliberately excluded from Pingclair, with a one-sentence reason.
+    Refused { reason: &'static str },
 }
 
 /// 📦 Third-party Caddy module metadata attached to a directive, option, or matcher.
@@ -69,15 +71,6 @@ pub enum DirectiveScope {
     SubOption,
 }
 
-/// 📋 One row of the third-party module diagnostic table for external readers
-/// (`adapt --report`, `list-modules --packages`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PluginDiagnosticEntry {
-    pub name: &'static str,
-    pub scope: DirectiveScope,
-    pub module: PluginModule,
-}
-
 /// Whether this crate does anything with a directive, merely recognises
 /// standard syntax, or diagnoses a third-party Caddy module.
 ///
@@ -86,13 +79,23 @@ pub struct PluginDiagnosticEntry {
 /// The distinction that matters to an operator is *known versus typo*, and
 /// that is membership in the table rather than this flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Support {
+pub enum Support {
     /// Adapted into configuration.
     Implemented,
     /// Part of standard Caddyfile syntax, and refused with a message that says so.
     Recognised,
     /// Provided by a third-party Caddy module, and refused with an actionable diagnostic.
     Plugin,
+}
+
+/// 📋 One row of the third-party module diagnostic table for external readers
+/// (`adapt --report`, `list-modules --packages`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginDiagnosticEntry {
+    pub name: &'static str,
+    pub scope: DirectiveScope,
+    pub support: Support,
+    pub module: PluginModule,
 }
 
 /// One name and what we do with it.
@@ -111,13 +114,34 @@ const fn implemented(name: &'static str) -> Spec {
     }
 }
 
-const fn native_plugin(name: &'static str, package: &'static str, native: &'static str) -> Spec {
+const fn native_plugin(
+    name: &'static str,
+    package: &'static str,
+    directive: &'static str,
+    reason: &'static str,
+) -> Spec {
     Spec {
         name,
         support: Support::Implemented,
         module: Some(PluginModule {
             package,
-            status: ModuleStatus::Native(native),
+            status: ModuleStatus::Native { directive, reason },
+        }),
+    }
+}
+
+const fn plugin_native(
+    name: &'static str,
+    package: &'static str,
+    directive: &'static str,
+    reason: &'static str,
+) -> Spec {
+    Spec {
+        name,
+        support: Support::Plugin,
+        module: Some(PluginModule {
+            package,
+            status: ModuleStatus::Native { directive, reason },
         }),
     }
 }
@@ -156,18 +180,13 @@ const fn plugin_out_of_process(
     }
 }
 
-const fn plugin_refused(
-    name: &'static str,
-    package: &'static str,
-    reason: &'static str,
-    decided: &'static str,
-) -> Spec {
+const fn plugin_refused(name: &'static str, package: &'static str, reason: &'static str) -> Spec {
     Spec {
         name,
         support: Support::Plugin,
         module: Some(PluginModule {
             package,
-            status: ModuleStatus::Refused { reason, decided },
+            status: ModuleStatus::Refused { reason },
         }),
     }
 }
@@ -184,9 +203,9 @@ const fn plugin_spec(name: &'static str, module: PluginModule) -> Spec {
 // and a global option, so their wording cannot drift between tables.
 const MOD_CACHE: PluginModule = PluginModule {
     package: "github.com/caddyserver/cache-handler",
-    status: ModuleStatus::Refused {
-        reason: "Response caching is configured per upstream under `reverse_proxy { cache { ttl <duration> } }` rather than through a whole-site caching plugin.",
-        decided: "2026-12-01",
+    status: ModuleStatus::Native {
+        directive: "reverse_proxy { cache { ttl } }",
+        reason: "H1/H2 response caching is configured per upstream under `reverse_proxy { cache { ttl <duration> } }` rather than through a whole-site or global `cache` block.",
     },
 };
 const MOD_CROWDSEC: PluginModule = PluginModule {
@@ -198,15 +217,13 @@ const MOD_CROWDSEC: PluginModule = PluginModule {
 const MOD_EXEC: PluginModule = PluginModule {
     package: "github.com/abiosoft/caddy-exec",
     status: ModuleStatus::Refused {
-        reason: "Allowing a configuration file to execute shell commands breaks the server's privilege boundary (#364); manage jobs with systemd or an external webhook service.",
-        decided: "2026-12-01",
+        reason: "Allowing a configuration file to execute shell commands breaks the server's privilege boundary; manage jobs with systemd or an external webhook service.",
     },
 };
 const MOD_FRANKENPHP: PluginModule = PluginModule {
     package: "github.com/dunglas/frankenphp",
     status: ModuleStatus::Refused {
-        reason: "Embedding a PHP runtime turns the proxy into an application server (#364); run PHP-FPM externally and connect over `php_fastcgi` instead.",
-        decided: "2026-12-01",
+        reason: "Embedding a PHP runtime turns the proxy into an application server; run PHP-FPM externally and connect over `php_fastcgi` instead.",
     },
 };
 const MOD_SECURITY: PluginModule = PluginModule {
@@ -218,8 +235,7 @@ const MOD_SECURITY: PluginModule = PluginModule {
 const MOD_SUPERVISOR: PluginModule = PluginModule {
     package: "github.com/baldinof/caddy-supervisor",
     status: ModuleStatus::Refused {
-        reason: "Process supervision belongs in systemd or the container runtime rather than inside the web server (#364).",
-        decided: "2026-12-01",
+        reason: "Process supervision belongs in systemd or the container runtime rather than inside the web server.",
     },
 };
 
@@ -267,6 +283,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "rate_limit",
         "github.com/mholt/caddy-ratelimit",
         "rate_limit",
+        "Pingclair implements `rate_limit <requests> <window>` directly; syntax beyond that subset is not supported.",
     ),
     implemented("redir"),
     implemented("redirect"),
@@ -308,7 +325,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     plugin_out_of_process(
         "authorize",
         "github.com/greenpau/caddy-security",
-        "External policy and session authorization belongs in an identity provider via `forward_auth`, or use `basic_auth` for static credentials; in-process JWT claim checks are tracked in #359.",
+        "External policy and session authorization belongs in an identity provider via `forward_auth`, or use `basic_auth` for static credentials; in-process JWT claim checks belong with `jwt`.",
     ),
     plugin_out_of_process(
         "authp",
@@ -316,17 +333,15 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "Pingclair has no authentication portal. Delegate login and token portals to an external service with `forward_auth`, or use `basic_auth` for a single shared credential.",
     ),
     plugin_spec("cache", MOD_CACHE),
-    plugin_refused(
+    plugin_out_of_process(
         "cgi",
         "github.com/aksdb/caddy-cgi",
-        "Pingclair does not spawn per-request CGI child processes; run dynamic backends as persistent services behind `reverse_proxy` or `php_fastcgi`.",
-        "2026-12-01",
+        "Pingclair does not spawn per-request CGI child processes; run your interpreter as a persistent service behind `reverse_proxy` or `php_fastcgi`.",
     ),
     plugin_refused(
         "coraza_waf",
         "github.com/corazawaf/coraza-caddy/v2",
-        "An in-process WAF evaluates arbitrary rule sets on the proxy hot path and shares the server's crash domain (#364); place a dedicated WAF in front of Pingclair or behind `reverse_proxy`.",
-        "2026-12-01",
+        "An in-process WAF evaluates arbitrary rule sets on the proxy hot path and shares the server's crash domain; place a dedicated WAF in front of Pingclair or behind `reverse_proxy`.",
     ),
     plugin_spec("crowdsec", MOD_CROWDSEC),
     plugin_out_of_process(
@@ -335,17 +350,16 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "Dynamic scraper and ASN blocklists belong in an external firewall bouncer or `forward_auth` service; static IP, User-Agent, and Referer rules are built into `access_control` and global `deny`.",
     ),
     plugin_spec("exec", MOD_EXEC),
-    plugin_refused(
+    plugin_native(
         "expires",
         "github.com/caddy-plugins/caddy-expires",
-        "Pingclair sets `Cache-Control` and `Expires` response headers directly through the built-in `header` directive rather than adding a separate plugin.",
-        "2026-12-01",
+        "header",
+        "Pingclair sets `Cache-Control` and `Expires` response headers directly through the built-in `header` directive.",
     ),
     plugin_refused(
         "forward_proxy",
         "github.com/caddyserver/forwardproxy",
-        "A `CONNECT` forward proxy is a separate product with open-relay administrative and security boundaries that do not belong in an origin reverse proxy (#364).",
-        "2026-12-01",
+        "A `CONNECT` forward proxy is a separate product with open-relay administrative and security boundaries that do not belong in an origin reverse proxy.",
     ),
     plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
     plugin_tracked("geoip2_vars", "github.com/zhangjiayin/caddy-geoip2", 358),
@@ -359,19 +373,13 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "github.com/abiosoft/caddy-hmac",
         "Request-body HMAC signature verification inspects full payloads and belongs in the receiving backend service or a `forward_auth` sidecar.",
     ),
-    plugin_refused(
+    plugin_native(
         "ipfilter",
         "github.com/jpillora/ipfilter-caddy",
-        "IP allow/deny filtering is provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`, while country/ASN matching is tracked in #358.",
-        "2026-12-01",
+        "access_control",
+        "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching requires GeoIP.",
     ),
     plugin_tracked("jwt", "github.com/ggicci/caddy-jwt", 359),
-    plugin_refused(
-        "markdown",
-        "github.com/caddy-plugins/markdown",
-        "Markdown rendering is handled without a third-party plugin through built-in `templates` or pre-rendered static files served by `file_server`.",
-        "2026-12-01",
-    ),
     plugin_out_of_process(
         "mercure",
         "github.com/dunglas/mercure/caddy",
@@ -386,20 +394,19 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     plugin_refused(
         "python",
         "github.com/mliezun/caddy-snake",
-        "Embedding a Python WSGI/ASGI interpreter into the proxy creates a separate crash and lifecycle domain (#364); run Gunicorn or Uvicorn behind `reverse_proxy`.",
-        "2026-12-01",
+        "Embedding a Python WSGI/ASGI interpreter into the proxy creates a separate crash and lifecycle domain; run Gunicorn or Uvicorn behind `reverse_proxy`.",
     ),
-    plugin_refused(
+    plugin_native(
         "ratelimit",
         "github.com/RussellLuo/caddy-ext/ratelimit",
-        "Pingclair implements `mholt/caddy-ratelimit`'s `rate_limit <requests> <window>` syntax natively and will not add a second incompatible rate-limit rule grammar.",
-        "2026-12-01",
+        "rate_limit",
+        "Pingclair implements `mholt/caddy-ratelimit`'s `rate_limit <requests> <window>` subset rather than RussellLuo's rule grammar; rewrite to `rate_limit`.",
     ),
-    plugin_refused(
+    plugin_native(
         "realip",
         "github.com/kirsch33/realip",
-        "Client IP extraction is configured globally with `trusted_proxies` and `client_ip_headers` rather than mutated per route; dynamic Cloudflare ranges are tracked in #361.",
-        "2026-12-01",
+        "trusted_proxies",
+        "Client IP extraction is configured globally with `trusted_proxies` and `client_ip_headers`; dynamic CDN IP range syncing (`trusted_proxies cloudflare`) is separate.",
     ),
     plugin_tracked("replace", "github.com/caddyserver/replace-response", 360),
     plugin_tracked(
@@ -410,7 +417,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     plugin_tracked("s3proxy", "github.com/lindenlab/caddy-s3-proxy", 367),
     plugin_out_of_process(
         "sablier",
-        "github.com/sablierapp/sablier",
+        "github.com/sablierapp/sablier-caddy-plugin",
         "On-demand container wake-up belongs in a standalone Sablier daemon integrated behind `reverse_proxy` or `forward_auth`.",
     ),
     plugin_spec("security", MOD_SECURITY),
@@ -420,18 +427,17 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "go.akpain.net/caddy-tailscale-auth",
         "Verify Tailnet identity through an external `tailscaled` and `forward_auth` helper rather than embedding a Tailscale client in Pingclair.",
     ),
-    plugin_refused(
+    plugin_native(
         "teapot",
         "github.com/hairyhenderson/caddy-teapot-module",
+        "respond",
         "Static status responses require no plugin; return `respond 418` with the built-in `respond` directive.",
-        "2026-12-01",
     ),
     plugin_tracked("trace", "github.com/greenpau/caddy-trace", 363),
-    plugin_refused(
+    plugin_out_of_process(
         "vulcain",
         "github.com/dunglas/vulcain/caddy",
-        "HTTP/2 server push is unsupported by major browsers and a deliberate non-goal here; emit preload headers with `header` or run Vulcain behind `reverse_proxy`.",
-        "2026-12-01",
+        "Vulcain is a stateful caching and client-driven negotiation gateway; run it as its own process behind `reverse_proxy`.",
     ),
     plugin_out_of_process(
         "webdav",
@@ -441,8 +447,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     plugin_refused(
         "webhook",
         "github.com/WingLim/caddy-webhook",
-        "Executing shell commands from incoming webhook requests breaks the server's privilege boundary (#364); proxy webhooks to an external runner with `reverse_proxy`.",
-        "2026-12-01",
+        "Executing shell commands from incoming webhook requests breaks the server's privilege boundary; proxy webhooks to an external runner with `reverse_proxy`.",
     ),
 ];
 
@@ -464,7 +469,12 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("grace_period"),
     implemented("http_port"),
     implemented("https_port"),
-    native_plugin("layer4", "github.com/mholt/caddy-l4", "layer4"),
+    native_plugin(
+        "layer4",
+        "github.com/mholt/caddy-l4",
+        "layer4",
+        "Pingclair provides bounded TCP routing in the global `layer4` block (SNI, ALPN, and source-IP matching with `proxy`); other `caddy-l4` matchers and handlers are outside this subset.",
+    ),
     implemented("local_certs"),
     implemented("log"),
     implemented("metrics"),
@@ -555,16 +565,30 @@ pub(super) static MATCHERS: &[Spec] = &[
 /// one table without registering sub-option keywords as top-level directives.
 pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
+        name: "dns <provider>",
+        scope: DirectiveScope::SubOption,
+        support: Support::Plugin,
+        module: PluginModule {
+            package: "github.com/caddy-dns",
+            status: ModuleStatus::Tracked(357),
+        },
+    },
+    PluginDiagnosticEntry {
         name: "dns cloudflare",
         scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
         module: PluginModule {
             package: "github.com/caddy-dns/cloudflare",
-            status: ModuleStatus::Native("dns cloudflare"),
+            status: ModuleStatus::Native {
+                directive: "dns cloudflare",
+                reason: "Pingclair implements Cloudflare DNS-01 natively via `dns cloudflare <token>`.",
+            },
         },
     },
     PluginDiagnosticEntry {
         name: "format transform",
         scope: DirectiveScope::SubOption,
+        support: Support::Plugin,
         module: PluginModule {
             package: "github.com/caddyserver/transform-encoder",
             status: ModuleStatus::Tracked(363),
@@ -573,6 +597,7 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "storage redis",
         scope: DirectiveScope::SubOption,
+        support: Support::Plugin,
         module: PluginModule {
             package: "github.com/pberkel/caddy-storage-redis",
             status: ModuleStatus::Tracked(362),
@@ -581,6 +606,7 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "storage s3",
         scope: DirectiveScope::SubOption,
+        support: Support::Plugin,
         module: PluginModule {
             package: "github.com/ss098/certmagic-s3",
             status: ModuleStatus::Tracked(362),
@@ -589,6 +615,7 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "trusted_proxies cloudflare",
         scope: DirectiveScope::SubOption,
+        support: Support::Plugin,
         module: PluginModule {
             package: "github.com/WeidiDeng/caddy-cloudflare-ip",
             status: ModuleStatus::Tracked(361),
@@ -664,10 +691,10 @@ pub fn native_module_package(name: &str) -> Option<&'static str> {
         .chain(
             SUB_OPTIONS
                 .iter()
-                .filter(|entry| entry.name == name)
+                .filter(|entry| entry.support == Support::Implemented && entry.name == name)
                 .map(|entry| entry.module),
         )
-        .find(|module| matches!(module.status, ModuleStatus::Native(_)))
+        .find(|module| matches!(module.status, ModuleStatus::Native { .. }))
         .map(|module| module.package)
 }
 
@@ -680,6 +707,7 @@ pub fn plugin_diagnostic_entries() -> impl Iterator<Item = PluginDiagnosticEntry
             spec.module.map(|module| PluginDiagnosticEntry {
                 name: spec.name,
                 scope: DirectiveScope::Directive,
+                support: spec.support,
                 module,
             })
         })
@@ -687,6 +715,7 @@ pub fn plugin_diagnostic_entries() -> impl Iterator<Item = PluginDiagnosticEntry
             spec.module.map(|module| PluginDiagnosticEntry {
                 name: spec.name,
                 scope: DirectiveScope::GlobalOption,
+                support: spec.support,
                 module,
             })
         }))
@@ -694,6 +723,7 @@ pub fn plugin_diagnostic_entries() -> impl Iterator<Item = PluginDiagnosticEntry
             spec.module.map(|module| PluginDiagnosticEntry {
                 name: spec.name,
                 scope: DirectiveScope::Matcher,
+                support: spec.support,
                 module,
             })
         }))
@@ -901,11 +931,12 @@ mod tests {
     }
 
     /// 📏 Every `Native` entry in the diagnostic table must point to a capability
-    /// the adapter actually implements, and every `Refused` entry must state a
-    /// non-empty reason and ISO decision date.
+    /// the adapter actually implements, every `Refused` entry must state a
+    /// non-empty reason, and user-visible text must carry no issue `#` tags.
     #[test]
     fn every_plugin_entry_obeys_table_rules() {
         let mut count = 0usize;
+        let mut refused_packages = std::collections::BTreeSet::new();
         for entry in plugin_diagnostic_entries() {
             count += 1;
             assert!(
@@ -915,15 +946,33 @@ mod tests {
                 entry.module.package
             );
             match entry.module.status {
-                ModuleStatus::Native(native) => {
-                    let known = directive(native)
+                ModuleStatus::Native {
+                    directive: target,
+                    reason,
+                } => {
+                    assert!(
+                        !reason.trim().is_empty(),
+                        "`{}` Native entry must provide a reason",
+                        entry.name
+                    );
+                    assert!(
+                        !reason.contains('#'),
+                        "`{}` Native reason must not reference `#` issues: {reason}",
+                        entry.name
+                    );
+                    let head = target
+                        .split(|c: char| c.is_whitespace() || c == '{')
+                        .next()
+                        .unwrap_or(target);
+                    let known = directive(head)
                         .is_some_and(|spec| spec.support == Support::Implemented)
-                        || global_option(native)
+                        || global_option(head)
                             .is_some_and(|spec| spec.support == Support::Implemented)
-                        || sub_option(native).is_some();
+                        || sub_option(target)
+                            .is_some_and(|sub| sub.support == Support::Implemented);
                     assert!(
                         known,
-                        "`{}` claims Native(`{native}`), which the adapter does not implement",
+                        "`{}` claims Native(`{target}`), which the adapter does not implement",
                         entry.name
                     );
                 }
@@ -936,32 +985,43 @@ mod tests {
                         "`{}` OutOfProcess entry must provide a recipe",
                         entry.name
                     );
+                    assert!(
+                        !recipe.contains('#'),
+                        "`{}` OutOfProcess recipe must not reference `#` issues: {recipe}",
+                        entry.name
+                    );
                 }
-                ModuleStatus::Refused { reason, decided } => {
+                ModuleStatus::Refused { reason } => {
                     assert!(
                         !reason.trim().is_empty(),
                         "`{}` Refused entry must provide a reason",
                         entry.name
                     );
-                    let bytes = decided.as_bytes();
-                    let iso_date = bytes.len() == 10
-                        && bytes[4] == b'-'
-                        && bytes[7] == b'-'
-                        && bytes
-                            .iter()
-                            .enumerate()
-                            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
                     assert!(
-                        iso_date,
-                        "`{}` Refused decision date `{decided}` must be YYYY-MM-DD",
+                        !reason.contains('#'),
+                        "`{}` Refused reason must not reference `#` issues: {reason}",
                         entry.name
                     );
+                    refused_packages.insert(entry.module.package);
                 }
             }
         }
         assert!(
             count >= 35,
             "expected roughly 40 third-party module entries, found {count}"
+        );
+        assert_eq!(
+            refused_packages,
+            std::collections::BTreeSet::from([
+                "github.com/WingLim/caddy-webhook",
+                "github.com/abiosoft/caddy-exec",
+                "github.com/baldinof/caddy-supervisor",
+                "github.com/caddyserver/forwardproxy",
+                "github.com/corazawaf/coraza-caddy/v2",
+                "github.com/dunglas/frankenphp",
+                "github.com/mliezun/caddy-snake",
+            ]),
+            "Refused entries must stay restricted to the 7 out-of-boundary modules"
         );
 
         for table in [DIRECTIVES, GLOBAL_OPTIONS, MATCHERS] {
@@ -1092,8 +1152,10 @@ mod tests {
     /// `OutOfProcess`, `Refused`), pinning the rendered error shapes.
     #[test]
     fn plugin_diagnostics_cover_all_four_statuses() {
-        // 1. Native: `rate_limit` and `layer4` compile directly, and misplaced
-        // `layer4` inside a site block points to the native global block.
+        // 1. Native: `rate_limit` and `layer4` compile directly, misplaced
+        // `layer4` inside a site block points to the native global block, and
+        // native-alternative plugins (`expires`, `ratelimit`, `cache`) direct
+        // operators to Pingclair's built-in directive.
         crate::compile("example.com {\n    rate_limit 10 1m\n    respond \"ok\"\n}")
             .expect("native rate_limit compiles");
         crate::compile(
@@ -1106,6 +1168,12 @@ mod tests {
         assert!(misplaced_layer4.contains("github.com/mholt/caddy-l4"));
         assert!(misplaced_layer4.contains("natively via `layer4`"));
 
+        let expires_err = crate::compile("example.com {\n    expires 1h\n}")
+            .expect_err("expires must redirect to header")
+            .to_string();
+        assert!(expires_err.contains("github.com/caddy-plugins/caddy-expires"));
+        assert!(expires_err.contains("natively via `header`"));
+
         // 2. Tracked: names the package and tracking issue.
         let jwt_err = crate::compile("example.com {\n    jwt {\n        sign_key secret\n    }\n}")
             .expect_err("jwt must fail")
@@ -1113,7 +1181,8 @@ mod tests {
         assert!(jwt_err.contains("github.com/ggicci/caddy-jwt"));
         assert!(jwt_err.contains("#359"));
 
-        // 3. OutOfProcess: renders the exact actionable recipe for `security`.
+        // 3. OutOfProcess: renders the actionable recipe for `security`,
+        // `vulcain`, and `sablier`.
         let security_err = crate::compile("example.com {\n    security {\n    }\n}")
             .expect_err("security must fail")
             .to_string();
@@ -1122,12 +1191,26 @@ mod tests {
         assert!(security_err.contains("forward_auth"));
         assert!(security_err.contains("basic_auth"));
 
-        // 4. Refused: names package, decision date, and one-sentence reason.
+        let vulcain_err = crate::compile("example.com {\n    vulcain\n}")
+            .expect_err("vulcain must fail with out-of-process guidance")
+            .to_string();
+        assert!(vulcain_err.contains("github.com/dunglas/vulcain/caddy"));
+        assert!(!vulcain_err.contains("server push"));
+        assert!(vulcain_err.contains("reverse_proxy"));
+
+        let sablier_err = crate::compile("example.com {\n    sablier {\n    }\n}")
+            .expect_err("sablier must name the Caddy plugin repository")
+            .to_string();
+        assert!(sablier_err.contains("github.com/sablierapp/sablier-caddy-plugin"));
+
+        // 4. Refused: names package and one-sentence reason with no date or `#` issue cite.
         let waf_err = crate::compile("example.com {\n    coraza_waf {\n    }\n}")
             .expect_err("coraza_waf must fail")
             .to_string();
         assert!(waf_err.contains("github.com/corazawaf/coraza-caddy/v2"));
-        assert!(waf_err.contains("decided 2026-12-01"));
+        assert!(waf_err.contains("Pingclair will not implement this:"));
+        assert!(!waf_err.contains("decided"));
+        assert!(!waf_err.contains('#'));
         assert!(waf_err.contains("WAF"));
     }
 }

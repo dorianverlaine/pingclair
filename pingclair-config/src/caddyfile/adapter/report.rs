@@ -10,16 +10,23 @@
 //! which ones have open tracking issues, and what to run out of process or
 //! replace instead.
 //!
-//! 📌 This module reads [`super::registry`] directly rather than keeping a
-//! second list of modules, so the report and `AdapterError` always agree.
+//! 📌 This module reads [`super::registry`] directly and shares snippet,
+//! import, named-route, and single-site normalization with [`super::adapt_from`]
+//! so the report and `AdapterError` do not drift apart.
+//!
+//! ⚠️ Scope of the inventory walker: this pass inspects the known Pingclairfile
+//! containers (`global`/`options`/`servers`, site blocks, `route`/`handle`/
+//! `handle_path`/`handle_errors`, `intercept`/`reverse_proxy` `handle_response`,
+//! `tls` `dns`, `log` `format`, and `@matcher` including `not` nesting). It is
+//! an explicit block inventory rather than a catch-all traversal of unknown
+//! nested directive bodies.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use pingclair_core::config::PingclairConfig;
 
-use super::registry::{self, DirectiveScope, ModuleStatus, PluginDiagnosticEntry};
-use super::{collect_named_routes, collect_snippets, expand_named_routes, imports};
+use super::registry::{self, DirectiveScope, ModuleStatus, PluginDiagnosticEntry, Support};
 use crate::FullCompileError;
 use crate::caddyfile::parser::caddy_ast::Directive;
 
@@ -49,9 +56,9 @@ impl PluginDiagnosticReport {
             .sum()
     }
 
-    /// Count of directives/options answered natively by this build.
+    /// Count of directives/options mapped to a native Pingclair capability.
     pub fn native_count(&self) -> usize {
-        self.count_matching(|status| matches!(status, ModuleStatus::Native(_)))
+        self.count_matching(|status| matches!(status, ModuleStatus::Native { .. }))
     }
 
     /// Count of directives/options tracked in open issues.
@@ -69,9 +76,15 @@ impl PluginDiagnosticReport {
         self.count_matching(|status| matches!(status, ModuleStatus::Refused { .. }))
     }
 
-    /// Count of module directives that block `adapt` (`Tracked`, `OutOfProcess`, `Refused`).
+    /// Count of third-party module entries that block direct adaptation
+    /// (`Support::Plugin`, including native alternatives whose directive syntax
+    /// must still be rewritten to Pingclair's built-in spelling).
     pub fn blocking_count(&self) -> usize {
-        self.tracked_count() + self.out_of_process_count() + self.refused_count()
+        self.findings
+            .iter()
+            .filter(|finding| finding.entry.support == Support::Plugin)
+            .map(|finding| finding.occurrences)
+            .sum()
     }
 
     /// Whether the configuration still cannot adapt cleanly.
@@ -106,7 +119,7 @@ impl PluginDiagnosticReport {
             for finding in &self.findings {
                 let entry = finding.entry;
                 let tag = match entry.module.status {
-                    ModuleStatus::Native(_) => "native",
+                    ModuleStatus::Native { .. } => "native",
                     ModuleStatus::Tracked(_) => "tracked",
                     ModuleStatus::OutOfProcess(_) => "out-of-process",
                     ModuleStatus::Refused { .. } => "refused",
@@ -121,15 +134,24 @@ impl PluginDiagnosticReport {
                     let _ = writeln!(out, "  [{tag}] `{}` ({})", entry.name, entry.module.package);
                 }
                 let detail = match entry.module.status {
-                    ModuleStatus::Native(native) => {
-                        format!("Native equivalent: `{native}` (accepted directly in this build).")
+                    ModuleStatus::Native { directive, reason } => {
+                        if entry.support == Support::Implemented {
+                            format!(
+                                "Native equivalent: `{directive}` (accepted directly in this build). {reason}"
+                            )
+                        } else {
+                            format!(
+                                "Native alternative: rewrite `{}` to `{directive}`. {reason}",
+                                entry.name
+                            )
+                        }
                     }
                     ModuleStatus::Tracked(issue) => {
                         format!("Tracked in #{issue}; not implemented yet.")
                     }
                     ModuleStatus::OutOfProcess(recipe) => recipe.to_string(),
-                    ModuleStatus::Refused { reason, decided } => {
-                        format!("Refused (decided {decided}): {reason}")
+                    ModuleStatus::Refused { reason } => {
+                        format!("Refused: {reason}")
                     }
                 };
                 let _ = writeln!(out, "    {detail}\n");
@@ -187,56 +209,76 @@ impl FindingCollector {
         &mut self,
         name: &'static str,
         scope: DirectiveScope,
+        support: Support,
         module: registry::PluginModule,
     ) {
         self.record(PluginDiagnosticEntry {
             name,
             scope,
+            support,
             module,
         });
     }
+
+    fn has_finding(&self, name: &str) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| finding.entry.name == name)
+    }
 }
 
-/// 🔎 Scans a parsed Pingclairfile source for third-party Caddy module usage.
-fn scan_source_directives(
+/// 🔎 Parses and expands one source through the shared adapter preprocessor,
+/// returning the expanded directives alongside the coalesced form (if valid).
+fn preprocess_source(
     source: &str,
     base: Option<&Path>,
     collector: &mut FindingCollector,
-) -> Result<(), FullCompileError> {
+) -> Result<Result<Vec<Directive>, String>, FullCompileError> {
     let directives = crate::caddyfile::parser::parse(source)
         .map_err(|error| FullCompileError::Analyze(error.into()))?;
-    let (named, remaining) = collect_named_routes(directives)
-        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
-    let (mut snippets, remaining) = collect_snippets(remaining)
-        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
-    let mut context = imports::ImportContext::new(base);
-    let expanded = imports::expand(remaining, &mut snippets, &mut context)
-        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
-    let expanded = expand_named_routes(expanded, &named, &mut Vec::new())
+    let expanded = super::expand_directives(directives, base)
         .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
 
     match super::coalesce_bare_single_site(expanded.clone()) {
-        Ok(coalesced) => walk_top_level(&coalesced, collector),
-        Err(_) => walk_uncoalesced(&expanded, collector),
+        Ok(coalesced) => {
+            walk_top_level(&coalesced, collector);
+            Ok(Ok(coalesced))
+        }
+        Err(error) => {
+            walk_uncoalesced(&expanded, collector);
+            let adapter_err = FullCompileError::Analyze(crate::AnalyzeError::Adapt(error));
+            if is_plugin_error(&adapter_err) {
+                Ok(Err(String::new()))
+            } else {
+                Ok(Err(adapter_err.to_string()))
+            }
+        }
     }
-    Ok(())
 }
 
-/// 🔎 Builds a full diagnostic report for one in-memory or named Pingclairfile.
+/// 🔎 Builds a full diagnostic report for one in-memory or named Pingclairfile
+/// without parsing the input twice.
 pub fn report_source(
     source: &str,
     name: Option<&Path>,
 ) -> Result<PluginDiagnosticReport, FullCompileError> {
     let mut collector = FindingCollector::default();
     let base = name.and_then(Path::parent);
-    if let Err(error) = scan_source_directives(source, base, &mut collector) {
-        return Err(wrap_in_file(name, error));
-    }
+    let prep = match preprocess_source(source, base, &mut collector) {
+        Ok(prep) => prep,
+        Err(error) => return Err(wrap_in_file(name, error)),
+    };
 
-    let (adapted, other_error) = match crate::compile_named(source, name) {
-        Ok(config) => (Some(config), None),
-        Err(error) if is_plugin_error(&error) => (None, None),
-        Err(error) => (None, Some(error.to_string())),
+    let (adapted, other_error) = match prep {
+        Ok(coalesced) => match adapt_and_validate_coalesced(coalesced) {
+            Ok(config) => (Some(config), None),
+            Err(error) => {
+                let error = wrap_in_file(name, error);
+                classify_compile_error(error, &collector)
+            }
+        },
+        Err(msg) if msg.is_empty() => (None, None),
+        Err(msg) => (None, Some(msg)),
     };
 
     Ok(PluginDiagnosticReport {
@@ -244,6 +286,49 @@ pub fn report_source(
         adapted,
         other_error,
     })
+}
+
+fn adapt_and_validate_coalesced(
+    coalesced: Vec<Directive>,
+) -> Result<PingclairConfig, FullCompileError> {
+    let ast = super::adapt_coalesced(coalesced)
+        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
+    let analyzed = crate::caddyfile::parser::SemanticAnalyzer::new()
+        .analyze(ast)
+        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Semantic(error)))?;
+    let config = crate::compile_ast(&analyzed)?;
+    crate::compiler::validate_config(&config)?;
+    Ok(config)
+}
+
+fn classify_compile_error(
+    error: FullCompileError,
+    collector: &FindingCollector,
+) -> (Option<PingclairConfig>, Option<String>) {
+    if is_plugin_error(&error) || is_covered_sub_option_error(&error, collector) {
+        return (None, None);
+    }
+    (None, Some(error.to_string()))
+}
+
+fn is_covered_sub_option_error(error: &FullCompileError, collector: &FindingCollector) -> bool {
+    match error {
+        FullCompileError::Analyze(crate::AnalyzeError::Adapt(
+            super::AdapterError::UnsupportedFeature(name, _),
+        )) => {
+            let key = match name.as_str() {
+                "global: storage s3" => "storage s3",
+                "global: storage redis" => "storage redis",
+                other => other,
+            };
+            collector.has_finding(key)
+        }
+        FullCompileError::Compile(crate::CompileError::InvalidServer { message }) => {
+            collector.has_finding("dns <provider>") && message.contains("tracked in #357")
+        }
+        FullCompileError::InFile { source, .. } => is_covered_sub_option_error(source, collector),
+        _ => false,
+    }
 }
 
 /// 🔎 Builds a full diagnostic report for a directory of configuration files.
@@ -258,15 +343,14 @@ pub fn report_files(
         }
         let source = std::fs::read_to_string(path)
             .map_err(|error| FullCompileError::Io(error.to_string()))?;
-        if let Err(error) = scan_source_directives(&source, path.parent(), &mut collector) {
+        if let Err(error) = preprocess_source(&source, path.parent(), &mut collector) {
             return Err(wrap_in_file(Some(path), error));
         }
     }
 
     let (adapted, other_error) = match crate::compile_multiple_files(paths) {
         Ok(config) => (Some(config), None),
-        Err(error) if is_plugin_error(&error) => (None, None),
-        Err(error) => (None, Some(error.to_string())),
+        Err(error) => classify_compile_error(error, &collector),
     };
 
     Ok(PluginDiagnosticReport {
@@ -318,7 +402,7 @@ fn walk_uncoalesced(directives: &[Directive], collector: &mut FindingCollector) 
         }
         if let Some(spec) = registry::directive(&directive.name) {
             if let Some(module) = spec.module {
-                collector.record_spec(spec.name, DirectiveScope::Directive, module);
+                collector.record_spec(spec.name, DirectiveScope::Directive, spec.support, module);
             }
             if let Some(block) = &directive.block
                 && matches!(
@@ -344,12 +428,22 @@ fn walk_global_block(directives: &[Directive], collector: &mut FindingCollector)
         }
         if let Some(spec) = registry::global_option(&sub.name) {
             if let Some(module) = spec.module {
-                collector.record_spec(spec.name, DirectiveScope::GlobalOption, module);
+                collector.record_spec(
+                    spec.name,
+                    DirectiveScope::GlobalOption,
+                    spec.support,
+                    module,
+                );
             }
         } else if let Some(spec) = registry::plugin_anywhere(&sub.name)
             && let Some(module) = spec.module
         {
-            collector.record_spec(spec.name, DirectiveScope::GlobalOption, module);
+            collector.record_spec(
+                spec.name,
+                DirectiveScope::GlobalOption,
+                spec.support,
+                module,
+            );
         }
 
         match sub.name.as_str() {
@@ -371,8 +465,13 @@ fn walk_global_block(directives: &[Directive], collector: &mut FindingCollector)
                 }
                 _ => {}
             },
-            "dns" | "acme_dns" if sub.args.first().map(String::as_str) == Some("cloudflare") => {
-                if let Some(entry) = registry::sub_option("dns cloudflare") {
+            "dns" | "acme_dns" => {
+                let key = match sub.args.first().map(String::as_str) {
+                    Some("cloudflare") => Some("dns cloudflare"),
+                    Some(_) => Some("dns <provider>"),
+                    None => None,
+                };
+                if let Some(entry) = key.and_then(registry::sub_option) {
                     collector.record(*entry);
                 }
             }
@@ -394,7 +493,7 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
         }
         if let Some(spec) = registry::directive(&sub.name) {
             if let Some(module) = spec.module {
-                collector.record_spec(spec.name, DirectiveScope::Directive, module);
+                collector.record_spec(spec.name, DirectiveScope::Directive, spec.support, module);
             }
         } else if let Some(spec) = registry::plugin_anywhere(&sub.name)
             && let Some(module) = spec.module
@@ -406,7 +505,7 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
             } else {
                 DirectiveScope::Directive
             };
-            collector.record_spec(spec.name, scope, module);
+            collector.record_spec(spec.name, scope, spec.support, module);
         }
 
         match sub.name.as_str() {
@@ -429,11 +528,15 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
             "tls" => {
                 if let Some(block) = &sub.block {
                     for inner in &block.directives {
-                        if inner.name == "dns"
-                            && inner.args.first().map(String::as_str) == Some("cloudflare")
-                            && let Some(entry) = registry::sub_option("dns cloudflare")
-                        {
-                            collector.record(*entry);
+                        if inner.name == "dns" {
+                            let key = match inner.args.first().map(String::as_str) {
+                                Some("cloudflare") => Some("dns cloudflare"),
+                                Some(_) => Some("dns <provider>"),
+                                None => None,
+                            };
+                            if let Some(entry) = key.and_then(registry::sub_option) {
+                                collector.record(*entry);
+                            }
                         }
                     }
                 }
@@ -454,7 +557,13 @@ fn walk_matcher_definition(d: &Directive, collector: &mut FindingCollector) {
             walk_single_matcher(sub, collector);
         }
     } else if let Some(first) = d.args.first() {
-        record_matcher_name(first, collector);
+        if first == "not" {
+            if let Some(inner) = d.args.get(1) {
+                record_matcher_name(inner, collector);
+            }
+        } else {
+            record_matcher_name(first, collector);
+        }
     }
 }
 
@@ -477,7 +586,7 @@ fn record_matcher_name(name: &str, collector: &mut FindingCollector) {
     if let Some(spec) = registry::matcher(name).or_else(|| registry::plugin_anywhere(name))
         && let Some(module) = spec.module
     {
-        collector.record_spec(spec.name, DirectiveScope::Matcher, module);
+        collector.record_spec(spec.name, DirectiveScope::Matcher, spec.support, module);
     }
 }
 
@@ -545,7 +654,9 @@ example.com {
         assert!(rendered.contains("github.com/porech/caddy-maxmind-geolocation"));
         assert!(rendered.contains("github.com/greenpau/caddy-security"));
         assert!(rendered.contains("github.com/corazawaf/coraza-caddy/v2"));
-        assert!(rendered.contains("decided 2026-12-01"));
+        assert!(rendered.contains("Refused:"));
+        assert!(!rendered.contains("decided"));
+        assert!(!rendered.contains("(#364)"));
         assert!(rendered.contains("Result: cannot adapt (3 unsupported"));
     }
 
@@ -577,6 +688,19 @@ example.com {
     }
 
     #[test]
+    fn report_blocks_when_native_alternative_requires_rewrite() {
+        let source = "example.com {\n    expires 1h\n    respond \"ok\"\n}\n";
+        let report = report_source(source, None).expect("report parses");
+        assert_eq!(report.native_count(), 1);
+        assert_eq!(report.blocking_count(), 1);
+        assert!(report.has_blockers());
+        assert!(report.adapted.is_none());
+        let rendered = report.render();
+        assert!(rendered.contains("Native alternative: rewrite `expires` to `header`"));
+        assert!(rendered.contains("Result: cannot adapt (1 unsupported"));
+    }
+
+    #[test]
     fn report_expands_snippets_and_imports() {
         let dir = tempfile::tempdir().expect("tempdir");
         let snippet_file = dir.path().join("waf.conf");
@@ -589,5 +713,92 @@ example.com {
         let report = report_source(source, Some(&main_file)).expect("report scans imports");
         assert_eq!(report.refused_count(), 1);
         assert!(report.render().contains("coraza_waf"));
+    }
+
+    #[test]
+    fn report_walker_pins_every_documented_nested_scope() {
+        let source = r#"
+{
+    storage s3 certs
+    dns route53 token
+    servers :443 {
+        trusted_proxies cloudflare
+    }
+    log {
+        format transform "{common_log}"
+    }
+}
+
+example.com {
+    tls {
+        dns cloudflare cf-token
+    }
+    @geo {
+        not {
+            geoip2 {
+                db_path /tmp/GeoLite2.mmdb
+            }
+        }
+    }
+    @inline not maxmind_geolocation
+    route {
+        handle @geo {
+            jwt
+        }
+        handle_path /legacy/* {
+            replace "old" "new"
+        }
+        handle_errors {
+            webhook
+        }
+    }
+    reverse_proxy 127.0.0.1:8080 {
+        handle_response {
+            vulcain
+        }
+    }
+    intercept {
+        @500 status 500
+        handle_response @500 {
+            s3browser
+        }
+    }
+    log {
+        format transform "{common_log}"
+    }
+    respond @inline 403
+}
+"#;
+        let report = report_source(source, None).expect("report walks every documented scope");
+        let rendered = report.render();
+        for expected in [
+            "github.com/ss098/certmagic-s3",
+            "github.com/caddy-dns",
+            "Tracked in #357",
+            "github.com/WeidiDeng/caddy-cloudflare-ip",
+            "github.com/caddyserver/transform-encoder",
+            "github.com/caddy-dns/cloudflare",
+            "github.com/zhangjiayin/caddy-geoip2",
+            "github.com/porech/caddy-maxmind-geolocation",
+            "github.com/ggicci/caddy-jwt",
+            "github.com/caddyserver/replace-response",
+            "github.com/WingLim/caddy-webhook",
+            "github.com/dunglas/vulcain/caddy",
+            "github.com/techknowlogick/caddy-s3browser",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "walker missed `{expected}` in report:\n{rendered}"
+            );
+        }
+        // `log { format transform }` appears both globally and per-site.
+        let transform = report
+            .findings
+            .iter()
+            .find(|finding| finding.entry.name == "format transform")
+            .expect("format transform recorded");
+        assert_eq!(transform.occurrences, 2);
+        assert!(report.other_error.is_none(), "{:?}", report.other_error);
+        assert!(report.has_blockers());
     }
 }

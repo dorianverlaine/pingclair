@@ -21,19 +21,23 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     let text = String::from_utf8_lossy(&packages.stdout);
     assert!(
-        text.contains("pingclair.handlers.rate_limit github.com/mholt/caddy-ratelimit"),
-        "expected rate_limit package in --packages output: {text}"
+        text.contains(
+            "pingclair.handlers.rate_limit pingclair caddy_module=github.com/mholt/caddy-ratelimit"
+        ),
+        "expected rate_limit package_url and caddy_module in --packages output: {text}"
     );
     assert!(
-        text.contains("pingclair.layer4 github.com/mholt/caddy-l4"),
-        "expected layer4 package in --packages output: {text}"
+        text.contains("pingclair.layer4 pingclair caddy_module=github.com/mholt/caddy-l4"),
+        "expected layer4 package_url and caddy_module in --packages output: {text}"
     );
     assert!(
-        text.contains("dns.providers.cloudflare github.com/caddy-dns/cloudflare"),
-        "expected cloudflare DNS package in --packages output: {text}"
+        text.contains(
+            "dns.providers.cloudflare pingclair caddy_module=github.com/caddy-dns/cloudflare"
+        ),
+        "expected cloudflare DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
-        text.contains("http.handlers.reverse_proxy pingclair"),
+        text.contains("http.handlers.reverse_proxy pingclair\n"),
         "expected built-in module package in --packages output: {text}"
     );
 
@@ -44,24 +48,36 @@ fn cli_list_modules_packages_reads_registry_packages() {
     assert!(json.status.success());
     let records: serde_json::Value = serde_json::from_slice(&json.stdout).expect("parse JSON");
     let array = records.as_array().expect("JSON array");
-    let find_pkg = |name: &str| -> String {
+    let find_row = |name: &str| -> &serde_json::Value {
         array
             .iter()
             .find(|row| row["module_name"] == name)
-            .unwrap_or_else(|| panic!("missing `{name}` in list-modules --json"))["package_url"]
-            .as_str()
-            .expect("package_url string")
-            .to_string()
+            .unwrap_or_else(|| panic!("missing `{name}` in list-modules --json"))
     };
     assert_eq!(
-        find_pkg("pingclair.handlers.rate_limit"),
-        "github.com/mholt/caddy-ratelimit"
+        find_row("http.handlers.reverse_proxy")["package_url"],
+        "pingclair"
     );
-    assert_eq!(find_pkg("pingclair.layer4"), "github.com/mholt/caddy-l4");
-    assert_eq!(
-        find_pkg("dns.providers.cloudflare"),
-        "github.com/caddy-dns/cloudflare"
+    assert!(
+        find_row("http.handlers.reverse_proxy")
+            .get("caddy_module")
+            .is_none()
     );
+    for (name, caddy_pkg) in [
+        (
+            "pingclair.handlers.rate_limit",
+            "github.com/mholt/caddy-ratelimit",
+        ),
+        ("pingclair.layer4", "github.com/mholt/caddy-l4"),
+        (
+            "dns.providers.cloudflare",
+            "github.com/caddy-dns/cloudflare",
+        ),
+    ] {
+        let row = find_row(name);
+        assert_eq!(row["package_url"], "pingclair", "{row}");
+        assert_eq!(row["caddy_module"], caddy_pkg, "{row}");
+    }
 }
 
 #[test]

@@ -255,24 +255,23 @@ fn module_version() -> String {
     format!("v{}", env!("PINGCLAIR_VERSION"))
 }
 
-/// 📦 The package a module comes from, for `--packages`.
+/// 📦 The origin package a module comes from, for `package_url` and `--packages`.
 ///
-/// Built-in Pingclair modules belong to `"pingclair"`. Capabilities that
-/// answer a third-party Caddy module natively read their Caddy package path
-/// from [`pingclair_config::caddyfile::native_module_package`] so the CLI and
-/// the adapter's diagnostic table share one source of truth.
+/// Every module compiled into this binary belongs to `"pingclair"`. Native
+/// capabilities that answer a third-party Caddy module (`rate_limit`, `layer4`,
+/// `dns cloudflare`) read their corresponding Caddy package path from
+/// [`pingclair_config::caddyfile::native_module_package`] for the separate
+/// `caddy_module` field so provenance and compatibility are never conflated.
 const MODULE_PACKAGE: &str = "pingclair";
 
-fn module_package(id: &str) -> &'static str {
+fn caddy_module(id: &str) -> Option<&'static str> {
     let registry_key = match id {
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
         "pingclair.layer4" => Some("layer4"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
         _ => None,
     };
-    registry_key
-        .and_then(pingclair_config::caddyfile::native_module_package)
-        .unwrap_or(MODULE_PACKAGE)
+    registry_key.and_then(pingclair_config::caddyfile::native_module_package)
 }
 
 /// 🗄️ The store a command should work on.
@@ -530,29 +529,38 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 .collect();
             if json {
                 // 🧭 Caddy's own JSON shape, so a parser written for it reads
-                // this output too: an array of records, one per module.
+                // this output too: an array of records, one per module. Every
+                // built-in module keeps `package_url: "pingclair"`, while native
+                // answers to third-party Caddy packages also carry `caddy_module`.
                 let records: Vec<serde_json::Value> = ids
                     .iter()
                     .map(|id| {
-                        serde_json::json!({
-                            "module_name": id,
-                            "module_type": module_type(id),
-                            "version": module_version(),
-                            "package_url": module_package(id),
-                        })
+                        let mut record = serde_json::Map::new();
+                        record.insert("module_name".into(), serde_json::json!(id));
+                        record.insert("module_type".into(), serde_json::json!(module_type(id)));
+                        record.insert("version".into(), serde_json::json!(module_version()));
+                        record.insert("package_url".into(), serde_json::json!(MODULE_PACKAGE));
+                        if let Some(upstream) = caddy_module(id) {
+                            record.insert("caddy_module".into(), serde_json::json!(upstream));
+                        }
+                        serde_json::Value::Object(record)
                     })
                     .collect();
                 println!("{}", serde_json::Value::Array(records));
             } else {
                 for id in &ids {
-                    // 📏 One column more than the plain listing, which is the
-                    // shape Caddy's own flags produce.
+                    // 📏 One column more than the plain listing for provenance,
+                    // plus `caddy_module=<pkg>` when an entry maps to a third-party
+                    // Caddy package.
+                    let caddy_suffix = caddy_module(id)
+                        .map(|pkg| format!(" caddy_module={pkg}"))
+                        .unwrap_or_default();
                     match (versions, packages) {
                         (true, true) => {
-                            println!("{id} {} {}", module_version(), module_package(id));
+                            println!("{id} {} {MODULE_PACKAGE}{caddy_suffix}", module_version());
                         }
                         (true, false) => println!("{id} {}", module_version()),
-                        (false, true) => println!("{id} {}", module_package(id)),
+                        (false, true) => println!("{id} {MODULE_PACKAGE}{caddy_suffix}"),
                         (false, false) => println!("{id}"),
                     }
                 }
@@ -1392,41 +1400,41 @@ mod tests {
         );
     }
 
-    /// 📦 Every `Native` entry in the adapter's third-party module table is
-    /// advertised with its matching Caddy package path in `list-modules --packages`.
+    /// 📦 Every directly implemented `Native` entry in the adapter's
+    /// third-party module table is advertised under `caddy_module` in
+    /// `list-modules --packages` while `package_url` stays `pingclair`.
     #[test]
     fn every_native_plugin_in_registry_matches_list_modules_packages() {
         let ids = module_ids();
         for entry in pingclair_config::caddyfile::plugin_diagnostic_entries() {
-            if !matches!(
-                entry.module.status,
-                pingclair_config::caddyfile::ModuleStatus::Native(_)
-            ) {
+            if entry.support != pingclair_config::caddyfile::Support::Implemented
+                || !matches!(
+                    entry.module.status,
+                    pingclair_config::caddyfile::ModuleStatus::Native { .. }
+                )
+            {
                 continue;
             }
             assert!(
                 ids.iter()
-                    .any(|id| super::module_package(id) == entry.module.package),
-                "native plugin `{}` ({}) is missing from `list-modules --packages`",
+                    .any(|id| super::caddy_module(id) == Some(entry.module.package)),
+                "native plugin `{}` ({}) is missing `caddy_module` mapping in `list-modules`",
                 entry.name,
                 entry.module.package
             );
         }
         assert_eq!(
-            super::module_package("pingclair.handlers.rate_limit"),
-            "github.com/mholt/caddy-ratelimit"
+            super::caddy_module("pingclair.handlers.rate_limit"),
+            Some("github.com/mholt/caddy-ratelimit")
         );
         assert_eq!(
-            super::module_package("pingclair.layer4"),
-            "github.com/mholt/caddy-l4"
+            super::caddy_module("pingclair.layer4"),
+            Some("github.com/mholt/caddy-l4")
         );
         assert_eq!(
-            super::module_package("dns.providers.cloudflare"),
-            "github.com/caddy-dns/cloudflare"
+            super::caddy_module("dns.providers.cloudflare"),
+            Some("github.com/caddy-dns/cloudflare")
         );
-        assert_eq!(
-            super::module_package("http.handlers.reverse_proxy"),
-            "pingclair"
-        );
+        assert_eq!(super::caddy_module("http.handlers.reverse_proxy"), None);
     }
 }
