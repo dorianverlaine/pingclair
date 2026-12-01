@@ -11,8 +11,11 @@
 //! to systemd, and returned directly to synchronous control callers.
 
 use crate::control::ControlResponse;
-use crate::systemd::notify_systemd_status;
-use pingclair_proxy::server::ConfigApplyErrorKind;
+use crate::systemd::{
+    STATUS_RELOAD_FAILED_PREFIX, STATUS_RELOAD_IGNORED_MARKER, STATUS_RELOAD_REJECTED_PREFIX,
+    STATUS_RELOAD_REJECTED_RESTART_PREFIX, notify_systemd_status,
+};
+use pingclair_proxy::server::{ConfigApplyError, ConfigApplyErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -80,7 +83,7 @@ impl ReloadExecutor {
             // 📣 An operator who triggered the reload deserves to know it was
             // ignored rather than inferring it from a status line that never moves.
             notify_systemd_status(&format!(
-                "Serving ({trigger} reload ignored: the Admin API owns the configuration since it last changed it)"
+                "Serving ({trigger} {STATUS_RELOAD_IGNORED_MARKER} the Admin API owns the configuration since it last changed it)"
             ));
             return ControlResponse::Ignored {
                 reason: format!("{reason}; reload through the Admin API or restart the service"),
@@ -90,7 +93,9 @@ impl ReloadExecutor {
         if self.config_path.is_empty() {
             let reason = "startup has no configuration file";
             tracing::warn!("🚫 {trigger} reload unavailable: {reason}");
-            notify_systemd_status(&format!("Serving ({trigger} reload ignored: {reason})"));
+            notify_systemd_status(&format!(
+                "Serving ({trigger} {STATUS_RELOAD_IGNORED_MARKER} {reason})"
+            ));
             return ControlResponse::Ignored {
                 reason: reason.to_string(),
             };
@@ -136,41 +141,36 @@ impl ReloadExecutor {
                     }
                     Err(error) => {
                         let reload_duration = reload_start.elapsed();
-                        tracing::error!(
-                            kind = ?error.kind,
-                            "❌ Configuration reload rejected after {:?}: {}",
-                            reload_duration,
-                            error
+                        let kind = error.kind;
+                        let (response, status_line) = classify_apply_error_verdict(
+                            error,
+                            trigger,
+                            self.api_changed.load(Ordering::SeqCst),
                         );
-                        tracing::error!("   💡 Previous configuration remains active, unchanged");
-                        eprintln!("❌ Configuration reload rejected: {error}");
-                        eprintln!("   💡 Previous configuration remains active, unchanged");
-                        notify_systemd_status(&format!("Reload rejected: {error}"));
-                        match error.kind {
-                            ConfigApplyErrorKind::RestartRequired => ControlResponse::Rejected {
-                                restart_required: true,
-                                message: error.message,
-                            },
-                            ConfigApplyErrorKind::Invalid
-                            | ConfigApplyErrorKind::StaleAuthorization => {
-                                ControlResponse::Rejected {
-                                    restart_required: false,
-                                    message: error.message,
-                                }
+                        match &response {
+                            ControlResponse::Ignored { reason } => {
+                                tracing::warn!("🚫 {trigger} reload ignored: {reason}");
+                                eprintln!("🚫 Configuration reload ignored: {reason}");
                             }
-                            ConfigApplyErrorKind::Unavailable => {
-                                if self.api_changed.load(Ordering::SeqCst) {
-                                    ControlResponse::Ignored {
-                                        reason: error.message,
-                                    }
-                                } else {
-                                    ControlResponse::Rejected {
-                                        restart_required: false,
-                                        message: error.message,
-                                    }
-                                }
+                            ControlResponse::Rejected { message, .. } => {
+                                tracing::error!(
+                                    kind = ?kind,
+                                    "❌ Configuration reload rejected after {:?}: {}",
+                                    reload_duration,
+                                    message
+                                );
+                                tracing::error!(
+                                    "   💡 Previous configuration remains active, unchanged"
+                                );
+                                eprintln!("❌ Configuration reload rejected: {message}");
+                                eprintln!("   💡 Previous configuration remains active, unchanged");
+                            }
+                            ControlResponse::Applied { .. } | ControlResponse::Failed { .. } => {
+                                unreachable!("apply error classifies to Rejected or Ignored")
                             }
                         }
+                        notify_systemd_status(&status_line);
+                        response
                     }
                 }
             }
@@ -184,11 +184,51 @@ impl ReloadExecutor {
                 tracing::error!("   💡 Previous configuration remains active");
                 eprintln!("❌ Configuration reload failed: {e}");
                 eprintln!("   💡 Previous configuration remains active");
-                notify_systemd_status(&format!("Reload failed: {e}"));
+                notify_systemd_status(&format!("{STATUS_RELOAD_FAILED_PREFIX} {e}"));
                 ControlResponse::Failed {
                     message: e.to_string(),
                 }
             }
+        }
+    }
+}
+
+/// 🧭 Translates a publisher error into both the synchronous control response and
+/// the matching systemd `STATUS=` line so `restart_required` stays intact across
+/// `systemctl reload` + `systemctl show`.
+fn classify_apply_error_verdict(
+    error: ConfigApplyError,
+    trigger: &str,
+    api_changed: bool,
+) -> (ControlResponse, String) {
+    match error.kind {
+        ConfigApplyErrorKind::Unavailable if api_changed => {
+            let status = format!(
+                "Serving ({trigger} {STATUS_RELOAD_IGNORED_MARKER} {})",
+                error.message
+            );
+            let response = ControlResponse::Ignored {
+                reason: error.message,
+            };
+            (response, status)
+        }
+        ConfigApplyErrorKind::RestartRequired => {
+            let status = format!("{STATUS_RELOAD_REJECTED_RESTART_PREFIX} {}", error.message);
+            let response = ControlResponse::Rejected {
+                restart_required: true,
+                message: error.message,
+            };
+            (response, status)
+        }
+        ConfigApplyErrorKind::Invalid
+        | ConfigApplyErrorKind::StaleAuthorization
+        | ConfigApplyErrorKind::Unavailable => {
+            let status = format!("{STATUS_RELOAD_REJECTED_PREFIX} {}", error.message);
+            let response = ControlResponse::Rejected {
+                restart_required: false,
+                message: error.message,
+            };
+            (response, status)
         }
     }
 }
@@ -215,5 +255,141 @@ pub(crate) async fn listen_for_reload(signals: ReloadSignals, executor: Arc<Relo
                 let _ = executor.reload_from_disk("SIGUSR1").await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingclair_core::config::PingclairConfig;
+    use pingclair_proxy::server::ConfigPublisher;
+    use serde_json::Value;
+
+    struct StaticErrorPublisher {
+        kind: ConfigApplyErrorKind,
+        message: &'static str,
+    }
+
+    impl ConfigPublisher for StaticErrorPublisher {
+        fn publish_config(
+            &self,
+            _config: &PingclairConfig,
+            _expected_admin_revision: Option<u64>,
+            _document: Option<&Value>,
+        ) -> Result<usize, ConfigApplyError> {
+            Err(ConfigApplyError {
+                kind: self.kind,
+                message: self.message.to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn classify_apply_error_preserves_restart_required_in_systemd_status() {
+        let (restart_resp, restart_status) = classify_apply_error_verdict(
+            ConfigApplyError::restart_required("global options changed"),
+            "control socket",
+            false,
+        );
+        assert_eq!(
+            restart_resp,
+            ControlResponse::Rejected {
+                restart_required: true,
+                message: "global options changed".to_string(),
+            }
+        );
+        assert_eq!(
+            restart_status,
+            "Reload rejected (restart required): global options changed"
+        );
+
+        let (invalid_resp, invalid_status) = classify_apply_error_verdict(
+            ConfigApplyError::invalid("manual certificate cannot be parsed"),
+            "control socket",
+            false,
+        );
+        assert_eq!(
+            invalid_resp,
+            ControlResponse::Rejected {
+                restart_required: false,
+                message: "manual certificate cannot be parsed".to_string(),
+            }
+        );
+        assert_eq!(
+            invalid_status,
+            "Reload rejected: manual certificate cannot be parsed"
+        );
+        assert!(!invalid_status.starts_with(STATUS_RELOAD_REJECTED_RESTART_PREFIX));
+
+        let (stale_resp, stale_status) = classify_apply_error_verdict(
+            ConfigApplyError::stale_authorization("admin policy rotated"),
+            "control socket",
+            false,
+        );
+        assert_eq!(
+            stale_resp,
+            ControlResponse::Rejected {
+                restart_required: false,
+                message: "admin policy rotated".to_string(),
+            }
+        );
+        assert_eq!(stale_status, "Reload rejected: admin policy rotated");
+
+        let (unavail_resp, unavail_status) = classify_apply_error_verdict(
+            ConfigApplyError::unavailable("runtime publisher missing"),
+            "control socket",
+            false,
+        );
+        assert_eq!(
+            unavail_resp,
+            ControlResponse::Rejected {
+                restart_required: false,
+                message: "runtime publisher missing".to_string(),
+            }
+        );
+        assert_eq!(unavail_status, "Reload rejected: runtime publisher missing");
+
+        let (ignored_resp, ignored_status) = classify_apply_error_verdict(
+            ConfigApplyError::unavailable("Admin API owns configuration"),
+            "SIGUSR1",
+            true,
+        );
+        assert_eq!(
+            ignored_resp,
+            ControlResponse::Ignored {
+                reason: "Admin API owns configuration".to_string(),
+            }
+        );
+        assert!(ignored_status.contains(STATUS_RELOAD_IGNORED_MARKER));
+    }
+
+    #[tokio::test]
+    async fn reload_executor_returns_non_restart_rejection_when_publisher_reports_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("Pingclairfile");
+        std::fs::write(
+            &config_path,
+            "{\n admin off\n}\n:18080 {\n respond \"ok\"\n}\n",
+        )
+        .unwrap();
+
+        let executor = ReloadExecutor::new(
+            config_path.display().to_string(),
+            None,
+            Arc::new(StaticErrorPublisher {
+                kind: ConfigApplyErrorKind::Invalid,
+                message: "cannot read manual certificate",
+            }),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let verdict = executor.reload_from_disk("control socket").await;
+        assert_eq!(
+            verdict,
+            ControlResponse::Rejected {
+                restart_required: false,
+                message: "cannot read manual certificate".to_string(),
+            }
+        );
     }
 }

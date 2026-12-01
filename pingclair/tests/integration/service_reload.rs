@@ -52,6 +52,9 @@ impl ControlledServer {
             let admin_address = config_template
                 .contains("__PINGCLAIR_TEST_ADMIN_LISTEN__")
                 .then(|| reserve_loopback_listener(&mut reservations));
+            let tls_address = config_template
+                .contains("__PINGCLAIR_TEST_TLS_PORT__")
+                .then(|| reserve_loopback_listener(&mut reservations));
 
             let readiness_id = uuid::Uuid::new_v4();
             let readiness_path = format!("/__pingclair_test_ready_{readiness_id}");
@@ -64,6 +67,12 @@ impl ControlledServer {
                     &admin_address
                         .map(|addr| addr.to_string())
                         .unwrap_or_else(|| "127.0.0.1:2019".to_string()),
+                )
+                .replace(
+                    "__PINGCLAIR_TEST_TLS_PORT__",
+                    &tls_address
+                        .map(|addr| addr.port().to_string())
+                        .unwrap_or_else(|| "8443".to_string()),
                 )
                 .replace("__PINGCLAIR_TEST_READINESS_PATH__", &readiness_path)
                 .replace("__PINGCLAIR_TEST_READINESS_TOKEN__", &readiness_token);
@@ -311,7 +320,7 @@ async fn test_control_socket_reload_reports_outcome_and_updates_systemd_status()
                 && rej_stderr.contains("systemctl restart pingclair"),
             "attempt {attempt} must name global rejection & restart:\n{rej_stderr}"
         );
-        let rej_notify = server.recv_notify_until("Reload rejected:");
+        let rej_notify = server.recv_notify_until("Reload rejected (restart required):");
         assert!(
             rej_notify.contains("global options changed"),
             "{rej_notify}"
@@ -353,7 +362,7 @@ async fn test_control_socket_reload_reports_outcome_and_updates_systemd_status()
             && topo_stderr.contains("systemctl restart pingclair"),
         "{topo_stderr}"
     );
-    let _ = server.recv_notify_until("Reload rejected:");
+    let _ = server.recv_notify_until("Reload rejected (restart required):");
     assert_eq!(
         client
             .get(server.url("/"))
@@ -529,5 +538,84 @@ async fn test_control_socket_uses_runtime_directory_and_respects_admin_ownership
         String::from_utf8_lossy(&missing_out.stderr).contains("Cannot reach"),
         "{}",
         String::from_utf8_lossy(&missing_out.stderr)
+    );
+}
+
+/// 🚫 A fixable runtime rejection (`ConfigApplyErrorKind::Invalid`, such as a
+/// corrupted manual certificate file) exits non-zero and updates systemd status
+/// without telling operators to restart the service.
+#[tokio::test]
+async fn test_control_socket_invalid_manual_cert_omits_restart_required_status() {
+    let cert_dir = tempfile::tempdir().expect("cert tempdir");
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("self-signed cert");
+    let cert_path = cert_dir.path().join("site.crt");
+    let key_path = cert_dir.path().join("site.key");
+    std::fs::write(&cert_path, generated.cert.pem()).unwrap();
+    std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
+
+    let fixture = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "http-active"
+        }}
+
+        https://localhost:__PINGCLAIR_TEST_TLS_PORT__ {{
+            tls {cert} {key} {{
+                http3 off
+            }}
+            respond "https-active"
+        }}
+        "#,
+        cert = cert_path.display(),
+        key = key_path.display(),
+    );
+    let server = ControlledServer::start(&fixture, false).await;
+    let client = no_proxy_client();
+
+    let ready_msg = server.recv_notify_until("READY=1");
+    assert!(ready_msg.contains("STATUS=Serving"), "{ready_msg}");
+
+    // 🧨 Corrupt the manual certificate on disk so compilation succeeds while
+    // `publish_config` fails with `ConfigApplyErrorKind::Invalid`.
+    std::fs::write(&cert_path, "not a valid PEM certificate\n").unwrap();
+
+    let out = run_apply_reload(Some(&server.control_socket_path), None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "invalid cert reload must exit non-zero"
+    );
+    assert!(
+        stderr.contains("Configuration reload rejected:")
+            && stderr.contains("Previous configuration remains active, unchanged"),
+        "expected non-restart rejection details:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Restart required") && !stderr.contains("systemctl restart"),
+        "invalid cert rejection must not tell operators to restart:\n{stderr}"
+    );
+
+    let status_msg = server.recv_notify_until("STATUS=Reload rejected:");
+    assert!(
+        !status_msg.contains("restart required"),
+        "systemd STATUS must preserve restart_required=false: {status_msg}"
+    );
+    assert_eq!(
+        client
+            .get(server.url("/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "http-active"
     );
 }

@@ -9,6 +9,11 @@
 //! so `systemd`'s `ExecReload=` receives a real exit status on every Unix platform.
 
 use super::ServiceAction;
+#[cfg(any(target_os = "linux", test))]
+use crate::systemd::{
+    STATUS_RELOAD_FAILED_PREFIX, STATUS_RELOAD_IGNORED_MARKER, STATUS_RELOAD_REJECTED_PREFIX,
+    STATUS_RELOAD_REJECTED_RESTART_PREFIX,
+};
 
 /// 🛠️ Runs one `pingclair service …` action against the control socket or `systemctl`.
 pub(crate) fn manage_system_service(action: ServiceAction) -> anyhow::Result<()> {
@@ -169,15 +174,18 @@ fn parse_systemctl_show(output: &str) -> UnitProperties {
 
 #[cfg(any(target_os = "linux", test))]
 fn exec_reload_uses_sync_control(exec_reload: Option<&str>) -> bool {
-    exec_reload.is_some_and(|cmd| cmd.contains("apply-reload"))
+    exec_reload.is_some_and(|cmd| {
+        cmd.contains("apply-reload") && cmd.matches("path=").count() == 1 && !cmd.contains("kill")
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn status_is_reload_verdict(status_text: Option<&str>) -> bool {
     status_text.is_some_and(|text| {
-        text.starts_with("Reload rejected:")
-            || text.starts_with("Reload failed:")
-            || text.contains("reload ignored:")
+        text.starts_with(STATUS_RELOAD_REJECTED_RESTART_PREFIX)
+            || text.starts_with(STATUS_RELOAD_REJECTED_PREFIX)
+            || text.starts_with(STATUS_RELOAD_FAILED_PREFIX)
+            || text.contains(STATUS_RELOAD_IGNORED_MARKER)
     })
 }
 
@@ -190,7 +198,7 @@ fn classify_systemctl_reload_failure(
     if active_state == Some("active")
         && let Some(text) = status_text
     {
-        if text.starts_with("Reload rejected:") {
+        if text.starts_with(STATUS_RELOAD_REJECTED_RESTART_PREFIX) {
             return format!(
                 "❌ {text}\n\
                  💡 Previous configuration remains active, unchanged.\n\
@@ -198,7 +206,10 @@ fn classify_systemctl_reload_failure(
                  (or `sudo pc service restart`)"
             );
         }
-        if text.starts_with("Reload failed:") || text.contains("reload ignored:") {
+        if text.starts_with(STATUS_RELOAD_REJECTED_PREFIX)
+            || text.starts_with(STATUS_RELOAD_FAILED_PREFIX)
+            || text.contains(STATUS_RELOAD_IGNORED_MARKER)
+        {
             return format!(
                 "❌ {text}\n\
                  💡 Previous configuration remains active, unchanged."
@@ -232,25 +243,33 @@ mod tests {
     fn systemctl_show_parser_extracts_properties_with_equals_signs() {
         let raw = "\
 ActiveState=active
-StatusText=Reload rejected: global options changed; restart Pingclair
+StatusText=Reload rejected (restart required): global options changed; restart Pingclair
 ExecReload={ path=/usr/local/bin/pingclair ; argv[]=/usr/local/bin/pingclair service apply-reload ; ignore_errors=no ; }
 ";
         let props = parse_systemctl_show(raw);
         assert_eq!(props.active_state.as_deref(), Some("active"));
         assert_eq!(
             props.status_text.as_deref(),
-            Some("Reload rejected: global options changed; restart Pingclair")
+            Some("Reload rejected (restart required): global options changed; restart Pingclair")
         );
         assert!(exec_reload_uses_sync_control(props.exec_reload.as_deref()));
         assert!(!exec_reload_uses_sync_control(Some(
             "{ path=/bin/kill ; argv[]=/bin/kill -USR1 $MAINPID ; }"
+        )));
+        // 🚫 A unit carrying both `apply-reload` and a fallback `kill` command
+        // must still warn the operator.
+        assert!(!exec_reload_uses_sync_control(Some(
+            "{ path=/usr/local/bin/pingclair ; argv[]=/usr/local/bin/pingclair service apply-reload ; } { path=/usr/bin/kill ; argv[]=/usr/bin/kill -USR1 $MAINPID ; }"
         )));
     }
 
     #[test]
     fn systemctl_reload_failure_surfaces_rejection_and_restart_hint() {
         assert!(status_is_reload_verdict(Some(
-            "Reload rejected: global options changed"
+            "Reload rejected (restart required): global options changed"
+        )));
+        assert!(status_is_reload_verdict(Some(
+            "Reload rejected: invalid certificate file"
         )));
         assert!(status_is_reload_verdict(Some(
             "Reload failed: syntax error"
@@ -263,17 +282,39 @@ ExecReload={ path=/usr/local/bin/pingclair ; argv[]=/usr/local/bin/pingclair ser
         )));
         assert!(!status_is_reload_verdict(Some("Serving")));
 
-        let message = classify_systemctl_reload_failure(
+        let restart_message = classify_systemctl_reload_failure(
             Some("active"),
-            Some("Reload rejected: global options changed; restart Pingclair"),
+            Some("Reload rejected (restart required): global options changed; restart Pingclair"),
             "exit status: 1",
         );
-        assert!(message.contains("Reload rejected: global options changed"));
-        assert!(message.contains("systemctl restart pingclair"));
+        assert!(restart_message.contains("global options changed"));
+        assert!(restart_message.contains("Restart required"));
+        assert!(restart_message.contains("systemctl restart pingclair"));
+
+        let invalid_message = classify_systemctl_reload_failure(
+            Some("active"),
+            Some("Reload rejected: manual certificate PEM could not be parsed"),
+            "exit status: 1",
+        );
+        assert!(invalid_message.contains("manual certificate PEM could not be parsed"));
+        assert!(invalid_message.contains("Previous configuration remains active, unchanged"));
+        assert!(
+            !invalid_message.contains("Restart required")
+                && !invalid_message.contains("systemctl restart"),
+            "restart_required=false rejections must not tell operators to restart:\n{invalid_message}"
+        );
+
+        let failed_message = classify_systemctl_reload_failure(
+            Some("active"),
+            Some("Reload failed: syntax error"),
+            "exit status: 1",
+        );
+        assert!(failed_message.contains("Reload failed: syntax error"));
+        assert!(!failed_message.contains("Restart required"));
 
         let inactive = classify_systemctl_reload_failure(
             Some("inactive"),
-            Some("Reload rejected: stale"),
+            Some("Reload rejected (restart required): stale"),
             "exit status: 1",
         );
         assert!(inactive.contains("Failed to reload service"));

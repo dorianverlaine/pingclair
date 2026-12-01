@@ -174,6 +174,51 @@ class ServiceUnitTest(unittest.TestCase):
         )
         self.assertEqual(unit_errors(documented), [])
 
+    def test_duplicate_or_compound_exec_reload_is_refused(self):
+        # 🛡️ Appending an async command onto the canonical line, stacking a
+        # second ExecReload= directive, using `/usr/bin/kill`, adding whitespace
+        # around `=`, or commenting out the required line must all fail.
+        appended = self.CANONICAL.replace(
+            "ExecReload=/usr/local/bin/pingclair service apply-reload",
+            "ExecReload=/usr/local/bin/pingclair service apply-reload ExecReload=/usr/bin/kill -USR1 $MAINPID",
+        )
+        self.assertTrue(unit_errors(appended))
+
+        stacked_kill = (
+            self.CANONICAL
+            + "ExecReload=/usr/bin/kill -USR1 $MAINPID\n"
+        )
+        errors = unit_errors(stacked_kill)
+        self.assertTrue(any("exactly one" in error for error in errors), errors)
+        self.assertTrue(any("/usr/bin/kill" in error for error in errors), errors)
+
+        stacked_duplicate = (
+            self.CANONICAL
+            + "ExecReload=/usr/local/bin/pingclair service apply-reload\n"
+        )
+        errors = unit_errors(stacked_duplicate)
+        self.assertTrue(any("exactly one" in error for error in errors), errors)
+
+        usr_bin_kill = self.CANONICAL.replace(
+            "/usr/local/bin/pingclair service apply-reload",
+            "/usr/bin/kill -USR1 $MAINPID",
+        )
+        self.assertTrue(unit_errors(usr_bin_kill))
+
+        spaced_kill = self.CANONICAL.replace(
+            "ExecReload=/usr/local/bin/pingclair service apply-reload",
+            "ExecReload = /bin/kill -USR1 $MAINPID",
+        )
+        errors = unit_errors(spaced_kill)
+        self.assertTrue(any("ExecReload=/bin/kill" in error for error in errors), errors)
+
+        commented_out = self.CANONICAL.replace(
+            "ExecReload=/usr/local/bin/pingclair service apply-reload",
+            "# ExecReload=/usr/local/bin/pingclair service apply-reload",
+        )
+        errors = unit_errors(commented_out)
+        self.assertTrue(any("apply-reload" in error for error in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

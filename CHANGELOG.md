@@ -22,7 +22,8 @@ change) and keeps the previous configuration active (#349). The daemon now
 binds a `0600` Unix control socket inside systemd's `RuntimeDirectory`
 (`PINGCLAIR_CONTROL_SOCKET`), `ExecReload=` runs synchronous
 `pingclair service apply-reload` against that socket, and `pc service reload`
-prints the rejection reason and restart guidance directly when failed.
+prints the rejection reason directly (adding restart guidance only when a
+restart is required).
 
 ### 🌍 Internationalized domain names (IDN) across config, routing, TLS, and L4
 
