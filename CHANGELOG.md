@@ -14,6 +14,16 @@ fact.
 
 ## [Unreleased]
 
+### 🛠️ Synchronous service reload exits non-zero when rejected
+
+`systemctl reload pingclair` and `pc service reload` no longer exit `0` after
+the server rejects a reload (such as a global-option or listener-topology
+change) and keeps the previous configuration active (#349). The daemon now
+binds a `0600` Unix control socket inside systemd's `RuntimeDirectory`
+(`PINGCLAIR_CONTROL_SOCKET`), `ExecReload=` runs synchronous
+`pingclair service apply-reload` against that socket, and `pc service reload`
+prints the rejection reason and restart guidance directly when failed.
+
 ### 🌍 Internationalized domain names (IDN) across config, routing, TLS, and L4
 
 Configuration loading and validation now normalize valid Unicode domain names

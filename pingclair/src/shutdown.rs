@@ -272,6 +272,9 @@ pub(crate) async fn drain_then_exit(
 /// accident. The forced SIGQUIT exit deliberately does not: leaving
 /// immediately is the Caddy behavior it reproduces.
 pub(crate) fn shutdown_and_exit() -> ! {
+    // 🧹 Remove the control socket before draining logs, since `process::exit`
+    // skips stack destructors.
+    crate::control::cleanup_bound_socket();
     // 🚿 Access records first, because the warning below travels through the
     // tracing queue and would not survive the drain that follows it.
     if !pingclair_runtime::access_log::flush_all(Duration::from_millis(250)) {

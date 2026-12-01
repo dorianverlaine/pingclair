@@ -416,6 +416,13 @@ pub(crate) enum ServiceAction {
     Restart,
     /// Reload the service
     Reload,
+    /// Trigger a synchronous disk reload over the service control socket
+    #[command(name = "apply-reload")]
+    ApplyReload {
+        /// Path to the running instance's control socket
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+    },
     /// Show service status
     Status,
 }

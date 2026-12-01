@@ -92,7 +92,9 @@ class ServiceUnitTest(unittest.TestCase):
 
     CANONICAL = (
         "[Service]\n"
-        "ExecReload=/bin/kill -USR1 $MAINPID\n"
+        "RuntimeDirectory=pingclair\n"
+        "RuntimeDirectoryMode=0700\n"
+        "ExecReload=/usr/local/bin/pingclair service apply-reload\n"
         "Restart=on-failure\n"
         "RestartPreventExitStatus=1\n"
     )
@@ -115,10 +117,15 @@ class ServiceUnitTest(unittest.TestCase):
             [],
         )
 
-    def test_the_dropped_signal_is_refused(self):
-        wrong = self.CANONICAL.replace("kill -USR1", "kill -HUP")
-        errors = unit_errors(wrong)
-        self.assertTrue(any("kill -USR1" in error for error in errors))
+    def test_an_async_kill_reload_is_refused(self):
+        for signal_flag in ("kill -HUP", "kill -USR1"):
+            wrong = self.CANONICAL.replace(
+                "/usr/local/bin/pingclair service apply-reload",
+                f"/bin/{signal_flag} $MAINPID",
+            )
+            errors = unit_errors(wrong)
+            self.assertTrue(any("apply-reload" in error for error in errors), errors)
+            self.assertTrue(any("ExecReload=/bin/kill" in error for error in errors), errors)
 
     def test_a_drifting_restart_policy_is_refused(self):
         reduced = self.CANONICAL.replace(
@@ -126,7 +133,7 @@ class ServiceUnitTest(unittest.TestCase):
             "Restart=always\n",
         )
         errors = unit_parity_errors(reduced, self.install_script(self.CANONICAL))
-        self.assertTrue(any("line 3" in error for error in errors), errors)
+        self.assertTrue(any("line 5" in error for error in errors), errors)
 
     def test_a_missing_heredoc_is_refused(self):
         install = (

@@ -30,17 +30,25 @@ INSTALLER_PATH = ROOT / "scripts" / "install.sh"
 # the shell cannot expand anything into it.
 INSTALLER_UNIT_MARKER = "cat > /etc/systemd/system/pingclair.service <<'EOF'"
 INSTALLER_UNIT_TERMINATOR = "EOF"
-# 🔑 Lines the installed unit cannot get wrong. `ExecReload` shipped the signal
-# the server drops for months, and the restart policy is what decides whether a
-# rejected configuration leaves a failed unit or a five-second restart loop.
+# 🔑 Lines the installed unit cannot get wrong. `ExecReload` must use the
+# synchronous control client rather than async `kill`, and the restart policy
+# decides whether a rejected configuration leaves a failed unit or a restart loop.
 REQUIRED_UNIT_LINES = (
-    "ExecReload=/bin/kill -USR1 $MAINPID",
+    "RuntimeDirectory=pingclair",
+    "RuntimeDirectoryMode=0700",
+    "ExecReload=/usr/local/bin/pingclair service apply-reload",
     "Restart=on-failure",
     "RestartPreventExitStatus=1",
 )
 # 🚫 Directives the installed unit must not carry, each with the failure it
 # caused or would cause.
 FORBIDDEN_UNIT_LINE_PREFIXES = {
+    # 🚫 Async `kill` (`-HUP` or `-USR1`) exits 0 before the server compiles or
+    # validates the reloaded file, so `systemctl reload` hides rejections (#349).
+    "ExecReload=/bin/kill": (
+        "async `kill` exits 0 before the server accepts or rejects the reloaded "
+        "configuration (#349)"
+    ),
     # 🚫 `ExecStartPre` looks like the safe place to check a configuration, and
     # it is the trap: systemd applies `RestartPreventExitStatus=` to the main
     # process, not to a failing pre-command, so a configuration the compiler
