@@ -31,6 +31,13 @@ providers (Cloudflare included).
 | `propagation_delay <duration>` | Flat wait before the first check. | 0s |
 | `propagation_timeout <duration>` | How long to keep checking. | 120s |
 
+📌 Each provider takes exactly the arguments in the table. A configuration that
+names one with a credential missing, an extra word after it, or a blank
+credential is refused when the document is loaded — by `pingclair validate`, by
+the Admin `/load` endpoint, and at startup — rather than at the first
+certificate order, minutes into a process that has already restarted. A blank
+`dns_zone` and a zero `dns_request_timeout` are refused at the same point.
+
 The provider can be named once globally and reused by every automatic site:
 
 ```pingclair
@@ -172,6 +179,12 @@ no remark was written by somebody else and is never touched.
 | `Throttling.User` | The account is calling the API too often. | Wait; renewal is sequential, so this usually means another tool shares the AccessKey. |
 | `InvalidRecordId.NotFound` during cleanup | Somebody deleted the record first. | Nothing: cleanup treats it as already done. |
 
+📌 Only `InvalidRecordId.NotFound` and `DomainNotExists` mean "the record is
+already gone". A credential failure such as `InvalidAccessKeyId.NotFound` also
+contains `NotFound`, and it is reported as a failed cleanup instead: the handle
+is kept, so the record that is still published can be removed once the
+credential works again.
+
 The provider never prints the AccessKey, the secret, or the signed query string.
 Error messages name the endpoint with the query removed, and the credential
 type's `Debug` prints only `<redacted>`.
@@ -271,6 +284,13 @@ seconds. Two behaviours follow, and both are handled:
 | `RequestLimitExceeded` | The API rate limit was reached. | Wait; renewal is sequential, so this usually means another tool shares the key. |
 | `InvalidParameter.RecordIdNotExist` during cleanup | Somebody deleted the record first. | Nothing: cleanup treats it as already done. |
 
+📌 Only `InvalidParameter.RecordIdNotExist` and
+`ResourceNotFound.NoDataOfRecord` mean "the record is already gone". A
+credential failure such as `AuthFailure.SecretIdNotFound` also contains
+`NotFound`, and it is reported as a failed cleanup instead: the handle is kept,
+so the record that is still published can be removed once the credential works
+again.
+
 ## 🔐 Security notes
 
 - The credentials belong in `dns <provider> <id> <secret>`, which Pingclair
@@ -280,8 +300,8 @@ seconds. Two behaviours follow, and both are handled:
 - Both providers wrap each credential in a type whose `Debug` prints
   `<redacted>`, so a later `#[derive(Debug)]` on a containing struct cannot
   leak it into a panic message.
-- An empty or whitespace-only credential is refused when the provider is
-  built, not when the first certificate is ordered.
+- An empty or whitespace-only credential is refused when the configuration is
+  loaded, not when the first certificate is ordered.
 - The provider creates only TXT records, deletes only records carrying its own
   `pingclair-acme:<digest>` remark, and reuses a record only when the remark and
   the value both match.
