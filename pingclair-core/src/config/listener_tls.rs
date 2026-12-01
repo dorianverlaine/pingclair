@@ -96,6 +96,32 @@ pub fn is_valid_public_issuance_name(name: &str) -> bool {
     label_count >= 2 && !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 🌐 Whether `name` is a catch-all routing label (`_`, `*`, or `:port`) that
+/// does not name a certificate subject on its own.
+pub fn is_catch_all_site_name(name: &str) -> bool {
+    matches!(name, "_" | "*") || name.starts_with(':')
+}
+
+/// 🌐 Checks every address of an automatic-public-TLS site: every non-catch-all
+/// subject must be a valid public DNS name, and at least one concrete subject
+/// must be present.
+///
+/// Returns `Err(Some(invalid_name))` for the first non-catch-all name that does
+/// not qualify, or `Err(None)` when no concrete subject exists at all.
+pub fn validate_public_issuance_names(names: &[String]) -> Result<(), Option<&str>> {
+    let mut valid_count = 0usize;
+    for name in names {
+        if is_catch_all_site_name(name) {
+            continue;
+        }
+        if !is_valid_public_issuance_name(name) {
+            return Err(Some(name.as_str()));
+        }
+        valid_count += 1;
+    }
+    if valid_count == 0 { Err(None) } else { Ok(()) }
+}
+
 impl ServerConfig {
     /// 🏠 Every name this site answers to: `names` when populated, or `name`
     /// as a one-element fallback when `names` is empty.
@@ -236,5 +262,36 @@ mod tests {
                 "{invalid} should be rejected"
             );
         }
+    }
+
+    /// 🎭 Every non-catch-all name on a site must qualify: one valid name must
+    /// not hide an invalid sibling subject, while explicit catch-alls (`_`,
+    /// `*`, `:port`) stay exempt when paired with a valid concrete subject.
+    #[test]
+    fn public_issuance_names_refuses_mixed_valid_and_invalid_subjects() {
+        assert_eq!(
+            validate_public_issuance_names(&["example.com".into(), "www.example.com".into()]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_public_issuance_names(&["example.com".into(), "_".into(), ":443".into()]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_public_issuance_names(&["example.com".into(), "example.com..".into()]),
+            Err(Some("example.com.."))
+        );
+        assert_eq!(
+            validate_public_issuance_names(&["example.com".into(), "localhost".into()]),
+            Err(Some("localhost"))
+        );
+        assert_eq!(
+            validate_public_issuance_names(&["example.com".into(), "".into()]),
+            Err(Some(""))
+        );
+        assert_eq!(
+            validate_public_issuance_names(&["_".into(), ":443".into()]),
+            Err(None)
+        );
     }
 }

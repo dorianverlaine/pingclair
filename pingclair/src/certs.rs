@@ -485,17 +485,19 @@ pub(crate) fn validate_tls_certificate_sources(
                      `auto_https off` or configure `tls internal` or `tls <cert> <key>`"
                 );
             }
-            let has_valid_auto = site_names(server)
-                .iter()
-                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name));
-            if has_valid_auto {
-                continue;
+            match pingclair_core::config::validate_public_issuance_names(site_names(server)) {
+                Ok(()) => continue,
+                Err(Some(invalid)) => anyhow::bail!(
+                    "site `{label}` enables automatic public TLS, but subject `{invalid}` is not \
+                     a valid public DNS hostname; provide public domain names or configure \
+                     `tls internal` / a manual certificate"
+                ),
+                Err(None) => anyhow::bail!(
+                    "site `{label}` enables automatic public TLS but has no valid public DNS \
+                     hostname to issue a certificate for; provide a public domain name or \
+                     configure `tls internal` / a manual certificate"
+                ),
             }
-            anyhow::bail!(
-                "site `{label}` enables automatic public TLS but has no valid public DNS hostname \
-                 to issue a certificate for; provide a public domain name or configure \
-                 `tls internal` / a manual certificate"
-            );
         }
         anyhow::bail!(
             "site `{label}` terminates TLS on {} without a certificate source \
@@ -1020,6 +1022,24 @@ mod tests {
                 "`{bad}` must be refused"
             );
         }
+
+        // 🎭 A valid primary name must not mask an invalid sibling subject.
+        let mixed_json: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "names": ["example.com", "localhost"],
+                    "listen": [":443"],
+                    "tls": { "auto": true }
+                }]
+            }))
+            .expect("json parses");
+        let mixed_err = validate_tls_certificate_sources(&mixed_json)
+            .expect_err("mixed valid + invalid subjects must be refused");
+        assert!(
+            mixed_err.to_string().contains("localhost"),
+            "refusal must name the invalid sibling: {mixed_err}"
+        );
 
         let dns_site = pingclair_config::compile(
             "app.example.test {\n tls {\n dns cloudflare token\n }\n respond \"ok\"\n}\n",

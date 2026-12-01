@@ -1681,25 +1681,29 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         }
 
         // 🌐 Automatic public certificate issuance requires at least one
-        // public multi-label DNS hostname or `*.suffix` wildcard; port-only
-        // sites, IP literals, `localhost`, and malformed names cannot be
-        // ordered through ACME `Identifier::Dns`.
+        // public multi-label DNS hostname or `*.suffix` wildcard, and every
+        // non-catch-all subject on the site must qualify so no configured host
+        // goes without a certificate.
         if tls.auto
             && !tls.internal
             && tls.cert.is_none()
-            && !server
-                .site_names()
-                .iter()
-                .any(|name| pingclair_core::config::is_valid_public_issuance_name(name))
+            && let Err(problem) =
+                pingclair_core::config::validate_public_issuance_names(server.site_names())
         {
-            return Err(CompileError::InvalidServer {
-                message: format!(
-                    "site `{}` asks for automatic public TLS but has no valid public DNS hostname \
-                     to issue a certificate for; provide a public domain name or configure \
-                     `tls internal` / a manual certificate",
-                    server.name.as_deref().unwrap_or("_")
+            let site = server.name.as_deref().unwrap_or("_");
+            let message = match problem {
+                Some(invalid) => format!(
+                    "site `{site}` asks for automatic public TLS, but subject `{invalid}` is \
+                     not a valid public DNS hostname; provide public domain names or configure \
+                     `tls internal` / a manual certificate"
                 ),
-            });
+                None => format!(
+                    "site `{site}` asks for automatic public TLS but has no valid public DNS \
+                     hostname to issue a certificate for; provide a public domain name or \
+                     configure `tls internal` / a manual certificate"
+                ),
+            };
+            return Err(CompileError::InvalidServer { message });
         }
 
         if !tls.internal {

@@ -987,6 +987,31 @@ mod dns_challenge_tests {
                 "`{invalid_name}` refusal must mention hostname: {error}"
             );
         }
+
+        // 🎭 A valid primary hostname must not mask an invalid sibling name on
+        // the same site block or JSON `names` array.
+        let mixed_dsl = crate::compile("example.com, example.com.. {\n respond \"ok\"\n}\n")
+            .expect_err("mixed valid + invalid DSL site names must be refused");
+        assert!(
+            mixed_dsl.to_string().contains("example.com."),
+            "refusal must name the invalid sibling: {mixed_dsl}"
+        );
+
+        let mixed_json: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "names": ["example.com", "localhost"],
+                    "tls": { "auto": true }
+                }]
+            }))
+            .expect("json parses");
+        let mixed_json_err = crate::compiler::validate_config(&mixed_json)
+            .expect_err("mixed valid + invalid JSON site names must be refused");
+        assert!(
+            mixed_json_err.to_string().contains("localhost"),
+            "refusal must name the invalid sibling: {mixed_json_err}"
+        );
     }
 
     /// 🧭 JSON documents with `dns_challenge` and omitted `auto` normalize to

@@ -241,6 +241,18 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
     )
     .expect("write auto-off-dns Pingclairfile");
 
+    let mixed_invalid_dsl = dir.path().join("mixed-invalid.Pingclairfile");
+    std::fs::write(
+        &mixed_invalid_dsl,
+        format!(
+            "{{\n    admin off\n    http_port {}\n    https_port {}\n}}\n\
+             example.com, example.com.. {{\n    respond \"ok\"\n}}\n",
+            super::free_port(),
+            super::free_port(),
+        ),
+    )
+    .expect("write mixed-invalid Pingclairfile");
+
     let json_path = dir.path().join("config.json");
     std::fs::write(
         &json_path,
@@ -262,6 +274,7 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
     let cases = [
         ("no_issuer_dsl", &no_issuer_dsl, "certificate source"),
         ("auto_off_dns_dsl", &auto_off_dns_dsl, "auto_https off"),
+        ("mixed_invalid_dsl", &mixed_invalid_dsl, "example.com."),
         ("no_issuer_json", &json_path, "certificate source"),
     ];
     for (label, path, expected_phrase) in cases {
@@ -334,6 +347,7 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             "certless_tls",
             None,
             "app.example.test",
+            vec!["app.example.test"],
             serde_json::json!({}),
             "certificate source",
         ),
@@ -341,6 +355,7 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             "auto_https_off_with_dns",
             Some("off"),
             "app.example.test",
+            vec!["app.example.test"],
             serde_json::json!({
                 "dns_challenge": {
                     "provider": { "name": "cloudflare", "arguments": ["dummy"] }
@@ -352,6 +367,7 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             "ip_literal_auto",
             None,
             "127.0.0.1",
+            vec!["127.0.0.1"],
             serde_json::json!({ "auto": true }),
             "hostname",
         ),
@@ -359,6 +375,7 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             "trailing_double_dot_auto",
             None,
             "example.com..",
+            vec!["example.com.."],
             serde_json::json!({ "auto": true }),
             "hostname",
         ),
@@ -366,19 +383,28 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             "space_hostname_auto",
             None,
             "not a hostname",
+            vec!["not a hostname"],
             serde_json::json!({ "auto": true }),
             "hostname",
         ),
+        (
+            "mixed_valid_and_localhost_auto",
+            None,
+            "example.com",
+            vec!["example.com", "localhost"],
+            serde_json::json!({ "auto": true }),
+            "localhost",
+        ),
     ];
 
-    for (label, auto_https_mode, name, tls, expected_phrase) in proposals {
+    for (label, auto_https_mode, name, names, tls, expected_phrase) in proposals {
         let mut document = base_doc.clone();
         if let Some(mode) = auto_https_mode {
             document["global"]["auto_https"] = serde_json::json!(mode);
         }
         document["servers"] = serde_json::json!([{
             "name": name,
-            "names": [name],
+            "names": names,
             "listen": [listen_addr],
             "tls": tls,
             "routes": [{
