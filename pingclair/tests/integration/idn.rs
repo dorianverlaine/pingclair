@@ -90,7 +90,7 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
             default_sni 例子.测试
         }
 
-        https://例子.测试:__PINGCLAIR_TEST_PORT__ {
+        https://例子.测试.:__PINGCLAIR_TEST_PORT__ {
             tls internal
 
             @readiness path __PINGCLAIR_TEST_READINESS_PATH__
@@ -109,6 +109,11 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
         https://실례.테스트:__PINGCLAIR_TEST_PORT__ {
             tls internal
             respond "ko-ok"
+        }
+
+        https://例子:__PINGCLAIR_TEST_PORT__, https://실례:__PINGCLAIR_TEST_PORT__ {
+            tls internal
+            respond "single-label-multi-ok"
         }
     "#;
 
@@ -133,7 +138,9 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
             address,
             "xn--9n2bp8q.xn--9t4b11yi5a",
         ));
-        (zh, jp, ko)
+        let single_zh = leaf_dns_sans(&presented_server_certificate(address, "xn--fsqu00a"));
+        let single_ko = leaf_dns_sans(&presented_server_certificate(address, "xn--9n2bp8q"));
+        (zh, jp, ko, single_zh, single_ko)
     })
     .await
     .expect("cert inspection task");
@@ -156,6 +163,16 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
         "missing Korean A-label SAN: {:?}",
         checks.2
     );
+    assert!(
+        checks.3.iter().any(|san| san == "xn--fsqu00a"),
+        "missing single-label Chinese A-label SAN: {:?}",
+        checks.3
+    );
+    assert!(
+        checks.4.iter().any(|san| san == "xn--9n2bp8q"),
+        "missing single-label Korean A-label SAN: {:?}",
+        checks.4
+    );
 
     let root_path = server
         ._temp_dir
@@ -173,6 +190,8 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
             .resolve("xn--fsqu00a.xn--0zwm56d", address)
             .resolve("sub.xn--r8jz45g.xn--zckzah", address)
             .resolve("xn--9n2bp8q.xn--9t4b11yi5a", address)
+            .resolve("xn--fsqu00a", address)
+            .resolve("xn--9n2bp8q", address)
             .build()
             .unwrap();
 
@@ -180,6 +199,8 @@ async fn idn_sites_serve_internal_certs_and_route_over_h1_and_h2() {
             ("xn--fsqu00a.xn--0zwm56d", "zh-ok"),
             ("sub.xn--r8jz45g.xn--zckzah", "jp-wild-ok"),
             ("xn--9n2bp8q.xn--9t4b11yi5a", "ko-ok"),
+            ("xn--fsqu00a", "single-label-multi-ok"),
+            ("xn--9n2bp8q", "single-label-multi-ok"),
         ] {
             let url = format!("https://{host}:{}/", address.port());
             let resp = client.get(&url).send().await.unwrap();
@@ -262,6 +283,11 @@ async fn json_admin_load_and_cli_normalize_unicode_and_reject_invalid_idna() {
             "bad_access_control_referer",
             "example.test {\n tls internal\n access_control {\n deny_referer 例子..测试\n }\n respond \"ok\"\n}\n",
             "例子..测试",
+        ),
+        (
+            "bad_cors_bare_host",
+            "example.test {\n tls internal\n cors 例子.测试\n respond \"ok\"\n}\n",
+            "例子.测试",
         ),
         (
             "bad_cors_origin",
@@ -515,7 +541,7 @@ async fn idn_access_control_cors_admin_and_local_tls_end_to_end() {
             }}
 
             http://127.0.0.1:{http_port} {{
-                cors https://例子.测试
+                cors https://例子.测试:443
                 access_control {{
                     deny_referer 坏.例子.测试
                 }}

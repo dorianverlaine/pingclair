@@ -773,6 +773,8 @@ mod tests {
         for bad_surface in [
             "example.test {\n access_control {\n deny_referer 例子..测试\n }\n respond \"ok\"\n}\n",
             "example.test {\n access_control {\n allow_referer xn--!\n }\n respond \"ok\"\n}\n",
+            "example.test {\n cors 例子.测试\n respond \"ok\"\n}\n",
+            "example.test {\n cors app.example.com\n respond \"ok\"\n}\n",
             "example.test {\n cors https://xn--!\n respond \"ok\"\n}\n",
             "example.test {\n cors https://例子..测试\n respond \"ok\"\n}\n",
             "{\n admin :2019 {\n origins https://xn--!\n }\n}\nexample.test {\n respond \"ok\"\n}\n",
@@ -809,16 +811,21 @@ mod tests {
             respond "local-options"
         }
 
-        例子.测试 {
+        例子.测试. {
             tls internal
             access_control {
                 allow_referer *.例子.测试
                 deny_referer 坏.例子.测试
             }
-            cors https://例子.测试
+            cors https://例子.测试:443
             reverse_proxy {
                 dynamic a 后端.例子.测试 8080
             }
+        }
+
+        例子, 실례 {
+            tls internal
+            respond "single-label-idn"
         }
 
         例え.テスト {
@@ -896,7 +903,11 @@ mod tests {
             "expected normalized dynamic A host in {handlers:?}"
         );
 
-        let health_site = &compiled.servers[3];
+        let single_label_site = &compiled.servers[3];
+        assert_eq!(single_label_site.name.as_deref(), Some("xn--fsqu00a"));
+        assert_eq!(single_label_site.names, vec!["xn--fsqu00a", "xn--9n2bp8q"]);
+
+        let health_site = &compiled.servers[4];
         let HandlerConfig::ReverseProxy(proxy) = &health_site.routes[0].handler else {
             panic!("expected ReverseProxy");
         };

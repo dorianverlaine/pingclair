@@ -185,7 +185,10 @@ async fn h3_routes_and_verifies_certificates_for_unicode_sites_and_host_matchers
 
         https://例子.测试 {{
             tls internal
-            cors https://例子.测试
+            cors https://例子.测试:443
+            access_control {{
+                deny_referer 坏.例子.测试
+            }}
             @sub host 子.例子.测试 例子.测试
             handle @sub {{
                 respond "zh-matched"
@@ -259,14 +262,33 @@ async fn h3_routes_and_verifies_certificates_for_unicode_sites_and_host_matchers
     });
 
     // 1. Exact Unicode site queried by its xn-- SNI and :authority verifies the matching SAN cert,
-    //    triggers the normalized `host` matcher, and reflects the normalized CORS origin.
+    //    enforces `access_control` `deny_referer` (403 on punycode Referer), triggers the normalized
+    //    `host` matcher, and reflects the normalized CORS origin (with `:443` stripped).
+    let zh_blocked = verified_h3_request(
+        address,
+        &authority,
+        "xn--fsqu00a.xn--0zwm56d",
+        "xn--fsqu00a.xn--0zwm56d",
+        "/",
+        &[("referer", "https://xn--7es.xn--fsqu00a.xn--0zwm56d/")],
+    )
+    .await
+    .expect("H3 request returns 403 for denied Unicode referer");
+    assert_eq!(
+        zh_blocked.status, 403,
+        "H3 must enforce Unicode deny_referer"
+    );
+
     let zh = verified_h3_request(
         address,
         &authority,
         "xn--fsqu00a.xn--0zwm56d",
         "xn--fsqu00a.xn--0zwm56d",
         "/",
-        &[("origin", "https://xn--fsqu00a.xn--0zwm56d")],
+        &[
+            ("referer", "https://good.xn--fsqu00a.xn--0zwm56d/"),
+            ("origin", "https://xn--fsqu00a.xn--0zwm56d"),
+        ],
     )
     .await
     .expect("exact Unicode H3 site answers with verified A-label cert");

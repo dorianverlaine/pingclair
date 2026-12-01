@@ -3547,9 +3547,13 @@ async fn plan_h3_handler_with_connector(
                 }))
             }
         }
-        HandlerConfig::AccessControl(_)
-        | HandlerConfig::RateLimit { .. }
-        | HandlerConfig::HandleErrors { .. } => Ok(H3Plan::Continue),
+        HandlerConfig::AccessControl(_) | HandlerConfig::RateLimit { .. } => {
+            // 🛡️🚦 Hoisted into `ProxyState` and enforced in `handle_request_inner`
+            // via `allows_access` / `charge_rate_limits` before handler dispatch,
+            // matching `server.rs` (`request_filter`).
+            Ok(H3Plan::Continue)
+        }
+        HandlerConfig::HandleErrors { .. } => Ok(H3Plan::Continue),
         HandlerConfig::Respond {
             status,
             body,

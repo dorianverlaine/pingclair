@@ -64,11 +64,7 @@ pub(super) fn adapt_server(
     let mut names = vec![strip_comma(&d.name)];
     for arg in &d.args {
         let candidate = strip_comma(arg);
-        if candidate.starts_with(':')
-            || candidate.contains(':')
-            || candidate.contains(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
-            || is_local_https_default(&candidate)
-        {
+        if !candidate.is_empty() {
             names.push(candidate);
         }
     }

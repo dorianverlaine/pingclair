@@ -241,8 +241,22 @@ pub fn normalize_host_or_hostport(authority: &str) -> Result<String, InvalidDoma
     normalize_domain_host(trimmed)
 }
 
+fn strip_default_origin_port(scheme: &str, authority: &str) -> String {
+    let normalized = match (
+        scheme,
+        authority.strip_suffix(":80"),
+        authority.strip_suffix(":443"),
+    ) {
+        ("http://", Some(host), _) => host,
+        ("https://", _, Some(host)) => host,
+        _ => authority,
+    };
+    format!("{scheme}{normalized}")
+}
+
 fn normalize_origin_internal(
     raw: &str,
+    require_scheme: bool,
     allow_trailing_slash: bool,
 ) -> Result<String, InvalidDomainName> {
     let trimmed = raw.trim();
@@ -263,6 +277,11 @@ fn normalize_origin_internal(
         return Err(InvalidDomainName::new(
             raw,
             "only http:// and https:// origin schemes are supported",
+        ));
+    } else if require_scheme {
+        return Err(InvalidDomainName::new(
+            raw,
+            "origin must include an http:// or https:// scheme",
         ));
     } else {
         ("", trimmed)
@@ -285,20 +304,25 @@ fn normalize_origin_internal(
         ));
     }
     let normalized_authority = normalize_host_or_hostport(authority)?;
-    Ok(format!("{scheme}{normalized_authority}"))
+    Ok(strip_default_origin_port(scheme, &normalized_authority))
 }
 
-/// 🌐 Normalizes one CORS `allowed_origins` entry (`*`, `http(s)://host[:port]`, or `host[:port]`).
+/// 🌐 Normalizes one CORS `allowed_origins` entry (`*`, `null`, or `http(s)://host[:port]`),
+/// stripping explicit default ports (`:80` / `:443`) so it matches browser `Origin` headers.
 pub fn normalize_cors_origin(raw: &str) -> Result<String, InvalidDomainName> {
-    if raw.trim() == "*" {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
         return Ok("*".to_string());
     }
-    normalize_origin_internal(raw, false)
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Ok("null".to_string());
+    }
+    normalize_origin_internal(trimmed, true, false)
 }
 
 /// 🛡️ Normalizes one Admin API `origins` entry (`http(s)://host[:port][/]` or `host[:port]`).
 pub fn normalize_admin_origin(raw: &str) -> Result<String, InvalidDomainName> {
-    normalize_origin_internal(raw, true)
+    normalize_origin_internal(raw, false, true)
 }
 
 fn is_valid_ascii_dns_host(host: &str, allow_underscores: bool) -> bool {
@@ -452,10 +476,22 @@ mod tests {
         assert!(normalize_host_or_hostport("例子.测试:99999").is_err());
 
         assert_eq!(normalize_cors_origin("*").unwrap(), "*");
+        assert_eq!(normalize_cors_origin("null").unwrap(), "null");
+        assert_eq!(normalize_cors_origin("NULL").unwrap(), "null");
         assert_eq!(
             normalize_cors_origin("HTTPS://例子.测试:8443").unwrap(),
             "https://xn--fsqu00a.xn--0zwm56d:8443"
         );
+        assert_eq!(
+            normalize_cors_origin("https://例子.测试:443").unwrap(),
+            "https://xn--fsqu00a.xn--0zwm56d"
+        );
+        assert_eq!(
+            normalize_cors_origin("http://例子.测试:80").unwrap(),
+            "http://xn--fsqu00a.xn--0zwm56d"
+        );
+        assert!(normalize_cors_origin("例子.测试").is_err());
+        assert!(normalize_cors_origin("app.example.com").is_err());
         assert!(normalize_cors_origin("https://xn--!").is_err());
         assert!(normalize_cors_origin("https://例子.测试/path").is_err());
         assert!(normalize_cors_origin("ftp://例子.测试").is_err());
@@ -463,6 +499,10 @@ mod tests {
         assert_eq!(
             normalize_admin_origin("http://例子.测试:2019/").unwrap(),
             "http://xn--fsqu00a.xn--0zwm56d:2019"
+        );
+        assert_eq!(
+            normalize_admin_origin("https://例子.测试:443").unwrap(),
+            "https://xn--fsqu00a.xn--0zwm56d"
         );
         assert_eq!(
             normalize_admin_origin("例子.测试:2019").unwrap(),
