@@ -1392,7 +1392,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         if name != "cloudflare" {
             return Err(CompileError::InvalidServer {
                 message: format!(
-                    "DNS provider `{name}` is not implemented; this build ships `cloudflare` only"
+                    "DNS provider `{name}` is not implemented yet (tracked in #357); this build ships `cloudflare` only"
                 ),
             });
         }

@@ -56,6 +56,10 @@ mod cli_args;
 #[path = "integration/cli_empty.rs"]
 mod cli_empty;
 
+// 🧩 Third-party Caddy module diagnostics, `adapt --report`, and `list-modules --packages` (#356).
+#[path = "integration/plugin_diagnostics.rs"]
+mod plugin_diagnostics;
+
 #[path = "integration/markdown_negotiation.rs"]
 mod markdown_negotiation;
 

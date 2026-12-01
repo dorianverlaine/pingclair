@@ -530,6 +530,12 @@ pub(super) fn adapt_server(
                     }
                 }
                 _ => {
+                    // 🧩 Check third-party module directives (and misplaced native
+                    // global modules like `layer4`) before site-block or matcher
+                    // heuristics so arguments or blocks never mislead the caller.
+                    if let Some(error) = super::plugin_or_misplaced_native_error(&sub_d.name) {
+                        return Err(error);
+                    }
                     // 🏠 A name nobody registered, carrying a block, inside the
                     // braceless shorthand: that is a second site written after
                     // a first one that forgot its braces. The shorthand runs to

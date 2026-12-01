@@ -52,6 +52,7 @@ mod options;
 mod order;
 mod ranges;
 pub mod registry;
+pub mod report;
 mod retry_expr;
 mod reverse_proxy;
 mod root;
@@ -99,6 +100,16 @@ pub enum AdapterError {
     #[error("Caddy-compatible directive '{0}' is not supported by Pingclair yet: {1}")]
     UnsupportedFeature(String, String),
 
+    /// 🧩 A directive, global option, or matcher provided by a third-party
+    /// Caddy module. Reporting it as `UnknownDirective` would blame the
+    /// operator for a spelling that is valid in a custom Caddy build.
+    #[error("{}", plugin_directive_message(.directive, .package, .status))]
+    PluginDirective {
+        directive: String,
+        package: &'static str,
+        status: registry::ModuleStatus,
+    },
+
     #[error("{}", argument_count_message(.0, *.1, *.2))]
     ArgumentCount(String, usize, usize),
 
@@ -138,6 +149,66 @@ fn argument_count_message(directive: &str, expected: usize, got: usize) -> Strin
         "arguments"
     };
     format!("Directive '{directive}' expects {expected} {noun}, got {got}")
+}
+
+/// 🧩 Renders a third-party Caddy module diagnostic naming the Go package and
+/// Pingclair's concrete answer.
+fn plugin_directive_message(
+    directive: &str,
+    package: &str,
+    status: &registry::ModuleStatus,
+) -> String {
+    let answer = match status {
+        registry::ModuleStatus::Native {
+            directive: native,
+            reason,
+        } => format!("Pingclair covers this natively via `{native}`: {reason}"),
+        registry::ModuleStatus::Tracked(issue) => format!(
+            "This capability is planned in Pingclair, not implemented yet \
+             (tracked in #{issue})."
+        ),
+        registry::ModuleStatus::OutOfProcess(recipe) => (*recipe).to_string(),
+        registry::ModuleStatus::Refused { reason } => {
+            format!("Pingclair will not implement this: {reason}")
+        }
+    };
+    format!(
+        "`{directive}` is provided by the third-party Caddy module {package}. \
+         It is Go source compiled into a Caddy binary; there is nothing here that can load it.\n\n\
+         {answer}"
+    )
+}
+
+/// 🧩 Converts a registered plugin entry into its [`AdapterError::PluginDirective`].
+fn plugin_error_for_spec(name: &str, spec: &registry::Spec) -> Option<AdapterError> {
+    if spec.support != registry::Support::Plugin {
+        return None;
+    }
+    spec.module.map(|module| AdapterError::PluginDirective {
+        directive: name.to_string(),
+        package: module.package,
+        status: module.status,
+    })
+}
+
+/// 🧩 Returns a third-party module diagnostic for a plugin name in any table,
+/// or for a native global-block module (such as `layer4`) misplaced in a site.
+fn plugin_or_misplaced_native_error(name: &str) -> Option<AdapterError> {
+    if let Some(spec) = registry::plugin_anywhere(name) {
+        return plugin_error_for_spec(name, spec);
+    }
+    if registry::directive(name).is_none()
+        && let Some(spec) = registry::global_option(name)
+        && let Some(module) = spec.module
+        && matches!(module.status, registry::ModuleStatus::Native { .. })
+    {
+        return Some(AdapterError::PluginDirective {
+            directive: name.to_string(),
+            package: module.package,
+            status: module.status,
+        });
+    }
+    None
 }
 
 // MARK: - Snippet Expansion (Pass 1)
@@ -320,6 +391,23 @@ fn split_site_address_groups(directive: Directive, global: &GlobalBlock) -> Vec<
         .collect()
 }
 
+/// 🔁 Collects named routes and snippets, expands `import`s and `invoke`s,
+/// keeping the single preprocessing implementation shared with `adapt --report`.
+pub(super) fn expand_directives(
+    directives: Vec<Directive>,
+    base: Option<&std::path::Path>,
+) -> Result<Vec<Directive>, AdapterError> {
+    let (named, directives) = collect_named_routes(directives)?;
+    let (mut snippets, remaining) = collect_snippets(directives)?;
+    // 📦 Snippets, files, globs, arguments and cycle detection all live in
+    // `self::imports` now; the old expansion only knew about snippets, so
+    // `import ./part.conf` failed with "undefined snippet" — a message about the
+    // wrong concept entirely.
+    let mut context = self::imports::ImportContext::new(base);
+    let expanded = self::imports::expand(remaining, &mut snippets, &mut context)?;
+    expand_named_routes(expanded, &named, &mut Vec::new())
+}
+
 /// 📦 Adapts directives, resolving relative `import` paths against `base`.
 ///
 /// `base` is the directory of the file these directives were read from. `None`
@@ -330,18 +418,15 @@ pub fn adapt_from(
     directives: Vec<Directive>,
     base: Option<&std::path::Path>,
 ) -> Result<Ast, AdapterError> {
-    // Pass 1: Snippet collection + import expansion
-    let (named, directives) = collect_named_routes(directives)?;
-    let (mut snippets, remaining) = collect_snippets(directives)?;
-    // 📦 Snippets, files, globs, arguments and cycle detection all live in
-    // `self::imports` now; the old expansion only knew about snippets, so
-    // `import ./part.conf` failed with "undefined snippet" — a message about the
-    // wrong concept entirely.
-    let mut context = self::imports::ImportContext::new(base);
-    let mut expanded = self::imports::expand(remaining, &mut snippets, &mut context)?;
-    expanded = expand_named_routes(expanded, &named, &mut Vec::new())?;
+    // Pass 1: Snippet collection + import expansion + single-site normalization
+    let expanded = expand_directives(directives, base)?;
     let expanded = coalesce_bare_single_site(expanded)?;
+    adapt_coalesced(expanded)
+}
 
+/// 🏗️ Adapts already-expanded and single-site-coalesced directives into a
+/// typed AST, shared between normal compilation and `adapt --report`.
+pub(super) fn adapt_coalesced(expanded: Vec<Directive>) -> Result<Ast, AdapterError> {
     // Pass 2: Convert to typed AST
     let mut ast = Ast::default();
 
@@ -439,7 +524,10 @@ fn coalesce_bare_single_site(directives: Vec<Directive>) -> Result<Vec<Directive
     // forgot the site address rather than naming a site after a directive.
     // Accepting it produced a site called `handle` that served nothing, which
     // is the same defect as the one above wearing the opposite sign.
-    if is_directive_name(&site.name) {
+    if let Some(spec) = registry::directive(&site.name) {
+        if let Some(error) = plugin_error_for_spec(&site.name, spec) {
+            return Err(error);
+        }
         return Err(AdapterError::InvalidArgument(
             "site address".into(),
             format!(

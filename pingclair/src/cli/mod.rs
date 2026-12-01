@@ -123,7 +123,7 @@ pub(crate) enum Commands {
         /// Print version information
         #[arg(long)]
         versions: bool,
-        /// Print package paths
+        /// Print package provenance (`pingclair`) and `caddy_module` counterparts
         #[arg(long)]
         packages: bool,
         /// Skip printing standard modules
@@ -314,6 +314,11 @@ pub(crate) enum Commands {
         /// Accepted for compatibility; `adapt` always validates its output now
         #[arg(long)]
         validate: bool,
+
+        /// Print a migration report for third-party Caddy module directives
+        /// instead of JSON
+        #[arg(long)]
+        report: bool,
     },
 
     /// Format the configuration and print the result, like `caddy fmt`

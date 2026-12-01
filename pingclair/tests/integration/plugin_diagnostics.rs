@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Dorian Verlaine
+
+//! 🧩 CLI integration tests for third-party Caddy module diagnostics (#356).
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[test]
+fn cli_list_modules_packages_reads_registry_packages() {
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+
+    let packages = Command::new(bin)
+        .args(["list-modules", "--packages"])
+        .output()
+        .expect("run list-modules --packages");
+    assert!(
+        packages.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packages.stderr)
+    );
+    let text = String::from_utf8_lossy(&packages.stdout);
+    assert!(
+        text.contains(
+            "pingclair.handlers.rate_limit pingclair caddy_module=github.com/mholt/caddy-ratelimit"
+        ),
+        "expected rate_limit package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("pingclair.layer4 pingclair caddy_module=github.com/mholt/caddy-l4"),
+        "expected layer4 package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
+            "dns.providers.cloudflare pingclair caddy_module=github.com/caddy-dns/cloudflare"
+        ),
+        "expected cloudflare DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("http.handlers.reverse_proxy pingclair\n"),
+        "expected built-in module package in --packages output: {text}"
+    );
+
+    let json = Command::new(bin)
+        .args(["list-modules", "--json"])
+        .output()
+        .expect("run list-modules --json");
+    assert!(json.status.success());
+    let records: serde_json::Value = serde_json::from_slice(&json.stdout).expect("parse JSON");
+    let array = records.as_array().expect("JSON array");
+    let find_row = |name: &str| -> &serde_json::Value {
+        array
+            .iter()
+            .find(|row| row["module_name"] == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in list-modules --json"))
+    };
+    assert_eq!(
+        find_row("http.handlers.reverse_proxy")["package_url"],
+        "pingclair"
+    );
+    assert!(
+        find_row("http.handlers.reverse_proxy")
+            .get("caddy_module")
+            .is_none()
+    );
+    for (name, caddy_pkg) in [
+        (
+            "pingclair.handlers.rate_limit",
+            "github.com/mholt/caddy-ratelimit",
+        ),
+        ("pingclair.layer4", "github.com/mholt/caddy-l4"),
+        (
+            "dns.providers.cloudflare",
+            "github.com/caddy-dns/cloudflare",
+        ),
+    ] {
+        let row = find_row(name);
+        assert_eq!(row["package_url"], "pingclair", "{row}");
+        assert_eq!(row["caddy_module"], caddy_pkg, "{row}");
+    }
+}
+
+#[test]
+fn cli_adapt_report_diagnoses_all_module_directives_and_exits_by_readiness() {
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Mixed file with native + out-of-process + refused directives.
+    let mixed_path = dir.path().join("mixed.Caddyfile");
+    std::fs::write(
+        &mixed_path,
+        "{\n\tlayer4 {\n\t\t:9443 {\n\t\t\troute {\n\t\t\t\tproxy 127.0.0.1:5432\n\t\t\t}\n\t\t}\n\t}\n}\n\
+         :8080 {\n\trate_limit 10 1m\n\tsecurity {\n\t}\n\tcoraza_waf {\n\t}\n}\n",
+    )
+    .expect("write mixed Caddyfile");
+
+    let mixed_report = Command::new(bin)
+        .args(["adapt", "-c"])
+        .arg(&mixed_path)
+        .arg("--report")
+        .output()
+        .expect("run adapt --report on mixed file");
+    assert!(
+        !mixed_report.status.success(),
+        "adapt --report must exit non-zero when blockers exist"
+    );
+    let out = String::from_utf8_lossy(&mixed_report.stdout);
+    assert!(
+        out.contains("4 third-party module directive(s) found (2 native, 0 tracked, 1 out-of-process, 1 refused)"),
+        "unexpected report header: {out}"
+    );
+    assert!(out.contains("github.com/mholt/caddy-l4"), "{out}");
+    assert!(out.contains("github.com/mholt/caddy-ratelimit"), "{out}");
+    assert!(out.contains("github.com/greenpau/caddy-security"), "{out}");
+    assert!(
+        out.contains("github.com/corazawaf/coraza-caddy/v2"),
+        "{out}"
+    );
+
+    // 2. Native-only file via stdin (`-c - --report`) succeeds with exit 0.
+    let mut child = Command::new(bin)
+        .args(["adapt", "-c", "-", "--report"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn adapt -c - --report");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b":8080 {\n\trate_limit 10 1m\n\trespond \"ok\"\n}\n")
+        .expect("write stdin");
+    let native_report = child.wait_with_output().expect("wait for adapt --report");
+    assert!(
+        native_report.status.success(),
+        "native-only report must exit 0. stderr: {}",
+        String::from_utf8_lossy(&native_report.stderr)
+    );
+    let native_out = String::from_utf8_lossy(&native_report.stdout);
+    assert!(
+        native_out.contains("1 third-party module directive(s) found (1 native"),
+        "{native_out}"
+    );
+    assert!(
+        native_out.contains("Result: ready to adapt."),
+        "{native_out}"
+    );
+
+    // 3. Normal `validate` on a module directive never reports it as a typo.
+    let security_path = dir.path().join("security.Caddyfile");
+    std::fs::write(&security_path, ":8080 {\n\tsecurity {\n\t}\n}\n")
+        .expect("write security Caddyfile");
+    let validate_err = Command::new(bin)
+        .arg("validate")
+        .arg(&security_path)
+        .output()
+        .expect("run validate");
+    assert!(!validate_err.status.success());
+    let stderr = String::from_utf8_lossy(&validate_err.stderr);
+    assert!(!stderr.contains("Unknown directive"), "{stderr}");
+    assert!(
+        stderr.contains("github.com/greenpau/caddy-security"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("forward_auth"), "{stderr}");
+}

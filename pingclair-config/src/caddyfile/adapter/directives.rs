@@ -362,19 +362,26 @@ pub(super) fn adapt_handler(
         // this arm only when it was written inside a `route` or `handle` block.
         // Telling an operator to go implement a directive that already exists
         // would send them looking in the wrong place entirely.
-        other => Err(match super::registry::directive(other) {
-            Some(spec) if spec.support == super::registry::Support::Implemented => {
-                AdapterError::UnsupportedFeature(
-                    other.to_string(),
-                    "this directive is not supported inside a route or handle block yet".into(),
-                )
-            }
-            Some(_) => AdapterError::UnsupportedFeature(
-                other.to_string(),
-                "this directive is not implemented yet".into(),
-            ),
-            None => AdapterError::UnknownDirective(other.to_string()),
-        }),
+        other => Err(
+            if let Some(error) = super::plugin_or_misplaced_native_error(other) {
+                error
+            } else {
+                match super::registry::directive(other) {
+                    Some(spec) if spec.support == super::registry::Support::Implemented => {
+                        AdapterError::UnsupportedFeature(
+                            other.to_string(),
+                            "this directive is not supported inside a route or handle block yet"
+                                .into(),
+                        )
+                    }
+                    Some(_) => AdapterError::UnsupportedFeature(
+                        other.to_string(),
+                        "this directive is not implemented yet".into(),
+                    ),
+                    None => AdapterError::UnknownDirective(other.to_string()),
+                }
+            },
+        ),
     }
 }
 
@@ -791,6 +798,11 @@ pub(super) fn collect_subroute_elements(
             let (matcher, handler) = adapt_handle_path(inner_d, &local, order)?;
             elements.push(HandlerElement { matcher, handler });
             continue;
+        }
+        // 🧩 Reject third-party module directives before matcher-token lookup so
+        // an argument like `@policy` does not report an undefined matcher.
+        if let Some(error) = super::plugin_or_misplaced_native_error(&inner_d.name) {
+            return Err(error);
         }
         let matcher = resolve_matcher_token(inner_d, &local)?;
         let mut stripped = inner_d.clone();

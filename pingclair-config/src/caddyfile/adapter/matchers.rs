@@ -798,27 +798,26 @@ pub(super) fn parse_single_matcher_at(
                 values: values.to_vec(),
             })
         }
-        // 🚫 Matchers the format defines and this crate does not implement.
-        // Each needs a capability we do not have rather than an arm here:
-        // `expression` an expression language, `vars_regexp` regex against
-        // the variable subsystem, `url_pattern` the URLPattern syntax, and
-        // `tls` access to the handshake from a matcher.
-        name if is_known_matcher(name) => Err(AdapterError::UnsupportedFeature(
-            format!("{name} matcher"),
-            "Pingclair does not implement this matcher yet".into(),
-        )),
-        _ => Err(AdapterError::UnknownDirective(format!(
-            "matcher: {}",
-            d.name
-        ))),
+        // 🚫 Matchers the format defines and this crate does not implement, or
+        // matchers provided by third-party Caddy modules. Looked up in the
+        // single registry table rather than keeping a second list here.
+        name => match super::registry::matcher(name)
+            .or_else(|| super::registry::plugin_anywhere(name))
+        {
+            Some(spec) if spec.support == super::registry::Support::Plugin => {
+                Err(super::plugin_error_for_spec(name, spec)
+                    .expect("Support::Plugin entry always carries module metadata"))
+            }
+            Some(spec) if spec.support == super::registry::Support::Recognised => {
+                Err(AdapterError::UnsupportedFeature(
+                    format!("{name} matcher"),
+                    "Pingclair does not implement this matcher yet".into(),
+                ))
+            }
+            _ => Err(AdapterError::UnknownDirective(format!(
+                "matcher: {}",
+                d.name
+            ))),
+        },
     }
-}
-
-/// 🧾 Matcher names the format defines, whether or not we implement them.
-///
-/// The point is the same as everywhere else in this adapter: an operator who
-/// wrote `path_regexp` spelled it correctly, and telling them the word is
-/// unknown sends them looking for a spelling rather than a workaround.
-fn is_known_matcher(name: &str) -> bool {
-    matches!(name, "expression" | "url_pattern" | "vars_regexp" | "tls")
 }

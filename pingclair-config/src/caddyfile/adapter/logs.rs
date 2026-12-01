@@ -244,6 +244,17 @@ pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
                             format.filter = Some(filter);
                         }
                     }
+                    // 🧩 `format transform` comes from Caddy's transform-encoder
+                    // module; diagnose it as a module rather than a typo.
+                    "transform" => {
+                        let entry = super::registry::sub_option("format transform")
+                            .expect("format transform is registered in SUB_OPTIONS");
+                        return Err(AdapterError::PluginDirective {
+                            directive: "format transform".into(),
+                            package: entry.module.package,
+                            status: entry.module.status,
+                        });
+                    }
                     // 🚩 `format jsno` used to fall back to text encoding and
                     // hide the typo behind a working-looking log line.
                     other => {
