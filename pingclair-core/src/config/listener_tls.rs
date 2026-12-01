@@ -96,10 +96,15 @@ pub fn is_valid_public_issuance_name(name: &str) -> bool {
     label_count >= 2 && !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// 🌐 Whether `name` is a catch-all routing label (`_`, `*`, or `:port`) that
-/// does not name a certificate subject on its own.
+/// 🌐 Whether `name` is a catch-all routing label (`_`, `*`, or `:<port>`
+/// with a non-zero `u16` port) that does not name a certificate subject.
 pub fn is_catch_all_site_name(name: &str) -> bool {
-    matches!(name, "_" | "*") || name.starts_with(':')
+    matches!(name, "_" | "*")
+        || name.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        })
 }
 
 /// 🌐 Checks every address of an automatic-public-TLS site: every non-catch-all
@@ -289,6 +294,19 @@ mod tests {
             validate_public_issuance_names(&["example.com".into(), "".into()]),
             Err(Some(""))
         );
+        // 🚪 Only genuine `:<u16-port>` labels (1..=65535) qualify as colon
+        // catch-alls; IPv6 literals and invalid ports must be rejected.
+        for bad_colon in ["::1", ":not-a-port", ":65536", ":0", ":+443", ":"] {
+            assert!(
+                !is_catch_all_site_name(bad_colon),
+                "`{bad_colon}` must not be treated as a catch-all port"
+            );
+            assert_eq!(
+                validate_public_issuance_names(&["example.com".into(), bad_colon.into()]),
+                Err(Some(bad_colon)),
+                "`{bad_colon}` paired with a valid host must still be refused"
+            );
+        }
         assert_eq!(
             validate_public_issuance_names(&["_".into(), ":443".into()]),
             Err(None)

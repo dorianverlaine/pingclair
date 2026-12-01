@@ -271,11 +271,51 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
     )
     .expect("write config.json");
 
+    let json_ipv6_path = dir.path().join("ipv6-mixed.json");
+    std::fs::write(
+        &json_ipv6_path,
+        serde_json::json!({
+            "global": {
+                "http_port": super::free_port(),
+                "https_port": super::free_port()
+            },
+            "servers": [{
+                "name": "example.com",
+                "names": ["example.com", "::1"],
+                "listen": [format!(":{}", super::free_port())],
+                "tls": { "auto": true }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write ipv6-mixed.json");
+
+    let json_bad_colon_path = dir.path().join("bad-colon.json");
+    std::fs::write(
+        &json_bad_colon_path,
+        serde_json::json!({
+            "global": {
+                "http_port": super::free_port(),
+                "https_port": super::free_port()
+            },
+            "servers": [{
+                "name": "example.com",
+                "names": ["example.com", ":not-a-port"],
+                "listen": [format!(":{}", super::free_port())],
+                "tls": { "auto": true }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write bad-colon.json");
+
     let cases = [
         ("no_issuer_dsl", &no_issuer_dsl, "certificate source"),
         ("auto_off_dns_dsl", &auto_off_dns_dsl, "auto_https off"),
         ("mixed_invalid_dsl", &mixed_invalid_dsl, "example.com."),
         ("no_issuer_json", &json_path, "certificate source"),
+        ("ipv6_mixed_json", &json_ipv6_path, "::1"),
+        ("bad_colon_json", &json_bad_colon_path, ":not-a-port"),
     ];
     for (label, path, expected_phrase) in cases {
         let validate = Command::new(bin)
@@ -394,6 +434,22 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
             vec!["example.com", "localhost"],
             serde_json::json!({ "auto": true }),
             "localhost",
+        ),
+        (
+            "mixed_valid_and_ipv6_loopback_auto",
+            None,
+            "example.com",
+            vec!["example.com", "::1"],
+            serde_json::json!({ "auto": true }),
+            "::1",
+        ),
+        (
+            "mixed_valid_and_invalid_colon_port_auto",
+            None,
+            "example.com",
+            vec!["example.com", ":not-a-port"],
+            serde_json::json!({ "auto": true }),
+            ":not-a-port",
         ),
     ];
 

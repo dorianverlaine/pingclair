@@ -1012,6 +1012,35 @@ mod dns_challenge_tests {
             mixed_json_err.to_string().contains("localhost"),
             "refusal must name the invalid sibling: {mixed_json_err}"
         );
+
+        // 🚪 Colon-prefixed values that are not real `:<u16-port>` labels
+        // (`::1`, `:not-a-port`, `:65536`, `:0`) must not be exempted.
+        for bad in ["::1", ":not-a-port", ":65536", ":0"] {
+            let colon_json: pingclair_core::config::PingclairConfig =
+                serde_json::from_value(serde_json::json!({
+                    "servers": [{
+                        "name": "example.com",
+                        "names": ["example.com", bad],
+                        "tls": { "auto": true }
+                    }]
+                }))
+                .expect("json parses");
+            let err = crate::compiler::validate_config(&colon_json)
+                .expect_err("colon-prefixed non-port must be refused");
+            assert!(err.to_string().contains(bad), "{err}");
+        }
+
+        let valid_port_catch_all: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "names": ["example.com", ":443"],
+                    "tls": { "auto": true }
+                }]
+            }))
+            .expect("json parses");
+        crate::compiler::validate_config(&valid_port_catch_all)
+            .expect("real `:443` catch-all alongside a valid hostname passes");
     }
 
     /// 🧭 JSON documents with `dns_challenge` and omitted `auto` normalize to
