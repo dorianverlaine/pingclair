@@ -561,13 +561,21 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                     ));
                 }
                 other => {
-                    if super::registry::global_option(other).is_some() {
+                    if let Some(spec) = super::registry::global_option(other) {
+                        if let Some(error) = super::plugin_error_for_spec(other, spec) {
+                            return Err(error);
+                        }
                         // TODO(v0.3): implement the remaining global options
                         // (default_bind, storage, on_demand_tls, ...).
                         return Err(AdapterError::UnsupportedFeature(
                             format!("global: {other}"),
                             "this Caddy global option is not implemented yet".into(),
                         ));
+                    }
+                    if let Some(spec) = super::registry::plugin_anywhere(other)
+                        && let Some(error) = super::plugin_error_for_spec(other, spec)
+                    {
+                        return Err(error);
                     }
                     return Err(AdapterError::UnknownDirective(format!("global: {other}")));
                 }

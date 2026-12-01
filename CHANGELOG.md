@@ -14,6 +14,28 @@ fact.
 
 ## [Unreleased]
 
+### 🧩 Third-party Caddy module directives render actionable diagnostics instead of typo errors
+
+Caddyfiles copied from custom Caddy builds containing third-party module
+directives (such as `security`, `coraza_waf`, `crowdsec`, `jwt`, `replace`, or
+`maxmind_geolocation`) are no longer rejected as `Unknown directive '...'`
+(#356). `adapter/registry.rs` now classifies roughly 40 popular third-party
+Caddy modules under a dedicated status (`Native`, `Tracked`, `OutOfProcess`,
+or `Refused` with a one-sentence reason and decision date), and `AdapterError`
+names the Go package and Pingclair's equivalent, tracking issue, external
+recipe, or dated refusal.
+
+Two CLI commands now read directly from that single table:
+
+- `pingclair adapt --report` scans an entire Pingclairfile, directory, or
+  stdin stream without stopping at the first error and summarizes every
+  third-party module directive found alongside whether the configuration is
+  ready to adapt.
+- `pingclair list-modules --packages` (and `--json`'s `package_url`) maps
+  native capabilities that correspond to third-party Caddy modules
+  (`rate_limit`, `layer4`, and `dns.providers.cloudflare`) to their package
+  paths from the registry rather than a hardcoded constant.
+
 ### 🛠️ Synchronous service reload exits non-zero when rejected
 
 `systemctl reload pingclair` and `pc service reload` no longer exit `0` after

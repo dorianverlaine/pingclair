@@ -12,6 +12,10 @@ pub mod format;
 mod json;
 pub mod parser;
 
-pub use adapter::registry::{is_implemented_directive, recognised_but_unimplemented};
+pub use adapter::registry::{
+    DirectiveScope, ModuleStatus, PluginDiagnosticEntry, PluginModule, is_implemented_directive,
+    native_module_package, plugin_diagnostic_entries, recognised_but_unimplemented,
+};
+pub use adapter::report::{PluginDiagnosticReport, ReportFinding};
 pub use adapter::{AdapterError, adapt, expand_upstream_port_ranges};
 pub use json::JsonAdapter;

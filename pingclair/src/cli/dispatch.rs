@@ -204,6 +204,10 @@ const PLUGIN_MODULES: [&str; 1] = ["dns.providers.cloudflare"];
 /// `encode` while it believed a nonexistent `http.handlers.cors` was present.
 const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
+/// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
+/// to third-party Caddy modules in the adapter's diagnostic table.
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 1] = ["pingclair.layer4"];
+
 /// 🧩 Every name `list-modules` prints, in the sorted order it prints them.
 ///
 /// Built rather than written out so the three sources cannot disagree with each
@@ -218,6 +222,11 @@ fn module_ids() -> Vec<String> {
         .chain(NON_HANDLER_MODULES.iter().map(|name| name.to_string()))
         .chain(ADMIN_API_MODULES.iter().map(|name| name.to_string()))
         .chain(PLUGIN_MODULES.iter().map(|name| name.to_string()))
+        .chain(
+            NATIVE_PLUGIN_CAPABILITIES
+                .iter()
+                .map(|name| name.to_string()),
+        )
         .chain(
             FEATURES
                 .iter()
@@ -248,11 +257,23 @@ fn module_version() -> String {
 
 /// 📦 The package a module comes from, for `--packages`.
 ///
-/// 📌 This build is one package, so every name answers the same thing. The flag
-/// exists so a script written for `caddy list-modules --packages` runs against
-/// this binary instead of dying on argument parsing — which is what it did
-/// before, with exit 2.
+/// Built-in Pingclair modules belong to `"pingclair"`. Capabilities that
+/// answer a third-party Caddy module natively read their Caddy package path
+/// from [`pingclair_config::caddyfile::native_module_package`] so the CLI and
+/// the adapter's diagnostic table share one source of truth.
 const MODULE_PACKAGE: &str = "pingclair";
+
+fn module_package(id: &str) -> &'static str {
+    let registry_key = match id {
+        "pingclair.handlers.rate_limit" => Some("rate_limit"),
+        "pingclair.layer4" => Some("layer4"),
+        "dns.providers.cloudflare" => Some("dns cloudflare"),
+        _ => None,
+    };
+    registry_key
+        .and_then(pingclair_config::caddyfile::native_module_package)
+        .unwrap_or(MODULE_PACKAGE)
+}
 
 /// 🗄️ The store a command should work on.
 ///
@@ -517,7 +538,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                             "module_name": id,
                             "module_type": module_type(id),
                             "version": module_version(),
-                            "package_url": MODULE_PACKAGE,
+                            "package_url": module_package(id),
                         })
                     })
                     .collect();
@@ -526,12 +547,13 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 for id in &ids {
                     // 📏 One column more than the plain listing, which is the
                     // shape Caddy's own flags produce.
-                    if versions {
-                        println!("{id} {}", module_version());
-                    } else if packages {
-                        println!("{id} {MODULE_PACKAGE}");
-                    } else {
-                        println!("{id}");
+                    match (versions, packages) {
+                        (true, true) => {
+                            println!("{id} {} {}", module_version(), module_package(id));
+                        }
+                        (true, false) => println!("{id} {}", module_version()),
+                        (false, true) => println!("{id} {}", module_package(id)),
+                        (false, false) => println!("{id}"),
                     }
                 }
             }
@@ -944,7 +966,40 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             config,
             pretty,
             validate,
+            report,
         } => {
+            if report {
+                let mut report = if config.as_deref() == Some("-") {
+                    use std::io::Read;
+                    let mut source = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut source)
+                        .map_err(|error| anyhow::anyhow!("❌ Failed to read stdin: {error}"))?;
+                    pingclair_config::adapt_report(&source)
+                        .map_err(|error| anyhow::anyhow!("❌ Failed to inspect <stdin>: {error}"))?
+                } else {
+                    let config_path = resolve_config_path(config.as_deref());
+                    (if std::path::Path::new(&config_path).is_dir() {
+                        pingclair_config::adapt_report_directory(&config_path)
+                    } else {
+                        pingclair_config::adapt_report_file(&config_path)
+                    })
+                    .map_err(|error| {
+                        anyhow::anyhow!("❌ Failed to inspect {config_path}: {error}")
+                    })?
+                };
+                if let Some(adapted) = &report.adapted
+                    && let Err(error) = crate::certs::validate_tls_certificate_sources(adapted)
+                {
+                    report.other_error = Some(error.to_string());
+                }
+                println!("{}", report.render());
+                if report.has_blockers() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+
             // 🧭 Caddy reads a config from stdin when the path is `-`; keep
             // `pingclair adapt -c -` usable in the same pipelines.
             let config = if config.as_deref() == Some("-") {
@@ -1334,6 +1389,44 @@ mod tests {
                 .iter()
                 .all(|name| ids.contains(&name.to_string())),
             "the plugin modules are missing from the listing"
+        );
+    }
+
+    /// 📦 Every `Native` entry in the adapter's third-party module table is
+    /// advertised with its matching Caddy package path in `list-modules --packages`.
+    #[test]
+    fn every_native_plugin_in_registry_matches_list_modules_packages() {
+        let ids = module_ids();
+        for entry in pingclair_config::caddyfile::plugin_diagnostic_entries() {
+            if !matches!(
+                entry.module.status,
+                pingclair_config::caddyfile::ModuleStatus::Native(_)
+            ) {
+                continue;
+            }
+            assert!(
+                ids.iter()
+                    .any(|id| super::module_package(id) == entry.module.package),
+                "native plugin `{}` ({}) is missing from `list-modules --packages`",
+                entry.name,
+                entry.module.package
+            );
+        }
+        assert_eq!(
+            super::module_package("pingclair.handlers.rate_limit"),
+            "github.com/mholt/caddy-ratelimit"
+        );
+        assert_eq!(
+            super::module_package("pingclair.layer4"),
+            "github.com/mholt/caddy-l4"
+        );
+        assert_eq!(
+            super::module_package("dns.providers.cloudflare"),
+            "github.com/caddy-dns/cloudflare"
+        );
+        assert_eq!(
+            super::module_package("http.handlers.reverse_proxy"),
+            "pingclair"
         );
     }
 }

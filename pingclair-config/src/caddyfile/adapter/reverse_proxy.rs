@@ -2040,9 +2040,16 @@ fn adapt_response_handler(
                 negotiate: Vec::new(),
             })
         }
-        other => Err(AdapterError::UnsupportedFeature(
-            "handle_response".into(),
-            format!("`{other}` is not a supported response handler yet"),
-        )),
+        other => {
+            if let Some(spec) = super::registry::plugin_anywhere(other)
+                && let Some(error) = super::plugin_error_for_spec(other, spec)
+            {
+                return Err(error);
+            }
+            Err(AdapterError::UnsupportedFeature(
+                "handle_response".into(),
+                format!("`{other}` is not a supported response handler yet"),
+            ))
+        }
     }
 }

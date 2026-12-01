@@ -52,6 +52,7 @@ mod options;
 mod order;
 mod ranges;
 pub mod registry;
+pub mod report;
 mod retry_expr;
 mod reverse_proxy;
 mod root;
@@ -99,6 +100,16 @@ pub enum AdapterError {
     #[error("Caddy-compatible directive '{0}' is not supported by Pingclair yet: {1}")]
     UnsupportedFeature(String, String),
 
+    /// 🧩 A directive, global option, or matcher provided by a third-party
+    /// Caddy module. Reporting it as `UnknownDirective` would blame the
+    /// operator for a spelling that is valid in a custom Caddy build.
+    #[error("{}", plugin_directive_message(.directive, .package, .status))]
+    PluginDirective {
+        directive: String,
+        package: &'static str,
+        status: registry::ModuleStatus,
+    },
+
     #[error("{}", argument_count_message(.0, *.1, *.2))]
     ArgumentCount(String, usize, usize),
 
@@ -138,6 +149,66 @@ fn argument_count_message(directive: &str, expected: usize, got: usize) -> Strin
         "arguments"
     };
     format!("Directive '{directive}' expects {expected} {noun}, got {got}")
+}
+
+/// 🧩 Renders a third-party Caddy module diagnostic naming the Go package and
+/// Pingclair's concrete answer.
+fn plugin_directive_message(
+    directive: &str,
+    package: &str,
+    status: &registry::ModuleStatus,
+) -> String {
+    let answer = match status {
+        registry::ModuleStatus::Native(native) => format!(
+            "Pingclair implements equivalent behaviour natively via `{native}`; \
+             check its syntax or placement rather than looking for a plugin."
+        ),
+        registry::ModuleStatus::Tracked(issue) => format!(
+            "This capability is planned in Pingclair, not implemented yet \
+             (tracked in #{issue})."
+        ),
+        registry::ModuleStatus::OutOfProcess(recipe) => (*recipe).to_string(),
+        registry::ModuleStatus::Refused { reason, decided } => {
+            format!("Pingclair will not implement this (decided {decided}): {reason}")
+        }
+    };
+    format!(
+        "`{directive}` is provided by the third-party Caddy module {package}. \
+         It is Go source compiled into a Caddy binary; there is nothing here that can load it.\n\n\
+         {answer}"
+    )
+}
+
+/// 🧩 Converts a registered plugin entry into its [`AdapterError::PluginDirective`].
+fn plugin_error_for_spec(name: &str, spec: &registry::Spec) -> Option<AdapterError> {
+    if spec.support != registry::Support::Plugin {
+        return None;
+    }
+    spec.module.map(|module| AdapterError::PluginDirective {
+        directive: name.to_string(),
+        package: module.package,
+        status: module.status,
+    })
+}
+
+/// 🧩 Returns a third-party module diagnostic for a plugin name in any table,
+/// or for a native global-block module (such as `layer4`) misplaced in a site.
+fn plugin_or_misplaced_native_error(name: &str) -> Option<AdapterError> {
+    if let Some(spec) = registry::plugin_anywhere(name) {
+        return plugin_error_for_spec(name, spec);
+    }
+    if registry::directive(name).is_none()
+        && let Some(spec) = registry::global_option(name)
+        && let Some(module) = spec.module
+        && matches!(module.status, registry::ModuleStatus::Native(_))
+    {
+        return Some(AdapterError::PluginDirective {
+            directive: name.to_string(),
+            package: module.package,
+            status: module.status,
+        });
+    }
+    None
 }
 
 // MARK: - Snippet Expansion (Pass 1)
@@ -439,7 +510,10 @@ fn coalesce_bare_single_site(directives: Vec<Directive>) -> Result<Vec<Directive
     // forgot the site address rather than naming a site after a directive.
     // Accepting it produced a site called `handle` that served nothing, which
     // is the same defect as the one above wearing the opposite sign.
-    if is_directive_name(&site.name) {
+    if let Some(spec) = registry::directive(&site.name) {
+        if let Some(error) = plugin_error_for_spec(&site.name, spec) {
+            return Err(error);
+        }
         return Err(AdapterError::InvalidArgument(
             "site address".into(),
             format!(

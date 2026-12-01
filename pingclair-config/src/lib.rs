@@ -81,6 +81,40 @@ pub fn adapt_directory(dir_path: impl AsRef<Path>) -> Result<PingclairConfig, Fu
     merge_files(&paths, false)
 }
 
+/// 📋 Generates a migration report for a Pingclairfile source, listing all
+/// third-party Caddy module directives without stopping at the first error.
+pub fn adapt_report(source: &str) -> Result<caddyfile::PluginDiagnosticReport, FullCompileError> {
+    caddyfile::adapter::report::report_source(source, None)
+}
+
+/// 📋 Generates a migration report for a configuration file.
+pub fn adapt_report_file(
+    path: impl AsRef<Path>,
+) -> Result<caddyfile::PluginDiagnosticReport, FullCompileError> {
+    let path = path.as_ref();
+    if path.extension().is_some_and(|ext| ext == "json") {
+        let (adapted, other_error) = match compile_file(path) {
+            Ok(config) => (Some(config), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        return Ok(caddyfile::PluginDiagnosticReport {
+            findings: Vec::new(),
+            adapted,
+            other_error,
+        });
+    }
+    let source = std::fs::read_to_string(path).map_err(|e| FullCompileError::Io(e.to_string()))?;
+    caddyfile::adapter::report::report_source(&source, Some(path))
+}
+
+/// 📋 Generates a migration report across all configuration files in a directory.
+pub fn adapt_report_directory(
+    dir_path: impl AsRef<Path>,
+) -> Result<caddyfile::PluginDiagnosticReport, FullCompileError> {
+    let paths = configuration_paths(dir_path.as_ref())?;
+    caddyfile::adapter::report::report_files(&paths)
+}
+
 /// 📍 Compiles a configuration, naming the file it came from in any error.
 ///
 /// The name is only ever used for error messages. Without it the compiler can
