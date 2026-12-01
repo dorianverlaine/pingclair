@@ -571,7 +571,7 @@ fn interpret(action: &str, response: ApiResponse) -> Result<Value, DnsError> {
         response.status,
         code.unwrap_or("no Code")
     );
-    if is_missing(response.status.as_u16(), code) {
+    if is_missing(code) {
         Err(DnsError::NotFound(detail))
     } else {
         Err(DnsError::Api(detail))
@@ -580,16 +580,20 @@ fn interpret(action: &str, response: ApiResponse) -> Result<Value, DnsError> {
 
 /// 🕳️ Whether an RPC failure means "the thing is not there".
 ///
-/// 📌 Alibaba Cloud reports a missing record or zone as HTTP 404 or with a
-/// `Code` containing `NotFound` / `NotExist` (`InvalidRecordId.NotFound`,
-/// `DomainNotExists`). The distinction matters to `delete_txt`, whose whole
-/// job is to reach the absent state.
-fn is_missing(status: u16, code: Option<&str>) -> bool {
-    if status == 404 {
-        return true;
-    }
-    let code = code.unwrap_or_default();
-    code.contains("NotFound") || code.contains("NotExist")
+/// 📌 These are Alibaba Cloud's own codes for a missing record and a missing
+/// zone, matched whole rather than by substring. The distinction matters to
+/// `delete_txt`, whose whole job is to reach the absent state: a cleanup that
+/// reports the absent state while the record is still published leaves a TXT
+/// record behind for the life of the zone 👻📡.
+///
+/// 🚫 The `*.NotFound` family also carries credential failures.
+/// `InvalidAccessKeyId.NotFound` arrives as HTTP 404 and means the AccessKey ID
+/// does not exist, so neither a substring match nor the 404 status alone can
+/// answer this question — a bad credential would read as "record already
+/// deleted", the local handle would be forgotten, and the record would stay
+/// published with nothing left that knows how to remove it.
+fn is_missing(code: Option<&str>) -> bool {
+    matches!(code, Some("InvalidRecordId.NotFound" | "DomainNotExists"))
 }
 
 #[cfg(test)]

@@ -155,12 +155,26 @@ fn ttl_is_normalised_to_what_every_edition_accepts() {
 /// 🕳️ "Not there" and "refused" are different answers.
 #[test]
 fn only_a_missing_resource_is_classified_as_not_found() {
-    assert!(is_missing(404, None));
-    assert!(is_missing(400, Some("InvalidRecordId.NotFound")));
-    assert!(is_missing(400, Some("DomainNotExists")));
-    assert!(!is_missing(400, Some("InvalidParameter")));
-    assert!(!is_missing(429, Some("Throttling.User")));
-    assert!(!is_missing(200, Some("InvalidSignature")));
+    assert!(is_missing(Some("InvalidRecordId.NotFound")));
+    assert!(is_missing(Some("DomainNotExists")));
+    assert!(!is_missing(None));
+    assert!(!is_missing(Some("InvalidParameter")));
+    assert!(!is_missing(Some("Throttling.User")));
+    assert!(!is_missing(Some("InvalidSignature")));
+}
+
+/// 🔐 A credential failure is not "the record is already gone".
+///
+/// 📌 `InvalidAccessKeyId.NotFound` arrives as HTTP 404 and shares the
+/// `NotFound` suffix with the record codes, which is why a substring match
+/// read it as a finished cleanup: `delete_txt` answered `Ok`, forgot the
+/// handle, and left the TXT record published with nothing that knew how to
+/// remove it. Rejected here so the failure reaches the caller as a failure.
+#[test]
+fn a_credential_failure_is_not_a_missing_record() {
+    assert!(!is_missing(Some("InvalidAccessKeyId.NotFound")));
+    assert!(!is_missing(Some("InvalidAccessKeyId.Inactive")));
+    assert!(!is_missing(Some("Forbidden.RAM")));
 }
 
 /// 🔐 A credential never prints itself, and an empty one is refused before any

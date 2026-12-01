@@ -597,11 +597,21 @@ fn interpret(action: &str, response: ApiResponse) -> Result<Value, DnsError> {
 /// 🕳️ Whether an API failure means "the thing is not there".
 ///
 /// 📌 DNSPod reports a missing record as `InvalidParameter.RecordIdNotExist`
-/// or `ResourceNotFound.NoDataOfRecord` depending on the call. The
-/// distinction matters to `delete_txt`, whose whole job is to reach the
-/// absent state, and to a lookup that is allowed to find nothing.
+/// or `ResourceNotFound.NoDataOfRecord` depending on the call, and those two
+/// codes are matched whole. The distinction matters to `delete_txt`, whose
+/// whole job is to reach the absent state, and to a lookup that is allowed to
+/// find nothing.
+///
+/// 🚫 A substring match would also swallow the credential failures in the same
+/// family: `AuthFailure.SecretIdNotFound` means the SecretId does not exist,
+/// and reading it as "record already gone" forgets the local handle while the
+/// TXT record stays published, so the cleanup that was supposed to remove it
+/// never runs again 👻📡.
 fn is_missing(code: &str) -> bool {
-    code.contains("NotExist") || code.contains("NoDataOfRecord") || code.contains("NotFound")
+    matches!(
+        code,
+        "InvalidParameter.RecordIdNotExist" | "ResourceNotFound.NoDataOfRecord"
+    )
 }
 
 #[cfg(test)]

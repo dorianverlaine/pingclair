@@ -173,6 +173,18 @@ fn only_a_missing_record_is_classified_as_not_found() {
     assert!(!is_missing("RequestLimitExceeded"));
 }
 
+/// 🔐 A credential failure is not "the record is already gone".
+///
+/// 📌 `AuthFailure.SecretIdNotFound` shares the `NotFound` suffix with the
+/// record codes, so a substring match reported a finished cleanup: the handle
+/// was forgotten and the TXT record stayed published, with nothing left that
+/// knew how to remove it. Rejected here so the failure reaches the caller.
+#[test]
+fn a_credential_failure_is_not_a_missing_record() {
+    assert!(!is_missing("AuthFailure.SecretIdNotFound"));
+    assert!(!is_missing("UnauthorizedOperation"));
+}
+
 /// 🔐 Credentials are redacted and never empty.
 #[test]
 fn credentials_are_redacted_and_never_empty() {

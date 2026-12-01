@@ -38,6 +38,9 @@ enum Behavior {
     Throttle,
     /// 🧾 Answers with a body that is not JSON.
     NotJson,
+    /// 🔐 Answers every request as Alibaba Cloud does for an unknown AccessKey
+    /// ID: HTTP 404 with `InvalidAccessKeyId.NotFound`.
+    CredentialFailure,
     /// ⏱️ Accepts the connection and never answers.
     Silent,
 }
@@ -183,6 +186,15 @@ fn handle(
     let params = parse_query(&target);
     let (status, payload) = match mode {
         Behavior::NotJson => (200, "<html>not json</html>".to_string()),
+        Behavior::CredentialFailure => (
+            404,
+            serde_json::json!({
+                "RequestId": "mock",
+                "Code": "InvalidAccessKeyId.NotFound",
+                "Message": "Specified access key is not found.",
+            })
+            .to_string(),
+        ),
         Behavior::Throttle => (
             429,
             serde_json::json!({
@@ -536,6 +548,44 @@ async fn deleting_an_absent_record_succeeds() {
         .delete_txt(&handle)
         .await
         .expect("cleanup is idempotent");
+}
+
+/// 🔐 A credential failure during cleanup is not "the record is already gone".
+///
+/// 📌 `InvalidAccessKeyId.NotFound` arrives as HTTP 404 and shares the
+/// `NotFound` suffix with the record codes, so classifying it as a missing
+/// record made `delete_txt` answer `Ok`, forget the handle, and leave the TXT
+/// record published with nothing left that knew how to remove it. The handle has
+/// to survive so a retry with working credentials can still clean up 👻📡.
+#[tokio::test]
+async fn a_credential_failure_during_cleanup_leaves_the_record_reachable() {
+    let api = MockApi::start();
+    let provider = provider(&api);
+    let handle = provider
+        .upsert_txt("_acme-challenge.example.com", "value-a", 600)
+        .await
+        .expect("publish");
+
+    api.set_behavior(Behavior::CredentialFailure);
+    let error = provider
+        .delete_txt(&handle)
+        .await
+        .expect_err("a credential failure is not a completed cleanup");
+    assert!(matches!(error, DnsError::Api(_)), "{error:?}");
+    assert_eq!(
+        api.values_at("_acme-challenge"),
+        ["value-a"],
+        "the record is still published, so the failure must not be reported as done"
+    );
+
+    // 🧹 The handle is kept, so the same cleanup succeeds once the credential
+    // works again instead of orphaning the record.
+    api.set_behavior(Behavior::Normal);
+    provider
+        .delete_txt(&handle)
+        .await
+        .expect("the retry removes it");
+    assert!(api.values_at("_acme-challenge").is_empty());
 }
 
 /// 🧹 A create whose ownership remark fails is rolled back, not left behind.
