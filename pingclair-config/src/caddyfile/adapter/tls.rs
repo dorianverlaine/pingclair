@@ -386,10 +386,16 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
     }
 
     // 🛡️ A local issuer must never fall through to manual or public issuance.
-    if tls.internal && (tls.auto || tls.cert.is_some() || tls.acme_email.is_some()) {
+    if tls.internal
+        && (tls.auto
+            || tls.cert.is_some()
+            || tls.acme_email.is_some()
+            || tls.dns_challenge.is_some())
+    {
         return Err(AdapterError::InvalidArgument(
             "tls".into(),
-            "internal cannot be combined with auto, cert/key, or an ACME email".into(),
+            "internal cannot be combined with auto, cert/key, an ACME email, or DNS-01 options"
+                .into(),
         ));
     }
 
@@ -708,7 +714,7 @@ mod dns_challenge_tests {
     fn the_site_options_all_reach_one_challenge() {
         let challenge = challenge_of(
             r#"
-            localhost {
+            app.example.test {
                 tls {
                     dns cloudflare secret-token
                     resolvers 1.1.1.1 8.8.8.8
@@ -836,6 +842,229 @@ mod dns_challenge_tests {
                 .is_none(),
             "an internally issued site acquired a DNS-01 challenge"
         );
+    }
+
+    /// 📡 `tls { dns … }` enables automatic public certificate management even
+    /// without an explicit `auto` keyword (#348).
+    #[test]
+    fn dns_block_enables_automatic_tls_without_explicit_auto() {
+        let config = config_of(
+            r#"
+            {
+                email admin@example.com
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let tls = config.servers[0].tls.as_ref().expect("tls config");
+        assert!(tls.auto, "dns challenge must enable automatic issuance");
+        assert!(!tls.internal);
+        assert!(tls.dns_challenge.is_some());
+
+        // 🚫 `auto_https off` disables ACME acquisition globally, so combining
+        // it with `tls { dns … }` (whose only issuer is ACME) must fail closed.
+        let with_auto_https_off = crate::compile(
+            r#"
+            {
+                auto_https off
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        )
+        .expect_err("`auto_https off` + `tls { dns ... }` must be refused");
+        assert!(
+            with_auto_https_off.to_string().contains("auto_https off"),
+            "refusal must name `auto_https off`: {with_auto_https_off}"
+        );
+
+        // 🏛️ Global `local_certs` must not convert an explicit DNS-01 site
+        // into an internal-CA site.
+        let with_local_certs = config_of(
+            r#"
+            {
+                local_certs
+            }
+
+            app.example.com {
+                tls {
+                    dns cloudflare secret-token
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let local_tls = with_local_certs.servers[0].tls.as_ref().expect("tls");
+        assert!(local_tls.auto && !local_tls.internal);
+    }
+
+    /// 🔐 A `tls { … }` block that only tunes transport or policy options keeps
+    /// the site's default automatic certificate policy.
+    #[test]
+    fn tls_options_without_issuer_keep_automatic_tls() {
+        let public_site = config_of(
+            r#"
+            app.example.com {
+                tls {
+                    http3 off
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let public_tls = public_site.servers[0].tls.as_ref().expect("tls");
+        assert!(public_tls.auto && !public_tls.internal && !public_tls.http3);
+
+        let local_site = config_of(
+            r#"
+            localhost {
+                tls {
+                    http3 off
+                }
+                respond "ok"
+            }
+            "#,
+        );
+        let local_tls = local_site.servers[0].tls.as_ref().expect("tls");
+        assert!(local_tls.internal && !local_tls.auto && !local_tls.http3);
+    }
+
+    /// 🚫 Contradictory internal + DNS-01 or nameless DNS-01 sites are refused.
+    #[test]
+    fn dns_challenge_rejects_internal_or_nameless_sites() {
+        let combined = crate::compile(
+            r#"
+            app.example.com {
+                tls {
+                    internal
+                    dns cloudflare token
+                }
+            }
+            "#,
+        )
+        .expect_err("internal and dns cannot be combined");
+        assert!(combined.to_string().contains("internal"), "{combined}");
+
+        let nameless = crate::compile(
+            r#"
+            :443 {
+                tls {
+                    dns cloudflare token
+                }
+            }
+            "#,
+        )
+        .expect_err("a port-only site has no hostname for DNS-01 issuance");
+        assert!(nameless.to_string().contains("hostname"), "{nameless}");
+
+        // 🚫 IP literals, reserved `localhost` names, empty labels, and
+        // non-DNS strings cannot be ordered via ACME `Identifier::Dns`.
+        for invalid_name in ["localhost", "127.0.0.1", "example.com..", "not a hostname"] {
+            let json_cfg: pingclair_core::config::PingclairConfig =
+                serde_json::from_value(serde_json::json!({
+                    "servers": [{
+                        "name": invalid_name,
+                        "listen": [":443"],
+                        "tls": { "auto": true }
+                    }]
+                }))
+                .expect("json parses");
+            let error = crate::compiler::validate_config(&json_cfg)
+                .expect_err("invalid public issuance hostname must be refused");
+            assert!(
+                error.to_string().contains("hostname"),
+                "`{invalid_name}` refusal must mention hostname: {error}"
+            );
+        }
+
+        // 🎭 A valid primary hostname must not mask an invalid sibling name on
+        // the same site block or JSON `names` array.
+        let mixed_dsl = crate::compile("example.com, example.com.. {\n respond \"ok\"\n}\n")
+            .expect_err("mixed valid + invalid DSL site names must be refused");
+        assert!(
+            mixed_dsl.to_string().contains("example.com."),
+            "refusal must name the invalid sibling: {mixed_dsl}"
+        );
+
+        let mixed_json: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "names": ["example.com", "localhost"],
+                    "tls": { "auto": true }
+                }]
+            }))
+            .expect("json parses");
+        let mixed_json_err = crate::compiler::validate_config(&mixed_json)
+            .expect_err("mixed valid + invalid JSON site names must be refused");
+        assert!(
+            mixed_json_err.to_string().contains("localhost"),
+            "refusal must name the invalid sibling: {mixed_json_err}"
+        );
+
+        // 🚪 Colon-prefixed values that are not real `:<u16-port>` labels
+        // (`::1`, `:not-a-port`, `:65536`, `:0`) must not be exempted.
+        for bad in ["::1", ":not-a-port", ":65536", ":0"] {
+            let colon_json: pingclair_core::config::PingclairConfig =
+                serde_json::from_value(serde_json::json!({
+                    "servers": [{
+                        "name": "example.com",
+                        "names": ["example.com", bad],
+                        "tls": { "auto": true }
+                    }]
+                }))
+                .expect("json parses");
+            let err = crate::compiler::validate_config(&colon_json)
+                .expect_err("colon-prefixed non-port must be refused");
+            assert!(err.to_string().contains(bad), "{err}");
+        }
+
+        let valid_port_catch_all: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "names": ["example.com", ":443"],
+                    "tls": { "auto": true }
+                }]
+            }))
+            .expect("json parses");
+        crate::compiler::validate_config(&valid_port_catch_all)
+            .expect("real `:443` catch-all alongside a valid hostname passes");
+    }
+
+    /// 🧭 JSON documents with `dns_challenge` and omitted `auto` normalize to
+    /// automatic TLS just like Pingclairfiles.
+    #[test]
+    fn json_dns_challenge_enables_automatic_tls_after_normalization() {
+        let mut config: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "app.example.com",
+                    "tls": {
+                        "dns_challenge": {
+                            "provider": {
+                                "name": "cloudflare",
+                                "arguments": ["secret-token"]
+                            }
+                        }
+                    }
+                }]
+            }))
+            .expect("json config parses");
+        crate::compiler::normalize_global_options(&mut config);
+        crate::compiler::validate_config(&config).expect("normalized json validates");
+        assert!(config.servers[0].tls.as_ref().is_some_and(|tls| tls.auto));
     }
 }
 

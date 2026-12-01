@@ -920,6 +920,9 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 .map_err(|error| anyhow::anyhow!("❌ Configuration Error: {error}"))?;
             let label = if path == "-" { "<stdin>" } else { &path };
 
+            crate::certs::validate_tls_certificate_sources(&compiled)
+                .map_err(|error| anyhow::anyhow!("🔐 {error}"))?;
+
             // 🔐 Read and match manual pairs through the startup loader without
             // opening listeners or provisioning automatic certificates.
             for server in &compiled.servers {
@@ -978,6 +981,8 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             // passes it keeps working; it no longer changes anything.
             pingclair_config::compiler::validate_config(&config)
                 .map_err(|error| anyhow::anyhow!("❌ Validation failed: {error}"))?;
+            crate::certs::validate_tls_certificate_sources(&config)
+                .map_err(|error| anyhow::anyhow!("🔐 Validation failed: {error}"))?;
             let _ = validate;
             let json = if pretty {
                 serde_json::to_string_pretty(&config)

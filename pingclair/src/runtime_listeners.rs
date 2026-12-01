@@ -417,6 +417,8 @@ impl ConfigPublisher for RuntimeListeners {
         }
         pingclair_config::compiler::validate_config(config)
             .map_err(|error| ConfigApplyError::invalid(error.to_string()))?;
+        crate::certs::validate_tls_certificate_sources(config)
+            .map_err(|error| ConfigApplyError::invalid(error.to_string()))?;
 
         let prepared_document = match document {
             Some(document) => document.clone(),

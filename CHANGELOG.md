@@ -14,6 +14,20 @@ fact.
 
 ## [Unreleased]
 
+### 📡 `tls { dns … }` and non-issuer `tls` blocks enable automatic HTTPS
+
+A site configured with `tls { dns cloudflare <token> }` (or another `tls { … }`
+block that only tunes options like `http3 off`, `default_sni`, `client_auth`, or
+`renewal_window_ratio` without naming `internal` or `cert`/`key`) no longer
+needs an explicit `auto` keyword to participate in automatic certificate
+management (#348). Without `auto`, `public_issuance_domains` previously stayed
+empty, so stored certificates were not loaded and TLS handshakes failed.
+
+Automatic public issuance also now requires a valid multi-label DNS subject (or
+`*.domain.tld` wildcard) and is refused when combined with global
+`auto_https off`. Any TLS-terminating site without a usable certificate source
+is rejected at `validate`, `adapt`, startup, and Admin `/load`.
+
 ### 🚫 A configuration with nothing to serve is refused
 
 `pingclair validate` and `pingclair run` no longer accept a configuration that

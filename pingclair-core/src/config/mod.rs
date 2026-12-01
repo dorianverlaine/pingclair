@@ -23,7 +23,10 @@ pub use bind::{bind_listeners, bind_socket_host};
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
 pub use layer4::{Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher};
 pub use layer4_dynamic::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};
-pub use listener_tls::{CONVENTIONAL_HTTPS_PORT, listen_port};
+pub use listener_tls::{
+    CONVENTIONAL_HTTPS_PORT, is_catch_all_site_name, is_valid_public_issuance_name, listen_port,
+    validate_public_issuance_names,
+};
 pub use loader::ConfigLoader;
 pub use secret::SecretString;
 pub use shared_ports::{FoldedListener, SharedPortConflict, SharedPortFold, covering_wildcard};

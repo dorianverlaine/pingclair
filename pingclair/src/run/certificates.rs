@@ -11,7 +11,9 @@
 //! source — an `acme_server` site, a DNS provider it does not ship — are
 //! refused here rather than discovered at the first renewal.
 
-use crate::certs::{public_issuance_domains, site_names, site_renewal_windows};
+use crate::certs::{
+    public_issuance_domains, site_names, site_renewal_windows, validate_tls_certificate_sources,
+};
 use crate::paths::tls_store_dir_with;
 use std::sync::Arc;
 
@@ -126,6 +128,10 @@ pub(super) fn prepare(
             manual: Vec::new(),
         });
     }
+
+    // 🔐 Refuse any TLS-terminating site with no certificate source before
+    // opening the TLS store or starting listeners that would drop handshakes.
+    validate_tls_certificate_sources(config)?;
 
     // 🗄️ Said out loud because it is the one setting whose effect is invisible
     // from the outside: two deployments that name the same store share a trust
