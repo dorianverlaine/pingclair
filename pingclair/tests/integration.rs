@@ -7915,6 +7915,25 @@ fn test_cli_surface_commands() {
             .all(|record| record["module_name"].is_string() && record["module_type"].is_string()),
         "every record carries a name and a kind: {modules_value}"
     );
+    // 🕵️‍♂️📦 Caddy's DNS providers arrive as plugins, so its `--skip-standard`
+    // prints them. Reporting them as `standard` dropped all three from the one
+    // listing a capability check reads before it decides whether DNS-01 is
+    // available at all (#350).
+    let plugins = Command::new(bin)
+        .args(["list-modules", "--skip-standard"])
+        .output()
+        .unwrap();
+    let plugin_listing = String::from_utf8_lossy(&plugins.stdout);
+    for provider in ["alidns", "cloudflare", "dnspod"] {
+        assert!(
+            plugin_listing.contains(&format!("dns.providers.{provider}")),
+            "--skip-standard must keep `dns.providers.{provider}`: {plugin_listing}"
+        );
+    }
+    assert!(
+        !plugin_listing.contains("http.handlers.static_response"),
+        "--skip-standard must drop the standard modules: {plugin_listing}"
+    );
 
     let build = Command::new(bin).args(["build-info"]).output().unwrap();
     assert!(String::from_utf8_lossy(&build.stdout).contains("pingclair"));

@@ -253,11 +253,21 @@ fn module_ids() -> Vec<String> {
 
 /// 🏷️ What kind of thing one printed name is, in Caddy's own vocabulary.
 ///
-/// `standard` means "a module a standard build of the server has", which is the
-/// only kind this build has: nothing here is a plugin.
+/// `standard` means "a module a standard build of the server has" and
+/// `non-standard` means it came from a plugin. This build has both kinds.
+///
+/// 🕵️‍♂️📦 The DNS providers are the plugin kind. Upstream registers none of them:
+/// every one arrives through `xcaddy` as a `caddy-dns/<vendor>` plugin, so
+/// `caddy list-modules --skip-standard` on a real build prints them and a
+/// standard-only build prints nothing for them. Reporting them as `standard`
+/// therefore hid exactly the modules a plugin-aware capability check looks for,
+/// and `dns.providers.cloudflare` disappeared from the answer to "can this build
+/// do DNS-01?" (#350).
 fn module_type(id: &str) -> &'static str {
     if id.starts_with("pingclair.") {
         "pingclair"
+    } else if id.starts_with("dns.providers.") {
+        "non-standard"
     } else {
         "standard"
     }
@@ -538,8 +548,10 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             skip_standard,
         } => {
             let ids = module_ids();
-            // 🚫 Every module here is standard, so `--skip-standard` prints
-            // nothing — the same answer a plugin-free Caddy build gives.
+            // 🚫 `--skip-standard` drops the modules a standard build would
+            // have and keeps the plugin ones, which is what the flag means
+            // upstream: a DNS provider is a plugin there too, so hiding it
+            // turned a capability check into a false negative.
             let ids: Vec<String> = ids
                 .into_iter()
                 .filter(|id| !(skip_standard && module_type(id) == "standard"))
@@ -1309,6 +1321,30 @@ mod tests {
         }
     }
 
+    /// 🕵️‍♂️📦 `--skip-standard` keeps the DNS providers, because upstream they
+    /// arrive as plugins.
+    ///
+    /// 🤡 Reporting all three as `standard` made the flag drop them, so a
+    /// capability check asking "does this build do DNS-01 with Cloudflare?"
+    /// answered no about a build that ships three providers (#350).
+    #[test]
+    fn skip_standard_keeps_the_dns_providers() {
+        let kept: Vec<String> = module_ids()
+            .into_iter()
+            .filter(|id| module_type(id) != "standard")
+            .collect();
+        for name in PLUGIN_MODULES {
+            assert!(
+                kept.contains(&name.to_string()),
+                "`--skip-standard` hides `{name}`, which a plugin build lists"
+            );
+        }
+        assert!(
+            !kept.contains(&"http.handlers.static_response".to_string()),
+            "`--skip-standard` still has to drop the standard modules"
+        );
+    }
+
     /// 🚩 No name may be printed that Caddy could also print while meaning
     /// something else, and none may be printed twice.
     ///
@@ -1391,6 +1427,8 @@ mod tests {
         for id in module_ids() {
             let expected = if id.starts_with("pingclair.") {
                 "pingclair"
+            } else if id.starts_with("dns.providers.") {
+                "non-standard"
             } else {
                 "standard"
             };
