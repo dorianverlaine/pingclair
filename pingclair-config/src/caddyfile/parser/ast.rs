@@ -797,9 +797,6 @@ pub enum Handler {
 
     /// IP, Referer-host, and User-Agent access policy.
     AccessControl(AccessControlConfig),
-
-    /// Plugin invocation
-    Plugin { name: String, args: Vec<Expr> },
 }
 
 /// 🔐 Basic authentication configuration.

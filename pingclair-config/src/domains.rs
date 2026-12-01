@@ -281,8 +281,7 @@ fn normalize_handler(handler: &mut HandlerConfig) {
         | HandlerConfig::LogName { .. }
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::RateLimit { .. }
-        | HandlerConfig::TryFiles { fallback: None, .. }
-        | HandlerConfig::Plugin { .. } => {}
+        | HandlerConfig::TryFiles { fallback: None, .. } => {}
     }
 }
 
@@ -565,8 +564,7 @@ fn validate_handler(site_label: &str, handler: &HandlerConfig) -> CompileResult<
         | HandlerConfig::LogName { .. }
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::RateLimit { .. }
-        | HandlerConfig::TryFiles { fallback: None, .. }
-        | HandlerConfig::Plugin { .. } => Ok(()),
+        | HandlerConfig::TryFiles { fallback: None, .. } => Ok(()),
     }
 }
 

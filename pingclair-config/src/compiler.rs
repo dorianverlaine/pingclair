@@ -1974,28 +1974,17 @@ fn pingclair_proxy_address_is_invalid(address: &str) -> bool {
     }
 }
 
-/// 🚫 Rejects handlers the server cannot actually execute.
+/// 🚫 Rejects handlers the server cannot execute.
 ///
 /// A configuration that validates and then does nothing is the worst of both
 /// worlds: the operator believes a rule is in force and no error ever says
-/// otherwise. `plugin` was exactly that — `{"type":"plugin","name":"totally-
-/// fictional"}` passed validation, and at request time the H1/H2 dispatcher
-/// fell through to a catch-all that returned "not handled" without a word in
-/// the log. A route meant to authenticate or filter would simply be absent.
-///
-/// The plugin system is a stub, not a feature (`pingclair-plugin` has no
-/// callers), so the honest answer is to refuse the configuration up front.
-/// Living here rather than in the DSL adapter is deliberate: the Admin API
-/// deserializes straight into core types, so an adapter-only check is a
-/// bypass — see the note on `validate_config` being the single validation path.
+/// otherwise. Living here rather than in the DSL adapter is deliberate: the
+/// Admin API deserializes straight into core types, so an adapter-only check is
+/// a bypass — see the note on `validate_config` being the single validation
+/// path. (`"type": "plugin"` JSON is refused even earlier at deserialization
+/// because `HandlerConfig` has no `Plugin` variant.)
 fn reject_unimplemented_handler(handler: &HandlerConfig) -> CompileResult<()> {
     match handler {
-        HandlerConfig::Plugin { name, .. } => Err(CompileError::InvalidRoute {
-            message: format!(
-                "handler `plugin` is not implemented, so the route named `{name}` would \
-                 silently do nothing; the plugin system is planned but unwired"
-            ),
-        }),
         HandlerConfig::Templates { .. } => Ok(()),
         HandlerConfig::Map(_) => Ok(()),
         HandlerConfig::LogAppend(_) | HandlerConfig::LogName { .. } => Ok(()),
@@ -2263,7 +2252,6 @@ fn validate_basic_auth_credentials(handler: &HandlerConfig) -> CompileResult<()>
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AccessControl(_)
         | HandlerConfig::AcmeServer(_)
-        | HandlerConfig::Plugin { .. }
         | HandlerConfig::Templates { .. } => Ok(()),
     }
 }
@@ -4253,20 +4241,6 @@ fn compile_handler(
                 denied_user_agents: access.denied_user_agents.clone(),
             }))
         }
-
-        Handler::Plugin { name, args } => {
-            let args_str = args
-                .iter()
-                .map(|e| match e {
-                    Expr::String(s) => s.clone(),
-                    _ => format!("{e:?}"),
-                })
-                .collect();
-            Ok(HandlerConfig::Plugin {
-                name: name.clone(),
-                args: args_str,
-            })
-        }
     }
 }
 
@@ -4907,23 +4881,18 @@ mod tests {
 
 // MARK: - Fail-closed handler validation
 
-/// 🚫 The `plugin` handler is parsed but not wired to anything, so a route
-/// using it would accept traffic and silently do nothing. These tests pin the
-/// rejection to `validate_config` — the single validation path — rather than
-/// to the Caddyfile adapter, because a JSON config reaches the same structs
-/// without ever touching the DSL. A guard that only lives in the adapter is
-/// not a guard.
+/// 🚫 Pinning fail-closed validation on direct JSON / `PingclairConfig` inputs.
+///
+/// The DSL adapter rejects unsupported syntax on its own path, while JSON
+/// configs (files and the Admin API) bypass the adapter and deserialize
+/// straight into core structs. These tests pin both halves: legacy
+/// `{"type": "plugin"}` JSON is refused at deserialization, and nested
+/// container handlers recurse through `validate_config` without dropping
+/// unimplemented or invalid inner handlers.
 #[cfg(test)]
 mod fail_closed_handler_tests {
     use super::*;
     use pingclair_core::config::{HandlerConfig, PingclairConfig, RouteConfig, ServerConfig};
-
-    fn plugin() -> HandlerConfig {
-        HandlerConfig::Plugin {
-            name: "not-a-real-plugin".to_string(),
-            args: vec![],
-        }
-    }
 
     fn harmless() -> HandlerConfig {
         HandlerConfig::Respond {
@@ -5330,26 +5299,57 @@ mod fail_closed_handler_tests {
 
     fn rejection_for(handler: HandlerConfig) -> String {
         match validate_config(&config_with(handler)) {
-            Ok(()) => panic!("an unimplemented handler was accepted"),
+            Ok(()) => panic!("an invalid/unimplemented handler was accepted"),
             Err(error) => error.to_string(),
         }
     }
 
-    #[test]
-    fn a_bare_plugin_route_is_rejected_by_name() {
-        let message = rejection_for(plugin());
-        assert!(
-            message.contains("not-a-real-plugin"),
-            "the rejection must name the offending route: {message}"
-        );
-        assert!(
-            message.contains("plugin"),
-            "the rejection must name the handler: {message}"
-        );
+    fn invalid_informational_respond() -> HandlerConfig {
+        HandlerConfig::Respond {
+            status: Some(103),
+            body: None,
+            headers: std::collections::BTreeMap::new(),
+        }
     }
 
     #[test]
-    fn a_plugin_nested_in_any_container_is_still_rejected() {
+    fn legacy_plugin_json_is_refused_during_deserialization() {
+        let plugin_json = serde_json::json!({
+            "type": "plugin",
+            "name": "not-a-real-plugin",
+            "args": []
+        });
+        let doc = serde_json::json!({
+            "servers": [{
+                "listen": ["127.0.0.1:8080"],
+                "routes": [{
+                    "path": "/*",
+                    "handler": plugin_json.clone()
+                }]
+            }]
+        });
+        let err = serde_json::from_value::<PingclairConfig>(doc)
+            .expect_err("legacy JSON plugin handler must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("plugin"),
+            "deserialization rejection must name `plugin`, got: {message}"
+        );
+
+        let nested_pipeline = serde_json::json!({
+            "type": "pipeline",
+            "handlers": [
+                serde_json::to_value(CoreHandlerElement::plain(harmless())).unwrap(),
+                plugin_json
+            ]
+        });
+        let nested_err = serde_json::from_value::<HandlerConfig>(nested_pipeline)
+            .expect_err("nested JSON plugin handler must be rejected");
+        assert!(nested_err.to_string().contains("plugin"), "{nested_err}");
+    }
+
+    #[test]
+    fn an_invalid_handler_nested_in_any_container_is_still_rejected() {
         // 🪆 Each of these wraps other handlers, so the guard has to recurse.
         // A container that forgets to recurse turns the fail-closed rule into
         // "fails closed only at the top level", which is the same as off for
@@ -5360,14 +5360,14 @@ mod fail_closed_handler_tests {
                 HandlerConfig::Pipeline {
                     handlers: vec![
                         CoreHandlerElement::plain(harmless()),
-                        CoreHandlerElement::plain(plugin()),
+                        CoreHandlerElement::plain(invalid_informational_respond()),
                     ],
                 },
             ),
             (
                 "handle",
                 HandlerConfig::FirstMatch {
-                    handlers: vec![CoreHandlerElement::plain(plugin())],
+                    handlers: vec![CoreHandlerElement::plain(invalid_informational_respond())],
                 },
             ),
             (
@@ -5376,7 +5376,7 @@ mod fail_closed_handler_tests {
                     prefix: "/api".to_string(),
                     handlers: vec![
                         CoreHandlerElement::plain(harmless()),
-                        CoreHandlerElement::plain(plugin()),
+                        CoreHandlerElement::plain(invalid_informational_respond()),
                     ],
                 },
             ),
@@ -5385,7 +5385,7 @@ mod fail_closed_handler_tests {
                 HandlerConfig::TryFiles {
                     files: vec!["{path}".to_string()],
                     root: None,
-                    fallback: Some(Box::new(plugin())),
+                    fallback: Some(Box::new(invalid_informational_respond())),
                 },
             ),
             (
@@ -5394,7 +5394,7 @@ mod fail_closed_handler_tests {
                     handlers: vec![CoreHandlerElement::plain(HandlerConfig::Pipeline {
                         handlers: vec![
                             CoreHandlerElement::plain(harmless()),
-                            CoreHandlerElement::plain(plugin()),
+                            CoreHandlerElement::plain(invalid_informational_respond()),
                         ],
                     })],
                 },
@@ -5405,7 +5405,7 @@ mod fail_closed_handler_tests {
                     handlers: vec![CoreHandlerElement::plain(HandlerConfig::TryFiles {
                         files: vec!["{path}".to_string()],
                         root: None,
-                        fallback: Some(Box::new(plugin())),
+                        fallback: Some(Box::new(invalid_informational_respond())),
                     })],
                 },
             ),
@@ -5414,8 +5414,8 @@ mod fail_closed_handler_tests {
         for (description, handler) in containers {
             let message = rejection_for(handler);
             assert!(
-                message.contains("not-a-real-plugin"),
-                "a plugin nested in {description} was not reported: {message}"
+                message.contains("103"),
+                "an invalid handler nested in {description} was not reported: {message}"
             );
         }
     }

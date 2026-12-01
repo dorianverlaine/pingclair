@@ -792,9 +792,6 @@ pub(super) fn handler_directive_name(handler: &Handler) -> &'static str {
         // middleware that guards what follows, so they belong with the other
         // guards — beside `basic_auth`, which is the one they most resemble.
         Handler::RateLimit(_) | Handler::Cors(_) | Handler::AccessControl(_) => "basic_auth",
-        // 🚫 A plugin is unranked on purpose: nothing here knows what it does,
-        // and unranked sorts last, after every handler that answers.
-        Handler::Plugin { .. } => "",
     }
 }
 
@@ -849,8 +846,7 @@ pub(super) fn handler_has_terminal(handler: &Handler) -> bool {
         | Handler::Vars(_)
         | Handler::Map(_)
         | Handler::Intercept(_)
-        | Handler::ForwardAuth(_)
-        | Handler::Plugin { .. } => false,
+        | Handler::ForwardAuth(_) => false,
     }
 }
 

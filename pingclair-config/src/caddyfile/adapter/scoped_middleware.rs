@@ -313,7 +313,6 @@ fn may_change_path(handler: &Handler) -> bool {
         | Handler::Handle(_)
         | Handler::HandleGroup(_)
         | Handler::HandlePath { .. }
-        | Handler::Plugin { .. }
         | Handler::Proxy(_)
         | Handler::Respond(_)
         | Handler::Error(_)
@@ -358,8 +357,7 @@ fn is_site_middleware(handler: &Handler) -> bool {
         | Handler::Pipeline(_)
         | Handler::Handle(_)
         | Handler::HandleGroup(_)
-        | Handler::HandlePath { .. }
-        | Handler::Plugin { .. } => false,
+        | Handler::HandlePath { .. } => false,
     }
 }
 

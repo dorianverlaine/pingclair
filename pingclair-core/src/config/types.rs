@@ -2144,9 +2144,6 @@ pub enum HandlerConfig {
         /// which had it before `try_files` was reachable from the DSL.
         fallback: Option<Box<HandlerConfig>>,
     },
-
-    /// Plugin invocation
-    Plugin { name: String, args: Vec<String> },
 }
 
 /// 🔐 One `copy_headers` mapping: the auth response header `from` is copied

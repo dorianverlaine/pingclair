@@ -403,7 +403,6 @@ pub fn evaluate_response_handlers(
             | HandlerConfig::Cors { .. }
             | HandlerConfig::AccessControl(_)
             | HandlerConfig::TryFiles { .. }
-            | HandlerConfig::Plugin { .. }
             | HandlerConfig::AcmeServer(_)
             | HandlerConfig::HandleErrors { .. }
             | HandlerConfig::FirstMatch { .. }

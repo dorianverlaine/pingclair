@@ -379,6 +379,50 @@ stable release, alpha preview, and `main` are tracked on the
 measurement conditions on the
 [benchmarks page](https://pingclair.com/project/benchmarks/).
 
+### 🔌 Third-party Caddy modules and extensions
+
+Can I run my Caddy plugins here? Neither server uses an in-process dynamic
+plugin loader:
+
+- **Caddy** registers Go modules at compile time when their package is
+  imported, so adding one means rebuilding the binary (for example with
+  `xcaddy`). There is no shared library, ABI, or version negotiation.
+- **nginx** provides `load_module`, gated on an exact version match and
+  build-signature string, welding each compiled module to a single build.
+
+In both ecosystems capabilities are composed at build time. What a migrating
+Caddyfile encounters here is whether a capability exists, not a missing loader:
+roughly 40 common third-party Caddy directives carry actionable diagnostics
+(and `pingclair adapt --report` inventories them in one pass).
+
+Legitimate extension shapes in Pingclair are:
+
+1. **A core directive** for behavior on the HTTP or Layer 4 request path, keeping
+   one validated configuration surface and uniform HTTP/1.1, HTTP/2, and HTTP/3
+   enforcement without a process boundary.
+2. **An external protocol boundary** (`forward_auth`, ACME DNS-01 providers, or
+   an upstream service behind `reverse_proxy`) where the decision or runtime
+   genuinely belongs outside the HTTP server process.
+3. **A Cargo build dependency** compiled into a custom binary, so version skew
+   is a compile error rather than a runtime ABI mismatch.
+
+Capabilities deliberately kept out of this binary and their reasons:
+
+- **Forward proxy and proxy-camouflage protocols** (`forward_proxy`): a
+  `CONNECT` proxy carries open-relay security and administrative boundaries
+  distinct from an origin reverse proxy.
+- **Shell execution and process supervision** (`exec`, `supervisor`,
+  command-spawning `webhook`): executing arbitrary commands from configuration or
+  HTTP traffic violates the server privilege boundary; systemd or the container
+  runtime owns process supervision.
+- **In-process WAF** (`coraza_waf`): evaluating arbitrary external rule engines
+  on the proxy hot path couples external crash domains into every worker; run a
+  dedicated WAF in front of Pingclair or behind `reverse_proxy`.
+- **Embedded language runtimes** (`frankenphp` / `php_server`, `python`):
+  coupling a PHP or Python interpreter lifecycle turns the reverse proxy into an
+  application server; connect to PHP-FPM over `php_fastcgi` or WSGI/ASGI
+  servers behind `reverse_proxy`.
+
 ## 🤝 Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. It
