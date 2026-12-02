@@ -24,9 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const CLOUDFLARE_IPS_V4_URL: &str = "https://www.cloudflare.com/ips-v4";
 /// ☁️ Official Cloudflare IPv6 edge CIDR list.
 pub const CLOUDFLARE_IPS_V6_URL: &str = "https://www.cloudflare.com/ips-v6";
-/// 🧪 Optional base URL override (e.g. `http://127.0.0.1:<port>`) serving
-/// `/ips-v4` and `/ips-v6` for local/offline tests; non-loopback `http://`
-/// remains refused by [`BoundedHttpClient`].
+/// 🧪 Optional loopback-only base URL override (`http://127.0.0.1:<port>` etc.)
+/// serving `/ips-v4` and `/ips-v6` for local tests; non-loopback hosts are rejected.
 pub const CLOUDFLARE_BASE_URL_ENV: &str = "PINGCLAIR_CLOUDFLARE_IPS_BASE_URL";
 /// 🧱 Hard per-feed response size ceiling (64 KiB).
 pub const MAX_FEED_BYTES: usize = 64 * 1024;
@@ -173,13 +172,19 @@ pub struct CloudflareIpFeed {
 impl CloudflareIpFeed {
     const PROVIDER: &'static str = "cloudflare";
 
-    /// Builds a feed targeting official Cloudflare endpoints (or
-    /// `PINGCLAIR_CLOUDFLARE_IPS_BASE_URL` when set).
+    /// Builds a feed targeting official Cloudflare endpoints (or a validated
+    /// loopback `PINGCLAIR_CLOUDFLARE_IPS_BASE_URL` test override when set).
     pub fn new(interval: Duration, timeout: Duration) -> Result<Self, String> {
         let (v4_url, v6_url) = match std::env::var(CLOUDFLARE_BASE_URL_ENV) {
             Ok(base) if !base.trim().is_empty() => {
-                let trimmed = base.trim().trim_end_matches('/');
-                (format!("{trimmed}/ips-v4"), format!("{trimmed}/ips-v6"))
+                let validated = pingclair_tls::http_fetch::validate_loopback_base_url(&base)
+                    .map_err(|error| format!("{CLOUDFLARE_BASE_URL_ENV}: {error}"))?;
+                tracing::warn!(
+                    env = CLOUDFLARE_BASE_URL_ENV,
+                    base = %validated,
+                    "🧪 Overriding Cloudflare trusted-proxy IP feeds with loopback base URL"
+                );
+                (format!("{validated}/ips-v4"), format!("{validated}/ips-v6"))
             }
             _ => (
                 CLOUDFLARE_IPS_V4_URL.to_string(),
@@ -189,8 +194,8 @@ impl CloudflareIpFeed {
         Self::with_urls(v4_url, v6_url, interval, timeout)
     }
 
-    /// Builds a feed with explicit `ips-v4` and `ips-v6` URLs (useful for tests).
-    pub fn with_urls(
+    /// Builds a feed with explicit `ips-v4` and `ips-v6` URLs.
+    fn with_urls(
         v4_url: impl Into<String>,
         v6_url: impl Into<String>,
         interval: Duration,
@@ -324,6 +329,20 @@ impl CloudflareIpFeed {
         Ok(networks)
     }
 
+    /// Chooses the next refresh delay. When no valid snapshot has ever loaded,
+    /// retries use bounded backoff (`5s`..`60s`, capped by `interval`) so a brief
+    /// startup outage recovers promptly without waiting a full `1h` cycle.
+    fn next_refresh_delay(&self, tick: u64) -> Duration {
+        let base = if self.snapshot.load().is_empty() && self.consecutive_failures() > 0 {
+            let shift = self.consecutive_failures().saturating_sub(1).min(4);
+            let backoff_secs = 5u64.saturating_mul(1u64 << shift).min(60);
+            self.interval.min(Duration::from_secs(backoff_secs))
+        } else {
+            self.interval
+        };
+        jittered_delay(base, self.salt ^ tick)
+    }
+
     /// Periodically refreshes this feed using jittered delays until `stop` triggers.
     pub async fn run_refresh_loop_until(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
         let mut tick = 0u64;
@@ -332,7 +351,7 @@ impl CloudflareIpFeed {
                 break;
             }
             tick = tick.wrapping_add(1);
-            let delay = jittered_delay(self.interval, self.salt ^ tick);
+            let delay = self.next_refresh_delay(tick);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {
                     let _ = self.refresh_once().await;
@@ -351,7 +370,7 @@ impl CloudflareIpFeed {
         let mut tick = 0u64;
         loop {
             tick = tick.wrapping_add(1);
-            let delay = jittered_delay(self.interval, self.salt ^ tick);
+            let delay = self.next_refresh_delay(tick);
             tokio::time::sleep(delay).await;
             let _ = self.refresh_once().await;
         }
@@ -685,5 +704,30 @@ mod tests {
             let d = jittered_delay(short, salt);
             assert!(d >= short && d <= Duration::from_millis(220));
         }
+    }
+
+    #[test]
+    fn empty_initial_snapshot_uses_short_recovery_backoff() {
+        let feed = CloudflareIpFeed::with_urls(
+            "http://127.0.0.1:1/ips-v4",
+            "http://127.0.0.1:1/ips-v6",
+            Duration::from_secs(3600),
+            Duration::from_secs(5),
+        )
+        .expect("feed");
+        feed.consecutive_failures.store(1, Ordering::Release);
+        let first_retry = feed.next_refresh_delay(1);
+        assert!(
+            first_retry >= Duration::from_secs(5) && first_retry <= Duration::from_secs(6),
+            "empty snapshot should retry promptly (~5s), got {first_retry:?}"
+        );
+
+        feed.snapshot
+            .store(Arc::new(vec!["127.0.0.1/32".parse().unwrap()]));
+        let steady_retry = feed.next_refresh_delay(2);
+        assert!(
+            steady_retry >= Duration::from_secs(3600),
+            "loaded snapshot keeps configured interval, got {steady_retry:?}"
+        );
     }
 }

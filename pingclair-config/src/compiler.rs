@@ -1257,8 +1257,31 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             }
         }
     }
+    let mut cloudflare_schedule: Option<(u64, u64)> = None;
+    let mut record_source =
+        |source: &pingclair_core::config::TrustedProxySource| -> CompileResult<()> {
+            validate_trusted_proxy_source(source)?;
+            match source {
+                pingclair_core::config::TrustedProxySource::Cloudflare {
+                    interval_ms,
+                    timeout_ms,
+                } => {
+                    let schedule = (*interval_ms, *timeout_ms);
+                    if let Some(previous) = cloudflare_schedule {
+                        if previous != schedule {
+                            return Err(CompileError::InvalidServer {
+                                message: "conflicting trusted_proxies cloudflare schedules across scopes; use one shared interval and timeout".to_string(),
+                            });
+                        }
+                    } else {
+                        cloudflare_schedule = Some(schedule);
+                    }
+                }
+            }
+            Ok(())
+        };
     for source in &config.global.trusted_proxy_sources {
-        validate_trusted_proxy_source(source)?;
+        record_source(source)?;
     }
     for (address, options) in &config.global.listener_options {
         if let Some(rules) = &options.trusted_proxies {
@@ -1276,7 +1299,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         }
         if let Some(sources) = &options.trusted_proxy_sources {
             for source in sources {
-                validate_trusted_proxy_source(source)?;
+                record_source(source)?;
             }
         }
     }

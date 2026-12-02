@@ -2866,9 +2866,18 @@ mod fail_closed_tests {
             "{\n    servers {\n        trusted_proxies cloudflare {\n            timeout 0ms\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
             "{\n    servers {\n        trusted_proxies cloudflare {\n            unknown 10s\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
             "{\n    servers {\n        trusted_proxies cloudflare {\n            interval 1m\n            interval 2m\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+            "{\n    servers {\n        trusted_proxies cloudflare {\n            interval 1h\n        }\n    }\n    servers :8443 {\n        trusted_proxies cloudflare {\n            interval 5m\n        }\n    }\n}\n:8443 {\n    respond \"x\"\n}",
         ] {
             assert!(crate::compile(bad).is_err(), "expected refusal for:\n{bad}");
         }
+
+        // Identical schedule across scopes deduplicates cleanly into one shared feed.
+        assert!(
+            crate::compile(
+                "{\n    servers {\n        trusted_proxies cloudflare {\n            interval 15m\n        }\n    }\n    servers :8443 {\n        trusted_proxies cloudflare {\n            interval 15m\n        }\n    }\n}\n:8443 {\n    respond \"x\"\n}"
+            )
+            .is_ok()
+        );
     }
 
     /// 📌 The bare address list is this build's own top-level option, which

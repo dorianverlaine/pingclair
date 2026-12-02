@@ -114,18 +114,40 @@ impl BoundedHttpClient {
 fn validate_fetch_uri(uri: &Uri, raw: &str) -> Result<(), String> {
     match uri.scheme_str() {
         Some("https") => Ok(()),
-        Some("http") => {
-            let host = uri.host().unwrap_or("");
-            if matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost") {
-                Ok(())
-            } else {
-                Err(format!(
-                    "refusing insecure cleartext HTTP URL `{raw}` for non-loopback host"
-                ))
-            }
-        }
+        Some("http") if is_loopback_uri(uri) => Ok(()),
+        Some("http") => Err(format!(
+            "refusing insecure cleartext HTTP URL `{raw}` for non-loopback host"
+        )),
         other => Err(format!(
             "unsupported URL scheme `{}` for `{raw}`",
+            other.unwrap_or("")
+        )),
+    }
+}
+
+/// 🔒 Returns whether `uri`'s host is explicitly a loopback address or `localhost`.
+pub fn is_loopback_uri(uri: &Uri) -> bool {
+    matches!(
+        uri.host().unwrap_or(""),
+        "127.0.0.1" | "::1" | "[::1]" | "localhost"
+    )
+}
+
+/// 🧪 Validates a test-only base URL override, restricting it strictly to loopback
+/// hosts (`127.0.0.1`, `[::1]`, `localhost`) over HTTP or HTTPS so test-env leftovers
+/// cannot redirect production trust decisions to a remote host.
+pub fn validate_loopback_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|error| format!("invalid loopback base URL `{raw}`: {error}"))?;
+    match uri.scheme_str() {
+        Some("http" | "https") if is_loopback_uri(&uri) => Ok(trimmed.to_string()),
+        Some("http" | "https") => Err(format!(
+            "override URL `{raw}` must target a loopback host (`127.0.0.1`, `[::1]`, or `localhost`)"
+        )),
+        other => Err(format!(
+            "unsupported override URL scheme `{}` for `{raw}`",
             other.unwrap_or("")
         )),
     }
@@ -166,6 +188,27 @@ mod tests {
             .await
             .expect_err("remote http must be refused");
         assert!(err.contains("insecure cleartext HTTP"), "{err}");
+
+        for bad in [
+            "https://evil.example",
+            "http://10.0.0.1:8080",
+            "ftp://127.0.0.1:21",
+        ] {
+            assert!(
+                validate_loopback_base_url(bad).is_err(),
+                "expected non-loopback override `{bad}` to be refused"
+            );
+        }
+        for ok in [
+            "http://127.0.0.1:8080/",
+            "https://localhost:8443",
+            "http://[::1]:9000",
+        ] {
+            assert!(
+                validate_loopback_base_url(ok).is_ok(),
+                "expected loopback override `{ok}` to be accepted"
+            );
+        }
     }
 
     #[tokio::test]
