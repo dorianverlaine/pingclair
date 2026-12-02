@@ -536,6 +536,12 @@ pub(super) static MATCHERS: &[Spec] = &[
     implemented("header"),
     implemented("header_regexp"),
     implemented("host"),
+    native_plugin(
+        "maxmind_geolocation",
+        "github.com/porech/caddy-maxmind-geolocation",
+        "maxmind_geolocation",
+        "Pingclair implements `maxmind_geolocation` country (`allow_countries`, `deny_countries`) and numeric ASN (`allow_asn`, `deny_asn`) filtering over operator-supplied `.mmdb` files; `subdivisions`, `metro_codes`, and `city` lookups stay outside this subset.",
+    ),
     implemented("method"),
     implemented("not"),
     implemented("path"),
@@ -551,11 +557,6 @@ pub(super) static MATCHERS: &[Spec] = &[
     recognised("vars_regexp"),
     // MARK: - Third-party Caddy modules
     plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
-    plugin_tracked(
-        "maxmind_geolocation",
-        "github.com/porech/caddy-maxmind-geolocation",
-        358,
-    ),
 ];
 
 /// 🧩 Third-party Caddy modules selected as arguments inside built-in options
@@ -969,6 +970,7 @@ mod tests {
                         .unwrap_or(target);
                     let known = directive(head)
                         .is_some_and(|spec| spec.support == Support::Implemented)
+                        || matcher(head).is_some_and(|spec| spec.support == Support::Implemented)
                         || global_option(head)
                             .is_some_and(|spec| spec.support == Support::Implemented)
                         || sub_option(target)

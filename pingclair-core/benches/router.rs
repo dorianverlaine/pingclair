@@ -9,9 +9,12 @@
 //! kind of request it slowed down rather than as one blended number.
 
 use divan::black_box;
-use pingclair_core::config::{HandlerConfig, IpRanges, Matcher, MatcherCondition, RouteConfig};
+use pingclair_core::config::{
+    HandlerConfig, IpRanges, Matcher, MatcherCondition, MaxmindGeolocationMatcher, RouteConfig,
+};
 use pingclair_core::server::{RequestAddresses, Router};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::LazyLock;
 
 fn main() {
@@ -19,6 +22,7 @@ fn main() {
     // whichever benchmark runs first does not pay for construction.
     LazyLock::force(&ROUTER);
     LazyLock::force(&IP_GUARDED);
+    LazyLock::force(&GEOIP_GUARDED);
     LazyLock::force(&WILDCARD);
     divan::main();
 }
@@ -180,6 +184,62 @@ fn ip_guard_miss() -> Option<usize> {
             "example.com",
             black_box(RequestAddresses::direct(
                 std::net::Ipv4Addr::new(203, 0, 113, 9).into(),
+            )),
+            "HTTP/1.1",
+            None,
+        )
+        .map(|route| route.index)
+}
+
+static GEOIP_GUARDED: LazyLock<Router> = LazyLock::new(|| {
+    let db_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/country_primary.mmdb")
+        .to_string_lossy()
+        .into_owned();
+    Router::new(vec![
+        route(
+            "/*",
+            Some(Matcher::MaxmindGeolocation(MaxmindGeolocationMatcher {
+                db_path,
+                allow_countries: vec!["US".into(), "TW".into()],
+                deny_countries: Vec::new(),
+                allow_asn: Vec::new(),
+                deny_asn: Vec::new(),
+            })),
+        ),
+        route("/*", None),
+    ])
+});
+
+#[divan::bench]
+fn geoip_country_match() -> Option<usize> {
+    let headers = http::HeaderMap::new();
+    GEOIP_GUARDED
+        .match_normalized_request(
+            black_box("/index.html"),
+            "GET",
+            &headers,
+            "example.com",
+            black_box(RequestAddresses::direct(
+                std::net::Ipv4Addr::new(203, 0, 113, 9).into(),
+            )),
+            "HTTP/1.1",
+            None,
+        )
+        .map(|route| route.index)
+}
+
+#[divan::bench]
+fn geoip_country_miss() -> Option<usize> {
+    let headers = http::HeaderMap::new();
+    GEOIP_GUARDED
+        .match_normalized_request(
+            black_box("/index.html"),
+            "GET",
+            &headers,
+            "example.com",
+            black_box(RequestAddresses::direct(
+                std::net::Ipv4Addr::new(192, 0, 2, 9).into(),
             )),
             "HTTP/1.1",
             None,

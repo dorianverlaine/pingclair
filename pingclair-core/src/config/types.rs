@@ -1434,6 +1434,10 @@ pub enum Matcher {
         split_path: Vec<String>,
     },
 
+    /// 🌍 Match by client country code or numeric ASN from a MaxMind DB
+    /// (`.mmdb`) file, aligned with `porech/caddy-maxmind-geolocation`.
+    MaxmindGeolocation(MaxmindGeolocationMatcher),
+
     /// AND combination
     And(Box<Matcher>, Box<Matcher>),
 
@@ -1507,6 +1511,7 @@ impl<'de> Deserialize<'de> for Matcher {
                 #[serde(default)]
                 split_path: Vec<String>,
             },
+            MaxmindGeolocation(MaxmindGeolocationMatcher),
             And(Box<Matcher>, Box<Matcher>),
             Or(Box<Matcher>, Box<Matcher>),
             Not(Box<Matcher>),
@@ -1589,6 +1594,7 @@ impl<'de> Deserialize<'de> for Matcher {
                 try_policy,
                 split_path,
             },
+            Repr::Tagged(Tagged::MaxmindGeolocation(geo)) => Matcher::MaxmindGeolocation(geo),
             Repr::Tagged(Tagged::And(left, right)) => Matcher::And(left, right),
             Repr::Tagged(Tagged::Or(left, right)) => Matcher::Or(left, right),
             Repr::Tagged(Tagged::Not(inner)) => Matcher::Not(inner),
@@ -1600,6 +1606,27 @@ impl<'de> Deserialize<'de> for Matcher {
             Repr::Legacy(Legacy::And(left, right)) => Matcher::And(left, right),
         })
     }
+}
+
+/// 🌍 Configuration for matching requests by country code and ASN from a
+/// compliant `.mmdb` database (`porech/caddy-maxmind-geolocation` semantics).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxmindGeolocationMatcher {
+    /// 📂 Path to an operator-supplied MaxMind DB (`.mmdb`) file.
+    pub db_path: String,
+    /// 🌍 Permitted ISO 3166-1 alpha-2 country codes (or `"UNK"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_countries: Vec<String>,
+    /// 🚫 Denied ISO 3166-1 alpha-2 country codes (`deny` takes precedence).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_countries: Vec<String>,
+    /// 🔢 Permitted numeric Autonomous System Numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_asn: Vec<u32>,
+    /// 🚫 Denied numeric Autonomous System Numbers (`deny` takes precedence).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_asn: Vec<u32>,
 }
 
 /// Matcher condition
@@ -4194,6 +4221,20 @@ mod tests {
                 try_policy: None,
                 split_path: Vec::new(),
             },
+            Matcher::MaxmindGeolocation(MaxmindGeolocationMatcher {
+                db_path: "/etc/pingclair/GeoLite2-City.mmdb".into(),
+                allow_countries: vec!["US".into(), "TW".into()],
+                deny_countries: vec!["KP".into()],
+                allow_asn: vec![64496],
+                deny_asn: vec![64512],
+            }),
+            Matcher::MaxmindGeolocation(MaxmindGeolocationMatcher {
+                db_path: "/etc/pingclair/GeoLite2-Country.mmdb".into(),
+                allow_countries: Vec::new(),
+                deny_countries: Vec::new(),
+                allow_asn: vec![64496],
+                deny_asn: Vec::new(),
+            }),
         ] {
             assert_eq!(round_trip(&matcher), matcher, "{matcher:?}");
         }

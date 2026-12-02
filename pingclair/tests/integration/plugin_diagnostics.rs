@@ -43,6 +43,12 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected cloudflare ip_source package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains(
+            "pingclair.matchers.maxmind_geolocation pingclair caddy_module=github.com/porech/caddy-maxmind-geolocation"
+        ),
+        "expected maxmind_geolocation matcher package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains("http.handlers.reverse_proxy pingclair\n"),
         "expected built-in module package in --packages output: {text}"
     );
@@ -82,6 +88,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
         (
             "pingclair.ip_sources.cloudflare",
             "github.com/WeidiDeng/caddy-cloudflare-ip",
+        ),
+        (
+            "pingclair.matchers.maxmind_geolocation",
+            "github.com/porech/caddy-maxmind-geolocation",
         ),
     ] {
         let row = find_row(name);

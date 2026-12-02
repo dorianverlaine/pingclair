@@ -14,6 +14,34 @@ fact.
 
 ## [Unreleased]
 
+### 🌍 Native `maxmind_geolocation` country and ASN request matcher
+
+Added native support for the Caddy-compatible `maxmind_geolocation` request
+matcher (`db_path`, `allow_countries`, `deny_countries`, `allow_asn`, `deny_asn`)
+using the `maxminddb` reader without introducing an `openssl-sys` dependency
+(#358).
+
+- **Database-agnostic record lookup:** reads `country.iso_code` and numeric
+  `autonomous_system_number` without assuming `GeoLite2` filenames, and also
+  accepts IPinfo MMDB records (`country_code`, flat two-letter `country`, and
+  string `asn: "AS..."`), so operator-supplied MaxMind GeoLite2, IP2Location
+  LITE, IPinfo Lite/Core/Plus/country-ASN, and DB-IP `.mmdb` files work
+  uniformly over IPv4 and IPv6.
+- **Load-time validation and shared cache:** `validate_config` (Pingclairfile,
+  CLI `validate`, startup, and Admin `/load`) verifies the `.mmdb` file and
+  checks that country or ASN fields exist when matching rules reference them,
+  failing closed rather than silently matching nobody. Opened databases live
+  in a weak process-wide in-memory cache (`MatcherNode::MaxmindGeolocation`)
+  so request-path evaluation performs zero disk I/O and shared listeners or
+  unchanged reloads reuse the preloaded MMDB.
+- **Scope and reloads:** follows `porech/caddy-maxmind-geolocation` permit-list
+  polarity (`deny_*` overrides `allow_*`, missing values map to `"UNK"` / `0`,
+  optional `AS` prefix accepted on numeric ASNs) and intentionally excludes
+  `subdivisions`, `metro_codes`, `city` lookups, automatic database downloads,
+  and live file watching (replacing an `.mmdb` on disk requires a reload or
+  restart). Promoted `maxmind_geolocation` to `Native` in `adapt --report` and
+  `pingclair.matchers.maxmind_geolocation` in `list-modules --packages`.
+
 ### ☁️ Dynamic `trusted_proxies cloudflare` CIDR synchronization
 
 `trusted_proxies cloudflare` (including optional `interval` and `timeout`

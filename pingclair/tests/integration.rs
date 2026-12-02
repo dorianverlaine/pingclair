@@ -64,6 +64,10 @@ mod plugin_diagnostics;
 #[path = "integration/cloudflare_trusted_proxies.rs"]
 mod cloudflare_trusted_proxies;
 
+// 🌍 Database-agnostic `maxmind_geolocation` country and ASN matching (#358).
+#[path = "integration/geoip.rs"]
+mod geoip;
+
 #[path = "integration/markdown_negotiation.rs"]
 mod markdown_negotiation;
 

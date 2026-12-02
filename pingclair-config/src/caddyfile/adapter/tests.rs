@@ -6092,4 +6092,73 @@ mod php_fastcgi_tests {
         let route = &config.servers[0].routes[0];
         assert!(matches!(&route.matcher, Some(Matcher::File { .. })));
     }
+
+    #[test]
+    fn maxmind_geolocation_matcher_parses_country_and_asn_variants() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures");
+        let combined = fixtures.join("combined_primary.mmdb");
+        let combined = combined.to_string_lossy();
+
+        let source = format!(
+            "example.com {{\n\
+             \t@allowed {{\n\
+             \t\tmaxmind_geolocation {{\n\
+             \t\t\tdb_path \"{combined}\"\n\
+             \t\t\tallow_countries us UNK\n\
+             \t\t\tdeny_countries KP\n\
+             \t\t\tallow_asn 64496 AS64512\n\
+             \t\t\tdeny_asn as15169\n\
+             \t\t}}\n\
+             \t}}\n\
+             \trespond @allowed \"ok\"\n\
+             }}"
+        );
+        let config = compile(&source).expect("valid maxmind_geolocation block compiles");
+        let Some(Matcher::MaxmindGeolocation(geo)) = &config.servers[0].routes[0].matcher else {
+            panic!("expected compiled MaxmindGeolocation matcher");
+        };
+        assert_eq!(geo.allow_countries, vec!["US", "UNK"]);
+        assert_eq!(geo.deny_countries, vec!["KP"]);
+        assert_eq!(geo.allow_asn, vec![64496, 64512]);
+        assert_eq!(geo.deny_asn, vec![15169]);
+
+        // `not { maxmind_geolocation { ... } }` preserves negation cleanly
+        let negated = format!(
+            "example.com {{\n\
+             \t@blocked {{\n\
+             \t\tnot {{\n\
+             \t\t\tmaxmind_geolocation {{\n\
+             \t\t\t\tdb_path \"{combined}\"\n\
+             \t\t\t\tdeny_countries RU\n\
+             \t\t\t}}\n\
+             \t\t}}\n\
+             \t}}\n\
+             \trespond @blocked 403\n\
+             }}"
+        );
+        let cfg_neg = compile(&negated).expect("negated maxmind_geolocation compiles");
+        assert!(matches!(
+            &cfg_neg.servers[0].routes[0].matcher,
+            Some(Matcher::Not(inner)) if matches!(inner.as_ref(), Matcher::MaxmindGeolocation(_))
+        ));
+
+        // Out-of-scope subdirectives (subdivisions, metro codes) and bad rules refuse cleanly
+        for bad in [
+            format!(
+                "example.com {{\n\t@g {{\n\t\tmaxmind_geolocation {{\n\t\t\tdb_path \"{combined}\"\n\t\t\tallow_subdivisions CA\n\t\t}}\n\t}}\n\trespond @g 200\n}}"
+            ),
+            format!(
+                "example.com {{\n\t@g {{\n\t\tmaxmind_geolocation {{\n\t\t\tdb_path \"{combined}\"\n\t\t\tdeny_metro_codes 501\n\t\t}}\n\t}}\n\trespond @g 200\n}}"
+            ),
+            format!(
+                "example.com {{\n\t@g {{\n\t\tmaxmind_geolocation {{\n\t\t\tdb_path \"{combined}\"\n\t\t\tallow_asn AS-EXAMPLE\n\t\t}}\n\t}}\n\trespond @g 200\n}}"
+            ),
+            format!(
+                "example.com {{\n\t@g {{\n\t\tmaxmind_geolocation {{\n\t\t\tdb_path \"{combined}\"\n\t\t}}\n\t}}\n\trespond @g 200\n}}"
+            ),
+        ] {
+            assert!(compile(&bad).is_err(), "expected failure for:\n{bad}");
+        }
+    }
 }

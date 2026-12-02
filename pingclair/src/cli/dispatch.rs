@@ -206,8 +206,11 @@ const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
 /// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
 /// to third-party Caddy modules in the adapter's diagnostic table.
-const NATIVE_PLUGIN_CAPABILITIES: [&str; 2] =
-    ["pingclair.layer4", "pingclair.ip_sources.cloudflare"];
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 3] = [
+    "pingclair.layer4",
+    "pingclair.ip_sources.cloudflare",
+    "pingclair.matchers.maxmind_geolocation",
+];
 
 /// 🧩 Every name `list-modules` prints, in the sorted order it prints them.
 ///
@@ -271,6 +274,7 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.layer4" => Some("layer4"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
+        "pingclair.matchers.maxmind_geolocation" => Some("maxmind_geolocation"),
         _ => None,
     };
     registry_key.and_then(pingclair_config::caddyfile::native_module_package)
@@ -1440,6 +1444,10 @@ mod tests {
         assert_eq!(
             super::caddy_module("pingclair.ip_sources.cloudflare"),
             Some("github.com/WeidiDeng/caddy-cloudflare-ip")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.matchers.maxmind_geolocation"),
+            Some("github.com/porech/caddy-maxmind-geolocation")
         );
         assert_eq!(super::caddy_module("http.handlers.reverse_proxy"), None);
     }

@@ -6,7 +6,7 @@
 //! This module defines every node produced by the parser.
 
 use crate::caddyfile::parser::lexer::Location;
-use pingclair_core::config::BasicAuthAlgorithm;
+use pingclair_core::config::{BasicAuthAlgorithm, MaxmindGeolocationMatcher};
 use std::collections::{BTreeMap, HashMap};
 
 /// A node with source location information
@@ -622,6 +622,9 @@ pub enum Matcher {
         /// ASCII path split delimiters.
         split_path: Vec<String>,
     },
+
+    /// 🌍 Match by client country code or numeric ASN from a `.mmdb` database.
+    MaxmindGeolocation(MaxmindGeolocationMatcher),
 
     /// Combined matchers with AND
     And(Box<Matcher>, Box<Matcher>),

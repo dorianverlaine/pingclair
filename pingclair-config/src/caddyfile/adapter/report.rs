@@ -620,9 +620,8 @@ mod tests {
 
 example.com {
     @blocked {
-        maxmind_geolocation {
+        geoip2 {
             db_path /var/lib/GeoIP/GeoLite2-Country.mmdb
-            deny_countries KP
         }
     }
     rate_limit 20 1m
@@ -651,7 +650,7 @@ example.com {
         assert!(rendered.contains("2 native, 1 tracked, 1 out-of-process, 1 refused"));
         assert!(rendered.contains("github.com/mholt/caddy-l4"));
         assert!(rendered.contains("github.com/mholt/caddy-ratelimit"));
-        assert!(rendered.contains("github.com/porech/caddy-maxmind-geolocation"));
+        assert!(rendered.contains("github.com/zhangjiayin/caddy-geoip2"));
         assert!(rendered.contains("github.com/greenpau/caddy-security"));
         assert!(rendered.contains("github.com/corazawaf/coraza-caddy/v2"));
         assert!(rendered.contains("Refused:"));

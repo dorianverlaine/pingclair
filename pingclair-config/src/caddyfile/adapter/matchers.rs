@@ -408,6 +408,135 @@ fn refuse_duplicate_regexp_matchers(block: &str, matchers: &[Matcher]) -> Result
 /// and aborted the process. Nothing legitimate nests more than a few deep.
 const MAX_MATCHER_NESTING: usize = 32;
 
+fn parse_geo_rule_list<T>(
+    subdirective: &str,
+    args: &[String],
+    out: &mut Vec<T>,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<(), AdapterError> {
+    if args.is_empty() {
+        return Err(AdapterError::ArgumentCount(subdirective.to_string(), 1, 0));
+    }
+    for arg in args {
+        let parsed = parse(arg)
+            .map_err(|msg| AdapterError::InvalidArgument(subdirective.to_string(), msg))?;
+        out.push(parsed);
+    }
+    Ok(())
+}
+
+fn parse_geoip_matcher(d: &Directive) -> Result<Matcher, AdapterError> {
+    if !d.args.is_empty() {
+        return Err(AdapterError::ArgumentCount(
+            "maxmind_geolocation".into(),
+            0,
+            d.args.len(),
+        ));
+    }
+    let Some(block) = &d.block else {
+        return Err(AdapterError::InvalidArgument(
+            "maxmind_geolocation".into(),
+            "expected a block with `db_path` and at least one allow_* or deny_* rule".into(),
+        ));
+    };
+
+    let mut db_path: Option<String> = None;
+    let mut allow_countries = Vec::new();
+    let mut deny_countries = Vec::new();
+    let mut allow_asn = Vec::new();
+    let mut deny_asn = Vec::new();
+
+    for sub in &block.directives {
+        if sub.block.is_some() {
+            return Err(AdapterError::BlockNotAllowed(format!(
+                "maxmind_geolocation {}",
+                sub.name
+            )));
+        }
+        match sub.name.as_str() {
+            "db_path" => {
+                if db_path.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "maxmind_geolocation db_path".into(),
+                        "duplicate `db_path` subdirective".into(),
+                    ));
+                }
+                let path = expect_one_argument(sub)?;
+                if path.trim().is_empty() {
+                    return Err(AdapterError::InvalidArgument(
+                        "maxmind_geolocation db_path".into(),
+                        "`db_path` must not be empty".into(),
+                    ));
+                }
+                db_path = Some(path.to_string());
+            }
+            "allow_countries" => parse_geo_rule_list(
+                "maxmind_geolocation allow_countries",
+                &sub.args,
+                &mut allow_countries,
+                pingclair_core::geoip::validate_country_code,
+            )?,
+            "deny_countries" => parse_geo_rule_list(
+                "maxmind_geolocation deny_countries",
+                &sub.args,
+                &mut deny_countries,
+                pingclair_core::geoip::validate_country_code,
+            )?,
+            "allow_asn" => parse_geo_rule_list(
+                "maxmind_geolocation allow_asn",
+                &sub.args,
+                &mut allow_asn,
+                pingclair_core::geoip::parse_asn_token,
+            )?,
+            "deny_asn" => parse_geo_rule_list(
+                "maxmind_geolocation deny_asn",
+                &sub.args,
+                &mut deny_asn,
+                pingclair_core::geoip::parse_asn_token,
+            )?,
+            "allow_subdivisions" | "deny_subdivisions" | "allow_metro_codes"
+            | "deny_metro_codes" | "allow_cities" | "deny_cities" => {
+                return Err(AdapterError::UnsupportedFeature(
+                    format!("maxmind_geolocation {}", sub.name),
+                    "only country (`allow_countries`, `deny_countries`) and numeric ASN (`allow_asn`, `deny_asn`) rules are supported".into(),
+                ));
+            }
+            other => {
+                return Err(AdapterError::UnknownDirective(format!(
+                    "maxmind_geolocation: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(db_path) = db_path else {
+        return Err(AdapterError::InvalidArgument(
+            "maxmind_geolocation".into(),
+            "`db_path` is required".into(),
+        ));
+    };
+    if allow_countries.is_empty()
+        && deny_countries.is_empty()
+        && allow_asn.is_empty()
+        && deny_asn.is_empty()
+    {
+        return Err(AdapterError::InvalidArgument(
+            "maxmind_geolocation".into(),
+            "at least one allow_* or deny_* rule is required".into(),
+        ));
+    }
+
+    Ok(Matcher::MaxmindGeolocation(
+        pingclair_core::config::MaxmindGeolocationMatcher {
+            db_path,
+            allow_countries,
+            deny_countries,
+            allow_asn,
+            deny_asn,
+        },
+    ))
+}
+
 pub(super) fn parse_single_matcher(d: &Directive) -> Result<Matcher, AdapterError> {
     parse_single_matcher_at(d, 0)
 }
@@ -495,6 +624,7 @@ pub(super) fn parse_single_matcher_at(
                 split_path,
             })
         }
+        "maxmind_geolocation" => parse_geoip_matcher(d),
         "not" => {
             let inner = if let Some(block) = &d.block {
                 let mut matchers = block

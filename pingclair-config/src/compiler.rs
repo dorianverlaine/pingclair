@@ -2984,6 +2984,13 @@ fn validate_matcher(matcher: &pingclair_core::config::Matcher) -> CompileResult<
         // 🧰 A `vars` matcher key in braces is a placeholder, and the same
         // short list answers it that answers a `file` matcher candidate.
         pingclair_core::config::Matcher::Vars { name, .. } => validate_vars_matcher_key(name),
+        pingclair_core::config::Matcher::MaxmindGeolocation(spec) => {
+            pingclair_core::geoip::validate_matcher_spec(spec).map_err(|err| {
+                CompileError::InvalidRoute {
+                    message: err.to_string(),
+                }
+            })
+        }
         pingclair_core::config::Matcher::Not(inner) => validate_matcher(inner),
         pingclair_core::config::Matcher::Path { .. }
         | pingclair_core::config::Matcher::Method { .. }
@@ -3833,6 +3840,7 @@ fn compile_matcher(
             try_policy: try_policy.clone(),
             split_path: split_path.clone(),
         },
+        Matcher::MaxmindGeolocation(spec) => CoreMatcher::MaxmindGeolocation(spec.clone()),
         Matcher::And(left, right) => CoreMatcher::And(
             Box::new(compile_matcher(left, matchers, depth + 1)?),
             Box::new(compile_matcher(right, matchers, depth + 1)?),
@@ -5543,5 +5551,81 @@ mod fail_closed_handler_tests {
             validate_config(&config_with(handler))
                 .expect("an implemented handler must still compile");
         }
+    }
+
+    #[test]
+    fn validate_config_checks_maxmind_db_and_schema_for_json_configs() {
+        use pingclair_core::config::{Matcher, MaxmindGeolocationMatcher};
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures");
+        let country_db = fixtures.join("country_primary.mmdb");
+        let asn_db = fixtures.join("asn_primary.mmdb");
+        let ipinfo_db = fixtures.join("ipinfo_lite_primary.mmdb");
+        let missing_db = fixtures.join("does_not_exist.mmdb");
+
+        let config_with_geo = |geo: MaxmindGeolocationMatcher| -> PingclairConfig {
+            let mut cfg = config_with(harmless());
+            cfg.servers[0].routes[0].matcher = Some(Matcher::MaxmindGeolocation(geo));
+            cfg
+        };
+
+        validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: country_db.to_string_lossy().into_owned(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect("country DB accepts country rules");
+
+        validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: ipinfo_db.to_string_lossy().into_owned(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: vec![13335],
+            deny_asn: Vec::new(),
+        }))
+        .expect("IPinfo Lite DB accepts both country and ASN rules");
+
+        let missing_str = missing_db.to_string_lossy().into_owned();
+        let missing_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: missing_str.clone(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect_err("missing DB must fail validation")
+        .to_string();
+        assert!(missing_err.contains(&missing_str), "{missing_err}");
+
+        let mismatch_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: country_db.to_string_lossy().into_owned(),
+            allow_countries: Vec::new(),
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: vec![64496],
+        }))
+        .expect_err("ASN rule against Country DB must fail validation")
+        .to_string();
+        assert!(
+            mismatch_err.contains("autonomous_system_number"),
+            "{mismatch_err}"
+        );
+
+        let country_on_asn_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: asn_db.to_string_lossy().into_owned(),
+            allow_countries: Vec::new(),
+            deny_countries: vec!["RU".into()],
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect_err("country rule against ASN DB must fail validation")
+        .to_string();
+        assert!(
+            country_on_asn_err.contains("country.iso_code"),
+            "{country_on_asn_err}"
+        );
     }
 }
