@@ -10,17 +10,17 @@
 //! listeners and unchanged reloads avoid rereading disk while swapped files
 //! load cleanly on the next reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::SystemTime;
 
 use maxminddb::{MaxMindDbError, Reader, WithinOptions};
 use serde::Deserialize;
 
-use crate::config::MaxmindGeolocationMatcher;
+use crate::config::{Geoip2Config, Geoip2VarsConfig, MaxmindGeolocationMatcher};
 use crate::{Error, Result};
 
 /// 🛡️ Upper bound on `.mmdb` file size loaded into memory (512 MiB).
@@ -45,6 +45,7 @@ struct SchemaProbeState {
     has_any_non_empty_record: bool,
     has_country_iso_code: bool,
     has_asn: bool,
+    has_valid_geoip2_record: bool,
     scanned_full: bool,
 }
 
@@ -470,28 +471,26 @@ fn fingerprint_file(db_path: &str) -> Result<MmdbFingerprint> {
     let path = Path::new(db_path);
     let canonical_path = std::fs::canonicalize(path).map_err(|err| {
         Error::Config(format!(
-            "failed to inspect maxmind_geolocation database at '{db_path}': {err}"
+            "failed to inspect MaxMind DB at '{db_path}': {err}"
         ))
     })?;
     let meta = std::fs::metadata(&canonical_path).map_err(|err| {
         Error::Config(format!(
-            "failed to inspect maxmind_geolocation database at '{db_path}': {err}"
+            "failed to inspect MaxMind DB at '{db_path}': {err}"
         ))
     })?;
     if !meta.is_file() {
         return Err(Error::Config(format!(
-            "maxmind_geolocation db_path '{db_path}' is not a regular file"
+            "MaxMind DB path '{db_path}' is not a regular file"
         )));
     }
     let len = meta.len();
     if len == 0 {
-        return Err(Error::Config(format!(
-            "maxmind_geolocation db_path '{db_path}' is empty"
-        )));
+        return Err(Error::Config(format!("MaxMind DB at '{db_path}' is empty")));
     }
     if len > MAX_MMDB_FILE_BYTES {
         return Err(Error::Config(format!(
-            "maxmind_geolocation db_path '{db_path}' exceeds maximum size of {MAX_MMDB_FILE_BYTES} bytes ({len} bytes)"
+            "MaxMind DB at '{db_path}' exceeds maximum size of {MAX_MMDB_FILE_BYTES} bytes ({len} bytes)"
         )));
     }
 
@@ -617,6 +616,993 @@ fn probe_schema(
     Ok(())
 }
 
+// MARK: - Site-level `geoip2` / `geoip2_vars` placeholder lookups
+
+/// 🗺️ Canonicalized `{geoip2.*}` placeholder values resolved for one request IP.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Geoip2Placeholders {
+    pub country_code: Option<String>,
+    pub country_name: Option<String>,
+    pub country_geoname_id: Option<String>,
+    pub country_is_eu: Option<String>,
+    pub continent_code: Option<String>,
+    pub continent_name: Option<String>,
+    pub continent_geoname_id: Option<String>,
+    pub subdivisions_1_iso_code: Option<String>,
+    pub subdivisions_1_name: Option<String>,
+    pub subdivisions_1_geoname_id: Option<String>,
+    pub city_name: Option<String>,
+    pub city_geoname_id: Option<String>,
+    pub postal_code: Option<String>,
+    pub location_latitude: Option<String>,
+    pub location_longitude: Option<String>,
+    pub location_time_zone: Option<String>,
+    pub location_accuracy_radius: Option<String>,
+    pub location_metro_code: Option<String>,
+    pub autonomous_system_number: Option<String>,
+    pub autonomous_system_organization: Option<String>,
+    pub as_domain: Option<String>,
+}
+
+impl Geoip2Placeholders {
+    /// 🔍 Returns the resolved value for a `{geoip2.<field>}` key (or `""`).
+    ///
+    /// Accepts either the full `"geoip2.<field>"` placeholder name or the bare
+    /// `<field>` suffix.
+    #[must_use]
+    pub fn get(&self, name: &str) -> &str {
+        let suffix = name.strip_prefix("geoip2.").unwrap_or(name);
+        match suffix {
+            "country_code" => self.country_code.as_deref().unwrap_or(""),
+            "country_name" => self.country_name.as_deref().unwrap_or(""),
+            "country_geoname_id" => self.country_geoname_id.as_deref().unwrap_or(""),
+            "country_is_eu" | "is_in_european_union" => self.country_is_eu.as_deref().unwrap_or(""),
+            "continent_code" => self.continent_code.as_deref().unwrap_or(""),
+            "continent_name" => self.continent_name.as_deref().unwrap_or(""),
+            "continent_geoname_id" => self.continent_geoname_id.as_deref().unwrap_or(""),
+            "subdivisions_1_iso_code" => self.subdivisions_1_iso_code.as_deref().unwrap_or(""),
+            "subdivisions_1_name" => self.subdivisions_1_name.as_deref().unwrap_or(""),
+            "subdivisions_1_geoname_id" => self.subdivisions_1_geoname_id.as_deref().unwrap_or(""),
+            "city_name" => self.city_name.as_deref().unwrap_or(""),
+            "city_geoname_id" => self.city_geoname_id.as_deref().unwrap_or(""),
+            "postal_code" => self.postal_code.as_deref().unwrap_or(""),
+            "location_latitude" => self.location_latitude.as_deref().unwrap_or(""),
+            "location_longitude" => self.location_longitude.as_deref().unwrap_or(""),
+            "location_time_zone" => self.location_time_zone.as_deref().unwrap_or(""),
+            "location_accuracy_radius" => self.location_accuracy_radius.as_deref().unwrap_or(""),
+            "location_metro_code" => self.location_metro_code.as_deref().unwrap_or(""),
+            "autonomous_system_number" => self.autonomous_system_number.as_deref().unwrap_or(""),
+            "autonomous_system_organization" => {
+                self.autonomous_system_organization.as_deref().unwrap_or("")
+            }
+            "as_domain" => self.as_domain.as_deref().unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    fn merge_record(&mut self, record: Geoip2Record<'_>) {
+        fn set_non_empty(slot: &mut Option<String>, candidate: Option<&str>) {
+            if slot.is_none()
+                && let Some(value) = candidate.map(str::trim).filter(|value| !value.is_empty())
+            {
+                *slot = Some(value.to_string());
+            }
+        }
+        fn set_u32(slot: &mut Option<String>, candidate: Option<u32>) {
+            if slot.is_none()
+                && let Some(value) = candidate
+            {
+                *slot = Some(value.to_string());
+            }
+        }
+
+        // Country
+        set_non_empty(&mut self.country_code, record.country_code());
+        set_non_empty(&mut self.country_name, record.country_name_value());
+        if let Some(country) = record.country.as_map() {
+            set_u32(&mut self.country_geoname_id, country.geoname_id.0);
+            if self.country_is_eu.is_none()
+                && let Some(is_eu) = country.is_in_european_union
+            {
+                self.country_is_eu = Some(if is_eu { "true" } else { "false" }.to_string());
+            }
+        }
+
+        // Continent
+        set_non_empty(&mut self.continent_code, record.continent_code_value());
+        set_non_empty(&mut self.continent_name, record.continent_name_value());
+        if let Some(continent) = record.continent.as_map() {
+            set_u32(&mut self.continent_geoname_id, continent.geoname_id.0);
+        }
+
+        // Subdivision 1 (or IPinfo flat region / region_code)
+        if let Some(sub) = record.subdivisions.first() {
+            set_non_empty(&mut self.subdivisions_1_iso_code, sub.iso_code);
+            set_non_empty(&mut self.subdivisions_1_name, sub.names.en_or_first());
+            set_u32(&mut self.subdivisions_1_geoname_id, sub.geoname_id.0);
+        }
+        set_non_empty(&mut self.subdivisions_1_iso_code, record.region_code);
+        set_non_empty(&mut self.subdivisions_1_name, record.region);
+
+        // City
+        set_non_empty(&mut self.city_name, record.city.name());
+        if let Some(city) = record.city.as_map() {
+            set_u32(&mut self.city_geoname_id, city.geoname_id.0);
+        }
+
+        // Postal
+        set_non_empty(
+            &mut self.postal_code,
+            record
+                .postal
+                .as_ref()
+                .and_then(|postal| postal.code)
+                .or(record.postal_code),
+        );
+
+        // Location
+        if self.location_latitude.is_none()
+            && let Some(lat) = record
+                .location
+                .as_ref()
+                .and_then(|loc| loc.latitude.0)
+                .or(record.latitude.0)
+                .filter(|val| val.is_finite())
+        {
+            self.location_latitude = Some(lat.to_string());
+        }
+        if self.location_longitude.is_none()
+            && let Some(lon) = record
+                .location
+                .as_ref()
+                .and_then(|loc| loc.longitude.0)
+                .or(record.longitude.0)
+                .filter(|val| val.is_finite())
+        {
+            self.location_longitude = Some(lon.to_string());
+        }
+        set_non_empty(
+            &mut self.location_time_zone,
+            record
+                .location
+                .as_ref()
+                .and_then(|loc| loc.time_zone)
+                .or(record.timezone)
+                .or(record.time_zone),
+        );
+        set_u32(
+            &mut self.location_accuracy_radius,
+            record
+                .location
+                .as_ref()
+                .and_then(|loc| loc.accuracy_radius.0)
+                .or(record.radius.0),
+        );
+        set_u32(
+            &mut self.location_metro_code,
+            record.location.as_ref().and_then(|loc| loc.metro_code.0),
+        );
+
+        // ASN
+        set_u32(&mut self.autonomous_system_number, record.asn_number());
+        set_non_empty(
+            &mut self.autonomous_system_organization,
+            record.asn_organization(),
+        );
+        set_non_empty(&mut self.as_domain, record.as_domain);
+    }
+}
+
+#[derive(Default)]
+struct LocalizedName<'a>(Option<&'a str>);
+
+impl<'a> LocalizedName<'a> {
+    fn en_or_first(&self) -> Option<&'a str> {
+        self.0
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for LocalizedName<'a> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LocalizedName<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of locale codes to localized names")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LocalizedName(None))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LocalizedName(None))
+            }
+
+            fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut en_name: Option<&'de str> = None;
+                let mut fallback: Option<&'de str> = None;
+                while let Some(lang) = map.next_key::<&'de str>()? {
+                    let value = map.next_value::<Option<&'de str>>()?;
+                    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+                        continue;
+                    };
+                    if lang.eq_ignore_ascii_case("en") {
+                        en_name = Some(text);
+                    } else if fallback.is_none() {
+                        fallback = Some(text);
+                    }
+                }
+                Ok(LocalizedName(en_name.or(fallback)))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2CountryRecord<'a> {
+    #[serde(default, borrow)]
+    iso_code: Option<&'a str>,
+    #[serde(default)]
+    geoname_id: FlexibleU32,
+    #[serde(default)]
+    is_in_european_union: Option<bool>,
+    #[serde(default, borrow)]
+    names: LocalizedName<'a>,
+}
+
+#[derive(Default)]
+enum Geoip2CountryField<'a> {
+    #[default]
+    Missing,
+    Map(Geoip2CountryRecord<'a>),
+    Flat(&'a str),
+}
+
+impl<'a> Geoip2CountryField<'a> {
+    fn as_map(&self) -> Option<&Geoip2CountryRecord<'a>> {
+        match self {
+            Self::Map(record) => Some(record),
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+
+    fn iso_code(&self) -> Option<&'a str> {
+        match self {
+            Self::Map(record) => record.iso_code,
+            Self::Flat(raw)
+                if raw.len() == 2 && raw.as_bytes().iter().all(u8::is_ascii_alphabetic) =>
+            {
+                Some(*raw)
+            }
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+
+    fn country_name(&self) -> Option<&'a str> {
+        match self {
+            Self::Map(record) => record.names.en_or_first(),
+            Self::Flat(raw)
+                if !(raw.len() == 2 && raw.as_bytes().iter().all(u8::is_ascii_alphabetic)) =>
+            {
+                Some(*raw)
+            }
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Geoip2CountryField<'a> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Geoip2CountryField<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a country object or string")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2CountryField::Missing)
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2CountryField::Missing)
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(Geoip2CountryField::Missing)
+                } else {
+                    Ok(Geoip2CountryField::Flat(trimmed))
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.trim().is_empty() {
+                    Ok(Geoip2CountryField::Missing)
+                } else {
+                    Err(E::custom("expected borrowed UTF-8 slice for country"))
+                }
+            }
+
+            fn visit_map<M>(self, map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let record = Geoip2CountryRecord::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(Geoip2CountryField::Map(record))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2ContinentRecord<'a> {
+    #[serde(default, borrow)]
+    code: Option<&'a str>,
+    #[serde(default)]
+    geoname_id: FlexibleU32,
+    #[serde(default, borrow)]
+    names: LocalizedName<'a>,
+}
+
+#[derive(Default)]
+enum Geoip2ContinentField<'a> {
+    #[default]
+    Missing,
+    Map(Geoip2ContinentRecord<'a>),
+    Flat(&'a str),
+}
+
+impl<'a> Geoip2ContinentField<'a> {
+    fn as_map(&self) -> Option<&Geoip2ContinentRecord<'a>> {
+        match self {
+            Self::Map(record) => Some(record),
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+
+    fn code(&self) -> Option<&'a str> {
+        match self {
+            Self::Map(record) => record.code,
+            Self::Flat(raw)
+                if raw.len() == 2 && raw.as_bytes().iter().all(u8::is_ascii_alphabetic) =>
+            {
+                Some(*raw)
+            }
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+
+    fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::Map(record) => record.names.en_or_first(),
+            Self::Flat(raw)
+                if !(raw.len() == 2 && raw.as_bytes().iter().all(u8::is_ascii_alphabetic)) =>
+            {
+                Some(*raw)
+            }
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Geoip2ContinentField<'a> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Geoip2ContinentField<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a continent object or string")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2ContinentField::Missing)
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2ContinentField::Missing)
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(Geoip2ContinentField::Missing)
+                } else {
+                    Ok(Geoip2ContinentField::Flat(trimmed))
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.trim().is_empty() {
+                    Ok(Geoip2ContinentField::Missing)
+                } else {
+                    Err(E::custom("expected borrowed UTF-8 slice for continent"))
+                }
+            }
+
+            fn visit_map<M>(self, map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let record = Geoip2ContinentRecord::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(Geoip2ContinentField::Map(record))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2Subdivision<'a> {
+    #[serde(default, borrow)]
+    iso_code: Option<&'a str>,
+    #[serde(default)]
+    geoname_id: FlexibleU32,
+    #[serde(default, borrow)]
+    names: LocalizedName<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2CityRecord<'a> {
+    #[serde(default)]
+    geoname_id: FlexibleU32,
+    #[serde(default, borrow)]
+    names: LocalizedName<'a>,
+}
+
+#[derive(Default)]
+enum Geoip2CityField<'a> {
+    #[default]
+    Missing,
+    Map(Geoip2CityRecord<'a>),
+    Flat(&'a str),
+}
+
+impl<'a> Geoip2CityField<'a> {
+    fn as_map(&self) -> Option<&Geoip2CityRecord<'a>> {
+        match self {
+            Self::Map(record) => Some(record),
+            Self::Flat(_) | Self::Missing => None,
+        }
+    }
+
+    fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::Map(record) => record.names.en_or_first(),
+            Self::Flat(raw) => Some(*raw),
+            Self::Missing => None,
+        }
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Geoip2CityField<'a> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Geoip2CityField<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a city object or string")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2CityField::Missing)
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(Geoip2CityField::Missing)
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(Geoip2CityField::Missing)
+                } else {
+                    Ok(Geoip2CityField::Flat(trimmed))
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if v.trim().is_empty() {
+                    Ok(Geoip2CityField::Missing)
+                } else {
+                    Err(E::custom("expected borrowed UTF-8 slice for city"))
+                }
+            }
+
+            fn visit_map<M>(self, map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let record = Geoip2CityRecord::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(Geoip2CityField::Map(record))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2Postal<'a> {
+    #[serde(default, borrow)]
+    code: Option<&'a str>,
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2Location<'a> {
+    #[serde(default)]
+    latitude: FlexibleF64,
+    #[serde(default)]
+    longitude: FlexibleF64,
+    #[serde(default, borrow)]
+    time_zone: Option<&'a str>,
+    #[serde(default)]
+    accuracy_radius: FlexibleU32,
+    #[serde(default)]
+    metro_code: FlexibleU32,
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2Traits<'a> {
+    #[serde(default)]
+    autonomous_system_number: FlexibleU32,
+    #[serde(default, borrow)]
+    autonomous_system_organization: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct FlexibleF64(Option<f64>);
+
+impl<'de> serde::Deserialize<'de> for FlexibleF64 {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FlexibleF64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a float, integer, or numeric string")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleF64(None))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleF64(None))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleF64(v.is_finite().then_some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleF64(Some(v as f64)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleF64(Some(v as f64)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let parsed = v.trim().parse::<f64>().ok().filter(|val| val.is_finite());
+                Ok(FlexibleF64(parsed))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct FlexibleU32(Option<u32>);
+
+impl<'de> serde::Deserialize<'de> for FlexibleU32 {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = FlexibleU32;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an unsigned integer or numeric string")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleU32(None))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleU32(None))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleU32(u32::try_from(v).ok()))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleU32(u32::try_from(v).ok()))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(FlexibleU32(v.trim().parse::<u32>().ok()))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Geoip2Record<'a> {
+    #[serde(default, borrow)]
+    country: Geoip2CountryField<'a>,
+    #[serde(default, borrow)]
+    country_code: Option<&'a str>,
+    #[serde(default, borrow)]
+    country_name: Option<&'a str>,
+    #[serde(default, borrow)]
+    continent: Geoip2ContinentField<'a>,
+    #[serde(default, borrow)]
+    continent_code: Option<&'a str>,
+    #[serde(default, borrow)]
+    subdivisions: Vec<Geoip2Subdivision<'a>>,
+    #[serde(default, borrow)]
+    region: Option<&'a str>,
+    #[serde(default, borrow)]
+    region_code: Option<&'a str>,
+    #[serde(default, borrow)]
+    city: Geoip2CityField<'a>,
+    #[serde(default, borrow)]
+    postal: Option<Geoip2Postal<'a>>,
+    #[serde(default, borrow)]
+    postal_code: Option<&'a str>,
+    #[serde(default, borrow)]
+    location: Option<Geoip2Location<'a>>,
+    #[serde(default)]
+    latitude: FlexibleF64,
+    #[serde(default)]
+    longitude: FlexibleF64,
+    #[serde(default, borrow)]
+    timezone: Option<&'a str>,
+    #[serde(default, borrow)]
+    time_zone: Option<&'a str>,
+    #[serde(default)]
+    radius: FlexibleU32,
+    #[serde(default)]
+    autonomous_system_number: FlexibleU32,
+    #[serde(default, borrow)]
+    autonomous_system_organization: Option<&'a str>,
+    #[serde(default)]
+    asn: AsnField,
+    #[serde(default, borrow)]
+    as_name: Option<&'a str>,
+    #[serde(default, borrow)]
+    as_domain: Option<&'a str>,
+    #[serde(default, borrow)]
+    traits: Option<Geoip2Traits<'a>>,
+}
+
+impl Geoip2Record<'_> {
+    fn country_code(&self) -> Option<&str> {
+        self.country
+            .iso_code()
+            .filter(|code| !code.is_empty())
+            .or_else(|| self.country_code.filter(|code| !code.is_empty()))
+    }
+
+    fn country_name_value(&self) -> Option<&str> {
+        self.country
+            .country_name()
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.country_name.filter(|name| !name.is_empty()))
+    }
+
+    fn continent_code_value(&self) -> Option<&str> {
+        self.continent
+            .code()
+            .filter(|code| !code.is_empty())
+            .or_else(|| self.continent_code.filter(|code| !code.is_empty()))
+    }
+
+    fn continent_name_value(&self) -> Option<&str> {
+        self.continent.name().filter(|name| !name.is_empty())
+    }
+
+    fn asn_number(&self) -> Option<u32> {
+        self.autonomous_system_number.0.or(self.asn.0).or_else(|| {
+            self.traits
+                .as_ref()
+                .and_then(|traits| traits.autonomous_system_number.0)
+        })
+    }
+
+    fn asn_organization(&self) -> Option<&str> {
+        self.autonomous_system_organization
+            .filter(|org| !org.is_empty())
+            .or_else(|| self.as_name.filter(|org| !org.is_empty()))
+            .or_else(|| {
+                self.traits
+                    .as_ref()
+                    .and_then(|traits| traits.autonomous_system_organization)
+                    .filter(|org| !org.is_empty())
+            })
+    }
+}
+
+fn validate_edition_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Config(
+            "geoip2 editionID entries must not be empty".to_string(),
+        ));
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) if !trimmed.contains('\\') => Ok(trimmed.to_string()),
+        _ => Err(Error::Config(format!(
+            "invalid geoip2 editionID '{trimmed}': expected a plain filename without path separators"
+        ))),
+    }
+}
+
+/// 📂 Resolves global `geoip2` configuration (`databaseDirectory`, `editionID`, `db_path`)
+/// into an ordered, deduplicated list of `.mmdb` file paths.
+pub fn resolve_geoip2_paths(config: &Geoip2Config) -> Result<Vec<String>> {
+    let dir = match config.database_directory.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::Config(
+                    "geoip2 databaseDirectory must not be empty".to_string(),
+                ));
+            }
+            Some(Path::new(trimmed))
+        }
+        None => None,
+    };
+
+    if !config.edition_ids.is_empty() && dir.is_none() {
+        return Err(Error::Config(
+            "geoip2 editionID requires databaseDirectory to be set".to_string(),
+        ));
+    }
+
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+
+    let push_unique = |out: &mut Vec<String>, seen: &mut HashSet<String>, path: String| {
+        if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    };
+
+    if let Some(base_dir) = dir {
+        let editions: Vec<String> = if config.edition_ids.is_empty() && config.db_paths.is_empty() {
+            vec!["GeoLite2-City".to_string()]
+        } else {
+            config
+                .edition_ids
+                .iter()
+                .map(|raw| validate_edition_id(raw))
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        for edition in editions {
+            let file_name = if edition
+                .get(edition.len().saturating_sub(5)..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".mmdb"))
+            {
+                edition
+            } else {
+                format!("{edition}.mmdb")
+            };
+            push_unique(
+                &mut resolved,
+                &mut seen,
+                base_dir.join(file_name).to_string_lossy().into_owned(),
+            );
+        }
+    }
+
+    for raw in &config.db_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Config(
+                "geoip2 db_path entries must not be empty".to_string(),
+            ));
+        }
+        push_unique(&mut resolved, &mut seen, trimmed.to_string());
+    }
+
+    if resolved.is_empty() {
+        return Err(Error::Config(
+            "geoip2 requires at least databaseDirectory or db_path".to_string(),
+        ));
+    }
+
+    Ok(resolved)
+}
+
+fn load_and_probe_geoip2_mmdb(db_path: &str) -> Result<Arc<LoadedMmdb>> {
+    let db = load_or_reuse_mmdb(db_path)?;
+    {
+        let mut state = db
+            .probe
+            .lock()
+            .expect("MMDB schema probe mutex must not be poisoned");
+        if !state.has_valid_geoip2_record {
+            let options = WithinOptions::default().skip_empty_values();
+            let iter = db.reader.networks(options).map_err(|err| {
+                Error::Config(format!("invalid MaxMind DB at '{db_path}': {err}"))
+            })?;
+            for entry in iter {
+                let result = entry.map_err(|err| {
+                    Error::Config(format!("invalid MaxMind DB at '{db_path}': {err}"))
+                })?;
+                if !result.has_data() {
+                    continue;
+                }
+                let Some(_record) = result.decode::<Geoip2Record<'_>>().map_err(|err| {
+                    Error::Config(format!(
+                        "incompatible GeoIP2 DB record schema at '{db_path}': {err}"
+                    ))
+                })?
+                else {
+                    continue;
+                };
+                state.has_any_non_empty_record = true;
+                state.has_valid_geoip2_record = true;
+                break;
+            }
+            if !state.has_valid_geoip2_record {
+                return Err(Error::Config(format!(
+                    "MaxMind DB at '{db_path}' contains no non-empty records"
+                )));
+            }
+        }
+    }
+    Ok(db)
+}
+
+/// 🧪 Validates global `geoip2` configuration and opens/probes every resolved MMDB.
+pub fn validate_geoip2_global_config(config: &Geoip2Config) -> Result<Vec<String>> {
+    let paths = resolve_geoip2_paths(config)?;
+    for path in &paths {
+        load_and_probe_geoip2_mmdb(path)?;
+    }
+    Ok(paths)
+}
+
+/// 🧪 Validates site-level `geoip2_vars` configuration and all resolved MMDB files.
+pub fn validate_geoip2_vars(config: &Geoip2VarsConfig) -> Result<()> {
+    if config.db_paths.is_empty() {
+        return Err(Error::Config(
+            "geoip2_vars requires global geoip2 { databaseDirectory ... } or db_path with at least one MMDB database"
+                .to_string(),
+        ));
+    }
+    for raw in &config.db_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Config(
+                "geoip2_vars db_paths entries must not be empty".to_string(),
+            ));
+        }
+        load_and_probe_geoip2_mmdb(trimmed)?;
+    }
+    Ok(())
+}
+
+/// 🌍 Precomputed runtime handle for lazy request-time `{geoip2.*}` lookups.
+#[derive(Clone)]
+pub struct CompiledGeoip2Vars {
+    dbs: Vec<(String, Arc<LoadedMmdb>)>,
+}
+
+impl fmt::Debug for CompiledGeoip2Vars {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let paths: Vec<&str> = self.dbs.iter().map(|(path, _)| path.as_str()).collect();
+        f.debug_struct("CompiledGeoip2Vars")
+            .field("db_paths", &paths)
+            .finish()
+    }
+}
+
+impl CompiledGeoip2Vars {
+    /// 🏗️ Opens (or reuses cached) MMDB readers for the validated paths in order.
+    pub fn compile(config: &Geoip2VarsConfig) -> Result<Self> {
+        let mut dbs = Vec::with_capacity(config.db_paths.len());
+        for raw in &config.db_paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::Config(
+                    "geoip2_vars db_paths entries must not be empty".to_string(),
+                ));
+            }
+            let db = load_and_probe_geoip2_mmdb(trimmed)?;
+            dbs.push((trimmed.to_string(), db));
+        }
+        if dbs.is_empty() {
+            return Err(Error::Config(
+                "geoip2_vars requires at least one configured MMDB database".to_string(),
+            ));
+        }
+        Ok(Self { dbs })
+    }
+
+    /// 🔍 Looks up `ip` (canonicalized) across configured MMDBs in declaration order.
+    ///
+    /// Earlier databases take precedence on populated fields, while later
+    /// databases fill missing fields (for example `GeoLite2-City.mmdb` followed
+    /// by `GeoLite2-ASN.mmdb`).
+    #[must_use]
+    pub fn lookup(&self, ip: IpAddr) -> Geoip2Placeholders {
+        let canonical = ip.to_canonical();
+        let mut out = Geoip2Placeholders::default();
+        for (_, db) in &self.dbs {
+            let Ok(lookup) = db.reader.lookup(canonical) else {
+                continue;
+            };
+            if let Ok(Some(record)) = lookup.decode::<Geoip2Record<'_>>() {
+                out.merge_record(record);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,9 +1614,11 @@ mod tests {
     #[derive(Clone)]
     enum MmdbValue<'a> {
         Str(&'a str),
+        Bool(bool),
         U16(u16),
         U32(u32),
         U64(u64),
+        F64(f64),
         Array(Vec<MmdbValue<'a>>),
         Map(Vec<(&'a str, MmdbValue<'a>)>),
     }
@@ -670,9 +1658,14 @@ mod tests {
                 encode_header(buf, 2, s.len());
                 buf.extend_from_slice(s.as_bytes());
             }
+            MmdbValue::Bool(b) => encode_header(buf, 14, usize::from(*b)),
             MmdbValue::U16(n) => encode_uint(buf, 5, u64::from(*n)),
             MmdbValue::U32(n) => encode_uint(buf, 6, u64::from(*n)),
             MmdbValue::U64(n) => encode_uint(buf, 9, *n),
+            MmdbValue::F64(n) => {
+                encode_header(buf, 3, 8);
+                buf.extend_from_slice(&n.to_bits().to_be_bytes());
+            }
             MmdbValue::Array(items) => {
                 encode_header(buf, 11, items.len());
                 for item in items {
@@ -1438,16 +2431,335 @@ mod tests {
         );
     }
 
+    fn city_primary_bytes() -> Vec<u8> {
+        build_mmdb_bytes(
+            6,
+            "GeoLite2-City",
+            &[
+                MmdbCidr {
+                    ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)),
+                    prefix_len: 24,
+                    value: MmdbValue::Map(vec![
+                        (
+                            "continent",
+                            MmdbValue::Map(vec![
+                                ("code", MmdbValue::Str("NA")),
+                                ("geoname_id", MmdbValue::U32(6_255_149)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("North America"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "country",
+                            MmdbValue::Map(vec![
+                                ("iso_code", MmdbValue::Str("US")),
+                                ("geoname_id", MmdbValue::U32(6_252_001)),
+                                ("is_in_european_union", MmdbValue::Bool(false)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("United States"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "subdivisions",
+                            MmdbValue::Array(vec![MmdbValue::Map(vec![
+                                ("iso_code", MmdbValue::Str("CA")),
+                                ("geoname_id", MmdbValue::U32(5_332_921)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("California"))]),
+                                ),
+                            ])]),
+                        ),
+                        (
+                            "city",
+                            MmdbValue::Map(vec![
+                                ("geoname_id", MmdbValue::U32(5_391_959)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("San Francisco"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "postal",
+                            MmdbValue::Map(vec![("code", MmdbValue::Str("94107"))]),
+                        ),
+                        (
+                            "location",
+                            MmdbValue::Map(vec![
+                                ("latitude", MmdbValue::F64(37.7749)),
+                                ("longitude", MmdbValue::F64(-122.4194)),
+                                ("time_zone", MmdbValue::Str("America/Los_Angeles")),
+                                ("accuracy_radius", MmdbValue::U16(20)),
+                                ("metro_code", MmdbValue::U16(807)),
+                            ]),
+                        ),
+                    ]),
+                },
+                MmdbCidr {
+                    ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+                    prefix_len: 24,
+                    value: MmdbValue::Map(vec![
+                        (
+                            "continent",
+                            MmdbValue::Map(vec![
+                                ("code", MmdbValue::Str("AS")),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("Asia"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "country",
+                            MmdbValue::Map(vec![
+                                ("iso_code", MmdbValue::Str("TW")),
+                                ("geoname_id", MmdbValue::U32(1_668_284)),
+                                ("is_in_european_union", MmdbValue::Bool(false)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("Taiwan"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "city",
+                            MmdbValue::Map(vec![
+                                ("geoname_id", MmdbValue::U32(1_668_341)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("Taipei"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "location",
+                            MmdbValue::Map(vec![
+                                ("latitude", MmdbValue::F64(25.033)),
+                                ("longitude", MmdbValue::F64(121.5654)),
+                                ("time_zone", MmdbValue::Str("Asia/Taipei")),
+                            ]),
+                        ),
+                    ]),
+                },
+                MmdbCidr {
+                    ip: IpAddr::V6("2001:db8:2::".parse::<Ipv6Addr>().unwrap()),
+                    prefix_len: 48,
+                    value: MmdbValue::Map(vec![
+                        (
+                            "country",
+                            MmdbValue::Map(vec![
+                                ("iso_code", MmdbValue::Str("DE")),
+                                ("is_in_european_union", MmdbValue::Bool(true)),
+                                (
+                                    "names",
+                                    MmdbValue::Map(vec![("en", MmdbValue::Str("Germany"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "city",
+                            MmdbValue::Map(vec![(
+                                "names",
+                                MmdbValue::Map(vec![("en", MmdbValue::Str("Berlin"))]),
+                            )]),
+                        ),
+                    ]),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn geoip2_resolves_and_merges_city_and_asn_databases() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("GeoLite2-City.mmdb"), city_primary_bytes()).unwrap();
+        fs::write(dir.path().join("GeoLite2-ASN.mmdb"), asn_primary_bytes()).unwrap();
+
+        let resolved = validate_geoip2_global_config(&crate::config::Geoip2Config {
+            database_directory: Some(dir.path().to_string_lossy().into_owned()),
+            edition_ids: vec!["GeoLite2-City".into(), "GeoLite2-ASN".into()],
+            db_paths: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+
+        let compiled = CompiledGeoip2Vars::compile(&Geoip2VarsConfig {
+            mode: crate::config::Geoip2VarsMode::TrustedProxies,
+            db_paths: resolved,
+        })
+        .unwrap();
+
+        let v4_mapped: IpAddr = "::ffff:203.0.113.42".parse().unwrap();
+        let vars = compiled.lookup(v4_mapped);
+        assert_eq!(vars.get("geoip2.continent_code"), "NA");
+        assert_eq!(vars.get("geoip2.continent_name"), "North America");
+        assert_eq!(vars.get("geoip2.country_code"), "US");
+        assert_eq!(vars.get("geoip2.country_name"), "United States");
+        assert_eq!(vars.get("geoip2.country_geoname_id"), "6252001");
+        assert_eq!(vars.get("geoip2.country_is_eu"), "false");
+        assert_eq!(vars.get("geoip2.is_in_european_union"), "false");
+        assert_eq!(vars.get("geoip2.subdivisions_1_iso_code"), "CA");
+        assert_eq!(vars.get("geoip2.subdivisions_1_name"), "California");
+        assert_eq!(vars.get("geoip2.subdivisions_1_geoname_id"), "5332921");
+        assert_eq!(vars.get("geoip2.city_name"), "San Francisco");
+        assert_eq!(vars.get("geoip2.city_geoname_id"), "5391959");
+        assert_eq!(vars.get("geoip2.postal_code"), "94107");
+        assert_eq!(vars.get("geoip2.location_latitude"), "37.7749");
+        assert_eq!(vars.get("geoip2.location_longitude"), "-122.4194");
+        assert_eq!(vars.get("geoip2.location_time_zone"), "America/Los_Angeles");
+        assert_eq!(vars.get("geoip2.location_accuracy_radius"), "20");
+        assert_eq!(vars.get("geoip2.location_metro_code"), "807");
+        assert_eq!(vars.get("geoip2.autonomous_system_number"), "64496");
+        assert_eq!(
+            vars.get("geoip2.autonomous_system_organization"),
+            "Example US"
+        );
+
+        let v6_eu = compiled.lookup("2001:db8:2::10".parse().unwrap());
+        assert_eq!(v6_eu.get("geoip2.country_code"), "DE");
+        assert_eq!(v6_eu.get("geoip2.country_is_eu"), "true");
+        assert_eq!(v6_eu.get("geoip2.city_name"), "Berlin");
+
+        let unmapped = compiled.lookup("10.0.0.1".parse().unwrap());
+        assert_eq!(unmapped.get("geoip2.country_code"), "");
+        assert_eq!(unmapped.get("geoip2.city_name"), "");
+    }
+
+    #[test]
+    fn geoip2_supports_ipinfo_flat_city_location_and_asn_records() {
+        let dir = TempDir::new().unwrap();
+        let ipinfo_plus_bytes = build_mmdb_bytes(
+            6,
+            "ipinfo_plus",
+            &[MmdbCidr {
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+                prefix_len: 24,
+                value: MmdbValue::Map(vec![
+                    ("city", MmdbValue::Str("Taipei")),
+                    ("region", MmdbValue::Str("Taipei City")),
+                    ("region_code", MmdbValue::Str("TPE")),
+                    ("country", MmdbValue::Str("Taiwan")),
+                    ("country_code", MmdbValue::Str("TW")),
+                    ("continent", MmdbValue::Str("Asia")),
+                    ("continent_code", MmdbValue::Str("AS")),
+                    ("postal_code", MmdbValue::Str("100")),
+                    ("latitude", MmdbValue::Str("25.0478")),
+                    ("longitude", MmdbValue::F64(121.5319)),
+                    ("timezone", MmdbValue::Str("Asia/Taipei")),
+                    ("radius", MmdbValue::U32(50)),
+                    ("asn", MmdbValue::Str("AS3462")),
+                    (
+                        "as_name",
+                        MmdbValue::Str("Data Communication Business Group"),
+                    ),
+                    ("as_domain", MmdbValue::Str("hinet.net")),
+                ]),
+            }],
+        );
+        let db_path = write_test_file(&dir, "ipinfo_plus.mmdb", &ipinfo_plus_bytes);
+        let resolved = validate_geoip2_global_config(&crate::config::Geoip2Config {
+            database_directory: None,
+            edition_ids: Vec::new(),
+            db_paths: vec![db_path],
+        })
+        .unwrap();
+        let compiled = CompiledGeoip2Vars::compile(&Geoip2VarsConfig {
+            mode: crate::config::Geoip2VarsMode::Strict,
+            db_paths: resolved,
+        })
+        .unwrap();
+        let vars = compiled.lookup("198.51.100.7".parse().unwrap());
+        assert_eq!(vars.get("geoip2.city_name"), "Taipei");
+        assert_eq!(vars.get("geoip2.subdivisions_1_name"), "Taipei City");
+        assert_eq!(vars.get("geoip2.subdivisions_1_iso_code"), "TPE");
+        assert_eq!(vars.get("geoip2.country_name"), "Taiwan");
+        assert_eq!(vars.get("geoip2.country_code"), "TW");
+        assert_eq!(vars.get("geoip2.continent_name"), "Asia");
+        assert_eq!(vars.get("geoip2.continent_code"), "AS");
+        assert_eq!(vars.get("geoip2.postal_code"), "100");
+        assert_eq!(vars.get("geoip2.location_latitude"), "25.0478");
+        assert_eq!(vars.get("geoip2.location_longitude"), "121.5319");
+        assert_eq!(vars.get("geoip2.location_time_zone"), "Asia/Taipei");
+        assert_eq!(vars.get("geoip2.location_accuracy_radius"), "50");
+        assert_eq!(vars.get("geoip2.autonomous_system_number"), "3462");
+        assert_eq!(
+            vars.get("geoip2.autonomous_system_organization"),
+            "Data Communication Business Group"
+        );
+        assert_eq!(vars.get("geoip2.as_domain"), "hinet.net");
+    }
+
+    #[test]
+    fn geoip2_resolution_defaults_and_rejections_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("GeoLite2-City.mmdb"), city_primary_bytes()).unwrap();
+
+        // `databaseDirectory` alone defaults editionID to `GeoLite2-City`.
+        let defaulted = resolve_geoip2_paths(&crate::config::Geoip2Config {
+            database_directory: Some(dir.path().to_string_lossy().into_owned()),
+            edition_ids: Vec::new(),
+            db_paths: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            defaulted,
+            vec![
+                dir.path()
+                    .join("GeoLite2-City.mmdb")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
+        );
+
+        // `editionID` without `databaseDirectory` is rejected.
+        assert!(
+            resolve_geoip2_paths(&crate::config::Geoip2Config {
+                database_directory: None,
+                edition_ids: vec!["GeoLite2-City".into()],
+                db_paths: Vec::new(),
+            })
+            .is_err()
+        );
+
+        // Traversal in `editionID` is rejected.
+        assert!(
+            resolve_geoip2_paths(&crate::config::Geoip2Config {
+                database_directory: Some(dir.path().to_string_lossy().into_owned()),
+                edition_ids: vec!["../secret".into()],
+                db_paths: Vec::new(),
+            })
+            .is_err()
+        );
+
+        // Empty config / empty DB / empty geoip2_vars fail closed.
+        assert!(resolve_geoip2_paths(&crate::config::Geoip2Config::default()).is_err());
+        let empty_path = write_test_file(&dir, "empty.mmdb", &empty_primary_bytes());
+        assert!(
+            validate_geoip2_vars(&Geoip2VarsConfig {
+                mode: crate::config::Geoip2VarsMode::TrustedProxies,
+                db_paths: vec![empty_path],
+            })
+            .is_err()
+        );
+        assert!(validate_geoip2_vars(&Geoip2VarsConfig::default()).is_err());
+    }
+
     #[test]
     fn committed_fixtures_match_deterministic_mmdb_builders() {
         let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let expected: [(&str, Vec<u8>); 6] = [
+        let expected: [(&str, Vec<u8>); 7] = [
             ("country_primary.mmdb", country_primary_bytes()),
             ("country_rotated.mmdb", country_rotated_bytes()),
             ("asn_primary.mmdb", asn_primary_bytes()),
             ("combined_primary.mmdb", combined_primary_bytes()),
             ("ipinfo_lite_primary.mmdb", ipinfo_lite_primary_bytes()),
             ("empty_primary.mmdb", empty_primary_bytes()),
+            ("city_primary.mmdb", city_primary_bytes()),
         ];
         for (name, bytes) in expected {
             let path = fixtures_dir.join(name);

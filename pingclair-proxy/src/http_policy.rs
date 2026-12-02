@@ -2,8 +2,9 @@
 // Copyright 2026 Dorian Verlaine
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -54,6 +55,12 @@ pub struct RequestVars {
     /// and a `SocketAddr` is copied in place rather than formatted up front, so
     /// a request that never names these placeholders pays nothing for them.
     remote: Option<std::net::SocketAddr>,
+    /// 🌍 Precompiled site-level `geoip2_vars` readers, bound lazily per request.
+    geoip2_compiled: Option<Arc<pingclair_core::geoip::CompiledGeoip2Vars>>,
+    /// 🌐 Client or peer IP selected by `Geoip2VarsMode`.
+    geoip2_lookup_ip: Option<IpAddr>,
+    /// ⚡ Single per-request memoized `{geoip2.*}` lookup result.
+    geoip2_resolved: OnceLock<pingclair_core::geoip::Geoip2Placeholders>,
 }
 
 impl RequestVars {
@@ -134,6 +141,44 @@ impl RequestVars {
     /// 🏷️ The selected named loggers, if any.
     pub(crate) fn log_names(&self) -> &[String] {
         &self.log_names
+    }
+
+    /// 🌍 Binds compiled `geoip2_vars` readers and lookup IP without performing I/O.
+    pub fn configure_geoip2(
+        &mut self,
+        compiled: Option<Arc<pingclair_core::geoip::CompiledGeoip2Vars>>,
+        mode: pingclair_core::config::Geoip2VarsMode,
+        peer_ip: IpAddr,
+        verified_client_ip: IpAddr,
+    ) {
+        let lookup_ip = match mode {
+            pingclair_core::config::Geoip2VarsMode::TrustedProxies => verified_client_ip,
+            pingclair_core::config::Geoip2VarsMode::Strict => peer_ip,
+        };
+        self.geoip2_compiled = compiled;
+        self.geoip2_lookup_ip = Some(lookup_ip);
+        self.geoip2_resolved = OnceLock::new();
+    }
+
+    /// 🔍 Lazily resolves a `{geoip2.<field>}` placeholder via the cached lookup.
+    #[must_use]
+    pub fn resolve_geoip2(&self, placeholder: &str) -> &str {
+        let (Some(compiled), Some(ip)) = (&self.geoip2_compiled, self.geoip2_lookup_ip) else {
+            return "";
+        };
+        let resolved = self.geoip2_resolved.get_or_init(|| compiled.lookup(ip));
+        resolved.get(placeholder)
+    }
+
+    /// 🧩 Materializes only matcher-referenced `geoip2.*` variables into `values`.
+    pub(crate) fn populate_geoip2_keys(&mut self, keys: &[String]) {
+        if keys.is_empty() || self.geoip2_compiled.is_none() {
+            return;
+        }
+        for key in keys {
+            let value = self.resolve_geoip2(key).to_string();
+            self.values.insert(key.clone(), value);
+        }
     }
 }
 

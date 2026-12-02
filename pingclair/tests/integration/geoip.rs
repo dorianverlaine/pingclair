@@ -353,3 +353,257 @@ http://__PINGCLAIR_TEST_LISTEN__ {{
     assert_eq!(after_reload.status(), 200);
     assert_eq!(after_reload.text().await.unwrap(), "matched");
 }
+
+#[tokio::test]
+async fn geoip2_vars_populates_city_asn_and_strict_mode_end_to_end() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::copy(
+        fixture("city_primary.mmdb"),
+        dir.path().join("GeoLite2-City.mmdb"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture("asn_primary.mmdb"),
+        dir.path().join("GeoLite2-ASN.mmdb"),
+    )
+    .unwrap();
+
+    // Capture incoming proxy headers at a real local TCP upstream
+    let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let raw = read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(3)).await;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let trusted_config = format!(
+        r#"
+{{
+    admin off
+    order geoip2_vars first
+    servers {{
+        trusted_proxies static 127.0.0.1/32
+    }}
+    geoip2 {{
+        databaseDirectory "{db_dir}"
+        editionID GeoLite2-City,GeoLite2-ASN
+    }}
+}}
+
+http://__PINGCLAIR_TEST_LISTEN__ {{
+    @process_readiness path __PINGCLAIR_TEST_READINESS_PATH__
+    respond @process_readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+    geoip2_vars
+    log_append geo_country "{{geoip2.country_code}}"
+    header X-Country "{{geoip2.country_code}}"
+    header X-City "{{geoip2.city_name}}"
+    header X-Subdivision "{{geoip2.subdivisions_1_iso_code}}"
+    header X-ASN "{{geoip2.autonomous_system_number}}"
+    header X-Lat "{{geoip2.location_latitude}}"
+    header X-Timezone "{{geoip2.location_time_zone}}"
+    header X-EU "{{geoip2.country_is_eu}}"
+
+    @proxy_path path /upstream/*
+    handle @proxy_path {{
+        reverse_proxy http://{upstream_addr} {{
+            header_up X-Geo-City "{{geoip2.city_name}}"
+            header_up X-Geo-Country "{{geoip2.country_code}}"
+        }}
+    }}
+
+    @sf vars {{geoip2.city_name}} "San Francisco"
+    respond @sf "sf:{{geoip2.country_code}}:{{geoip2.autonomous_system_number}}" 200
+    respond "other:{{geoip2.country_code}}" 200
+}}
+"#,
+        db_dir = dir.path().display(),
+    );
+
+    let mut server = TestServer::new_pingclairfile(&trusted_config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+
+    let sf_resp = client
+        .get(server.url(0, "/check"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sf_resp.status(), 200);
+    assert_eq!(sf_resp.headers().get("x-country").unwrap(), "US");
+    assert_eq!(sf_resp.headers().get("x-city").unwrap(), "San Francisco");
+    assert_eq!(sf_resp.headers().get("x-subdivision").unwrap(), "CA");
+    assert_eq!(sf_resp.headers().get("x-asn").unwrap(), "64496");
+    assert_eq!(sf_resp.headers().get("x-lat").unwrap(), "37.7749");
+    assert_eq!(
+        sf_resp.headers().get("x-timezone").unwrap(),
+        "America/Los_Angeles"
+    );
+    assert_eq!(sf_resp.headers().get("x-eu").unwrap(), "false");
+    assert_eq!(sf_resp.text().await.unwrap(), "sf:US:64496");
+
+    let unmapped = client
+        .get(server.url(0, "/check"))
+        .header("X-Forwarded-For", "10.1.2.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unmapped.status(), 200);
+    assert_eq!(unmapped.headers().get("x-country").unwrap(), "");
+    assert_eq!(unmapped.headers().get("x-city").unwrap(), "");
+    assert_eq!(unmapped.text().await.unwrap(), "other:");
+
+    let proxied = client
+        .get(server.url(0, "/upstream/hello"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied.status(), 200);
+    let upstream_req = proxied.text().await.unwrap().to_ascii_lowercase();
+    assert!(
+        upstream_req.contains("x-geo-city: san francisco"),
+        "{upstream_req}"
+    );
+    assert!(upstream_req.contains("x-geo-country: us"), "{upstream_req}");
+    upstream_task.await.unwrap();
+
+    // `strict` mode ignores `X-Forwarded-For` even when `trusted_proxies` trusts `127.0.0.1/32`
+    let strict_config = format!(
+        r#"
+{{
+    admin off
+    servers {{
+        trusted_proxies static 127.0.0.1/32
+    }}
+    geoip2 {{
+        db_path "{}"
+    }}
+}}
+
+http://__PINGCLAIR_TEST_LISTEN__ {{
+    @process_readiness path __PINGCLAIR_TEST_READINESS_PATH__
+    respond @process_readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+    geoip2_vars strict
+    respond "country={{geoip2.country_code}}" 200
+}}
+"#,
+        dir.path().join("GeoLite2-City.mmdb").display()
+    );
+    let mut strict_server = TestServer::new_pingclairfile(&strict_config);
+    assert!(
+        strict_server.wait_until_ready().await,
+        "strict server failed to start"
+    );
+    let strict_resp = client
+        .get(strict_server.url(0, "/check"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strict_resp.status(), 200);
+    assert_eq!(strict_resp.text().await.unwrap(), "country=");
+}
+
+#[tokio::test]
+async fn geoip2_vars_admin_load_reloads_database_and_cli_refuses_wild_mode() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let city_db = dir.path().join("GeoLite2-City.mmdb");
+    std::fs::copy(fixture("city_primary.mmdb"), &city_db).unwrap();
+
+    // CLI refuses `geoip2_vars wild` and auto-download options cleanly
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+    let bad_path = dir.path().join("wild.Caddyfile");
+    std::fs::write(
+        &bad_path,
+        format!(
+            "{{\n\tgeoip2 {{\n\t\tdb_path \"{}\"\n\t}}\n}}\nhttp://127.0.0.1:0 {{\n\tgeoip2_vars wild\n\trespond \"ok\"\n}}\n",
+            city_db.display()
+        ),
+    )
+    .unwrap();
+    let bad_out = Command::new(bin)
+        .args(["validate", "--config"])
+        .arg(&bad_path)
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("wild"), "{stderr}");
+
+    // Admin `/load` hot-reloads `servers[0].geoip2_vars.db_paths` cleanly
+    let config = format!(
+        r#"
+{{
+    admin __PINGCLAIR_TEST_ADMIN_LISTEN__
+    servers {{
+        trusted_proxies static 127.0.0.1/32
+    }}
+    geoip2 {{
+        db_path "{}"
+    }}
+}}
+
+http://__PINGCLAIR_TEST_LISTEN__ {{
+    @process_readiness path __PINGCLAIR_TEST_READINESS_PATH__
+    respond @process_readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+    geoip2_vars
+    respond "country={{geoip2.country_code}}" 200
+}}
+"#,
+        city_db.display()
+    );
+
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+
+    let first = client
+        .get(server.url(0, "/"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.text().await.unwrap(), "country=US");
+
+    let mut doc: serde_json::Value = client
+        .get(server.admin_url("/config/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    doc["servers"][0]["geoip2_vars"]["db_paths"] =
+        serde_json::json!([fixture("country_rotated.mmdb").to_string_lossy()]);
+
+    let reload = client
+        .post(server.admin_url("/load"))
+        .json(&doc)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), 200);
+
+    let after = client
+        .get(server.url(0, "/"))
+        .header("X-Forwarded-For", "203.0.113.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.text().await.unwrap(), "country=JP");
+}

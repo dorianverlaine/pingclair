@@ -261,6 +261,12 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     implemented("error_page"),
     implemented("file_server"),
     implemented("forward_auth"),
+    native_plugin(
+        "geoip2_vars",
+        "github.com/zhangjiayin/caddy-geoip2",
+        "geoip2_vars",
+        "Pingclair implements site-level `geoip2_vars` (`trusted_proxies` and `strict`) for `{geoip2.*}` placeholders over global `geoip2` `.mmdb` databases; unverified `wild` lookups are refused.",
+    ),
     implemented("gzip_types"),
     implemented("handle"),
     implemented("handle_errors"),
@@ -361,8 +367,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "github.com/caddyserver/forwardproxy",
         "A `CONNECT` forward proxy is a separate product with open-relay administrative and security boundaries that do not belong in an origin reverse proxy.",
     ),
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 372),
-    plugin_tracked("geoip2_vars", "github.com/zhangjiayin/caddy-geoip2", 372),
     plugin_out_of_process(
         "git",
         "github.com/abiosoft/caddy-git",
@@ -466,6 +470,12 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("dns_refresh"),
     implemented("email"),
     implemented("expected_underscore_headers"),
+    native_plugin(
+        "geoip2",
+        "github.com/zhangjiayin/caddy-geoip2",
+        "geoip2",
+        "Pingclair implements the global `geoip2` option (`databaseDirectory`, `editionID`, and `db_path`) for site-level `geoip2_vars` lookups; automatic database downloads and lock files are refused.",
+    ),
     implemented("grace_period"),
     implemented("http_port"),
     implemented("https_port"),
@@ -555,8 +565,6 @@ pub(super) static MATCHERS: &[Spec] = &[
     recognised("tls"),
     recognised("url_pattern"),
     recognised("vars_regexp"),
-    // MARK: - Third-party Caddy modules
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 372),
 ];
 
 /// 🧩 Third-party Caddy modules selected as arguments inside built-in options
@@ -828,6 +836,7 @@ mod tests {
             ("encode", "encode gzip"),
             ("error_page", "error_page 404 /404.html"),
             ("file_server", "file_server"),
+            ("geoip2_vars", "geoip2_vars"),
             ("gzip_types", "gzip_types text/*"),
             ("handle", "handle {\n respond \"x\"\n }"),
             ("handle_path", "handle_path /api/* {\n respond \"x\"\n }"),

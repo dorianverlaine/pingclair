@@ -964,6 +964,7 @@ pub const MATCHER_PLACEHOLDER_PREFIXES: &[&str] = &[
     "re.",
     "labels.",
     "http.request.host.labels.",
+    "geoip2.",
 ];
 
 /// 🧭 Expands the placeholders the file matcher understands.
@@ -1025,7 +1026,11 @@ fn resolve_matcher_placeholder(name: &str, request: &MatcherRequest<'_>, path: &
             .cloned()
             .unwrap_or_default();
     }
-    if name.starts_with("http.request.orig_uri.") || name == "re" || name.starts_with("re.") {
+    if name.starts_with("http.request.orig_uri.")
+        || name == "re"
+        || name.starts_with("re.")
+        || name.starts_with("geoip2.")
+    {
         return request
             .vars
             .as_deref()

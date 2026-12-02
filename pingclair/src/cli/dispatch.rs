@@ -63,7 +63,7 @@ struct HandlerModule {
 /// Pingclairfile containing `try_files` was refused. Someone checking what
 /// their binary supports would have been told yes by the tool and no by the
 /// parser, which is worse than either answer alone.
-const HANDLER_MODULES: [HandlerModule; 16] = [
+const HANDLER_MODULES: [HandlerModule; 17] = [
     HandlerModule {
         directive: "access_control",
         // 🧩 An extension: Caddy has no access-control handler module.
@@ -80,6 +80,10 @@ const HANDLER_MODULES: [HandlerModule; 16] = [
     HandlerModule {
         directive: "file_server",
         caddy_module: Some("file_server"),
+    },
+    HandlerModule {
+        directive: "geoip2_vars",
+        caddy_module: None,
     },
     HandlerModule {
         directive: "handle",
@@ -206,7 +210,8 @@ const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
 /// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
 /// to third-party Caddy modules in the adapter's diagnostic table.
-const NATIVE_PLUGIN_CAPABILITIES: [&str; 3] = [
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 4] = [
+    "pingclair.geoip2",
     "pingclair.layer4",
     "pingclair.ip_sources.cloudflare",
     "pingclair.matchers.maxmind_geolocation",
@@ -270,6 +275,8 @@ const MODULE_PACKAGE: &str = "pingclair";
 
 fn caddy_module(id: &str) -> Option<&'static str> {
     let registry_key = match id {
+        "pingclair.geoip2" => Some("geoip2"),
+        "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
         "pingclair.layer4" => Some("layer4"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
@@ -725,6 +732,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 encodings: pingclair_core::config::default_encodings(),
                 encode: Default::default(),
                 error_pages: Default::default(),
+                geoip2_vars: None,
             };
 
             let mut upstream_tls = pingclair_core::config::UpstreamTlsConfig::default();
@@ -894,6 +902,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                     pingclair_core::config::default_encodings()
                 },
                 error_pages: Default::default(),
+                geoip2_vars: None,
             };
 
             // Resolve absolute path
@@ -1444,6 +1453,14 @@ mod tests {
         assert_eq!(
             super::caddy_module("pingclair.ip_sources.cloudflare"),
             Some("github.com/WeidiDeng/caddy-cloudflare-ip")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.geoip2"),
+            Some("github.com/zhangjiayin/caddy-geoip2")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.handlers.geoip2_vars"),
+            Some("github.com/zhangjiayin/caddy-geoip2")
         );
         assert_eq!(
             super::caddy_module("pingclair.matchers.maxmind_geolocation"),

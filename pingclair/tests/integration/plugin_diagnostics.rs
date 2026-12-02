@@ -49,6 +49,18 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected maxmind_geolocation matcher package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains(
+            "pingclair.geoip2 pingclair caddy_module=github.com/zhangjiayin/caddy-geoip2"
+        ),
+        "expected geoip2 package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
+            "pingclair.handlers.geoip2_vars pingclair caddy_module=github.com/zhangjiayin/caddy-geoip2"
+        ),
+        "expected geoip2_vars package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains("http.handlers.reverse_proxy pingclair\n"),
         "expected built-in module package in --packages output: {text}"
     );
@@ -92,6 +104,11 @@ fn cli_list_modules_packages_reads_registry_packages() {
         (
             "pingclair.matchers.maxmind_geolocation",
             "github.com/porech/caddy-maxmind-geolocation",
+        ),
+        ("pingclair.geoip2", "github.com/zhangjiayin/caddy-geoip2"),
+        (
+            "pingclair.handlers.geoip2_vars",
+            "github.com/zhangjiayin/caddy-geoip2",
         ),
     ] {
         let row = find_row(name);

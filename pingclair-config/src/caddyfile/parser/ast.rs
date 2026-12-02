@@ -140,6 +140,8 @@ pub struct GlobalBlock {
     pub default_bind: Vec<String>,
     /// 🔗 The issuer chain an operator prefers. Recorded, never acted on.
     pub preferred_chains: Option<pingclair_core::config::PreferredChains>,
+    /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
+    pub geoip2: Option<pingclair_core::config::Geoip2Config>,
     pub directives: Vec<Directive>,
 }
 
@@ -302,6 +304,9 @@ pub struct ServerBlock {
 
     /// 🧰 Site-level `vars` rules, least specific first.
     pub vars_routes: Vec<VarsRule>,
+
+    /// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+    pub geoip2_vars: Option<pingclair_core::config::Geoip2VarsConfig>,
 
     /// Other directives (including macro calls)
     pub directives: Vec<Directive>,
@@ -1378,6 +1383,7 @@ impl ServerBlock {
             error_pages: Vec::new(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
             directives: Vec::new(),
             limits: ResourceLimitsConfig::default(),
         }

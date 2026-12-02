@@ -229,6 +229,29 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
     // each site said for itself, so it cannot be applied while parsing one.
     apply_global_dns_challenge(&mut config);
 
+    // 🌍 Propagate resolved global `geoip2` database paths onto sites that
+    // enable `geoip2_vars` without opening files during `adapt`.
+    if let Some(geoip2) = &config.global.geoip2
+        && config
+            .servers
+            .iter()
+            .any(|server| server.geoip2_vars.is_some())
+    {
+        let resolved_paths =
+            pingclair_core::geoip::resolve_geoip2_paths(geoip2).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?;
+        for server in &mut config.servers {
+            if let Some(vars_cfg) = server.geoip2_vars.as_mut()
+                && vars_cfg.db_paths.is_empty()
+            {
+                vars_cfg.db_paths = resolved_paths.clone();
+            }
+        }
+    }
+
     // 🌍 Convert valid Unicode domains and `*.` wildcards across all config
     // fields into canonical lowercase ASCII A-labels once at compilation time.
     crate::domains::normalize(&mut config);
@@ -352,6 +375,9 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     // particular chain.
     if let Some(preference) = &global.preferred_chains {
         config.global.preferred_chains = Some(preference.clone());
+    }
+    if let Some(geoip2) = &global.geoip2 {
+        config.global.geoip2 = Some(geoip2.clone());
     }
 
     // 🔐 Caddy's `local_certs` option selects the built-in local authority
@@ -588,6 +614,7 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         error_pages: server.error_pages.iter().cloned().collect(),
         error_routes: Vec::new(),
         vars_routes: Vec::new(),
+        geoip2_vars: server.geoip2_vars.clone(),
     };
 
     // Listen addresses
@@ -748,6 +775,8 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
             })
         })
         .collect::<CompileResult<Vec<_>>>()?;
+
+    config.geoip2_vars = server.geoip2_vars.clone();
 
     // 📂 Hand the `root` directive to every file server that did not name its
     // own root. Caddy's `file_server` takes no root argument; the site root
@@ -1209,6 +1238,17 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::domains::validate(config)?;
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
+    let global_geoip2_paths = if let Some(geoip2) = &config.global.geoip2 {
+        Some(
+            pingclair_core::geoip::validate_geoip2_global_config(geoip2).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?,
+        )
+    } else {
+        None
+    };
     for server in &config.servers {
         pingclair_core::server::Router::validate_paths(&server.routes).map_err(|error| {
             CompileError::InvalidRoute {
@@ -1680,6 +1720,19 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             if let Some(matcher) = &rule.matcher {
                 validate_matcher(matcher)?;
             }
+        }
+        if let Some(vars_cfg) = &server.geoip2_vars {
+            let mut effective = vars_cfg.clone();
+            if effective.db_paths.is_empty()
+                && let Some(paths) = &global_geoip2_paths
+            {
+                effective.db_paths = paths.clone();
+            }
+            pingclair_core::geoip::validate_geoip2_vars(&effective).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?;
         }
 
         let Some(tls) = &server.tls else {

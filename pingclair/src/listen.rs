@@ -284,7 +284,20 @@ pub(crate) fn bind_and_fold_listeners(
     };
 
     let fold = pingclair_core::config::SharedPortFold::plan(&config, &runtime_sockets)?;
-    if fold.folded().is_empty() {
+    let resolved_geoip2 = config
+        .global
+        .geoip2
+        .as_ref()
+        .filter(|_| {
+            config.servers.iter().any(|server| {
+                server
+                    .geoip2_vars
+                    .as_ref()
+                    .is_some_and(|vars| vars.db_paths.is_empty())
+            })
+        })
+        .and_then(|geoip2| pingclair_core::geoip::resolve_geoip2_paths(geoip2).ok());
+    if fold.folded().is_empty() && resolved_geoip2.is_none() {
         return Ok(config);
     }
     for folded in fold.folded() {
@@ -295,9 +308,20 @@ pub(crate) fn bind_and_fold_listeners(
              its sites are still matched by Host"
         );
     }
-    let mut folded = config.into_owned();
-    fold.apply(&mut folded);
-    Ok(std::borrow::Cow::Owned(folded))
+    let mut owned = config.into_owned();
+    if let Some(paths) = resolved_geoip2 {
+        for server in &mut owned.servers {
+            if let Some(vars) = server.geoip2_vars.as_mut()
+                && vars.db_paths.is_empty()
+            {
+                vars.db_paths = paths.clone();
+            }
+        }
+    }
+    if !fold.folded().is_empty() {
+        fold.apply(&mut owned);
+    }
+    Ok(std::borrow::Cow::Owned(owned))
 }
 
 /// 🧭 Maps every server (and its automatic HTTP companion) to the concrete

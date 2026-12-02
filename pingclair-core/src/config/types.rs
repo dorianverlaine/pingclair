@@ -377,6 +377,45 @@ pub struct GlobalConfig {
     /// preference into an outage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_chains: Option<PreferredChains>,
+    /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip2: Option<Geoip2Config>,
+}
+
+/// 🌐 Global `geoip2` MMDB database settings shared across sites.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Geoip2Config {
+    /// 📁 Directory scanned for `<edition>.mmdb` database files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_directory: Option<String>,
+    /// 🏷️ Edition names resolved under `database_directory` (e.g. `GeoLite2-City`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edition_ids: Vec<String>,
+    /// 📄 Explicit MMDB file paths merged in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_paths: Vec<String>,
+}
+
+/// 🌐 Client-IP selection mode for site-level `geoip2_vars`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Geoip2VarsMode {
+    /// 🛡️ Use `client_ip` after applying `trusted_proxies` (default).
+    #[default]
+    TrustedProxies,
+    /// 🔒 Always use the direct TCP/QUIC peer address (`remote_ip`).
+    Strict,
+}
+
+/// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Geoip2VarsConfig {
+    /// 🧭 How the client IP address is resolved per request.
+    #[serde(default)]
+    pub mode: Geoip2VarsMode,
+    /// 📄 Resolved MMDB paths copied from `global.geoip2` or set directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_paths: Vec<String>,
 }
 
 /// 🔗 Which issuer chain to prefer when a CA offers more than one.
@@ -588,6 +627,7 @@ impl Default for GlobalConfig {
             renewal_window_ratio: None,
             default_bind: Vec::new(),
             preferred_chains: None,
+            geoip2: None,
         }
     }
 }
@@ -817,6 +857,10 @@ pub struct ServerConfig {
     /// runs so the most specific value wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vars_routes: Vec<VarsRule>,
+
+    /// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip2_vars: Option<Geoip2VarsConfig>,
 }
 
 /// 🚨 One `handle_errors [<codes…>]` block: a status-selective error route.
@@ -887,6 +931,7 @@ impl Default for ServerConfig {
             error_pages: BTreeMap::new(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
         }
     }
 }
@@ -4048,6 +4093,7 @@ mod tests {
             error_pages: Default::default(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
         };
         assert_eq!(config.name, Some("example.com".to_string()));
     }
@@ -4707,6 +4753,21 @@ mod tests {
                 propagation_delay_secs: Some(10),
                 propagation_timeout_secs: Some(120),
                 challenge_override_domain: Some("acme.example.net".into()),
+            },
+        );
+        round_trips(
+            "Geoip2Config",
+            Geoip2Config {
+                database_directory: Some("/var/lib/geoip".into()),
+                edition_ids: vec!["GeoLite2-City".into(), "GeoLite2-ASN".into()],
+                db_paths: vec!["/var/lib/geoip/ipinfo_lite.mmdb".into()],
+            },
+        );
+        round_trips(
+            "Geoip2VarsConfig",
+            Geoip2VarsConfig {
+                mode: Geoip2VarsMode::Strict,
+                db_paths: vec!["/var/lib/geoip/GeoLite2-City.mmdb".into()],
             },
         );
     }

@@ -6161,4 +6161,82 @@ mod php_fastcgi_tests {
             assert!(compile(&bad).is_err(), "expected failure for:\n{bad}");
         }
     }
+
+    #[test]
+    fn geoip2_global_options_and_geoip2_vars_modes_compile_and_fail_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures");
+        std::fs::copy(
+            fixtures.join("city_primary.mmdb"),
+            dir.path().join("GeoLite2-City.mmdb"),
+        )
+        .unwrap();
+        std::fs::copy(
+            fixtures.join("asn_primary.mmdb"),
+            dir.path().join("GeoLite2-ASN.mmdb"),
+        )
+        .unwrap();
+        let ipinfo = fixtures.join("ipinfo_lite_primary.mmdb");
+        let dir_str = dir.path().display();
+
+        // Standard `caddy-geoip2` spelling (`databaseDirectory`, comma `editionID`, `{ order geoip2_vars first }`)
+        let caddyfile = format!(
+            "{{\n\torder geoip2_vars first\n\tgeoip2 {{\n\t\tdatabaseDirectory \"{dir_str}\"\n\t\teditionID GeoLite2-City,GeoLite2-ASN\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars strict\n\theader X-City {{geoip2.city_name}}\n\trespond \"ok\"\n}}\n",
+            ipinfo.display()
+        );
+        let cfg = compile(&caddyfile).expect("geoip2 + geoip2_vars should compile");
+        let vars = cfg.servers[0].geoip2_vars.as_ref().unwrap();
+        assert_eq!(vars.mode, pingclair_core::config::Geoip2VarsMode::Strict);
+        assert_eq!(vars.db_paths.len(), 3);
+
+        // Bare `geoip2_vars` defaults to `trusted_proxies` and `databaseDirectory` alone defaults to `GeoLite2-City`.
+        let defaulted = format!(
+            "{{\n\tgeoip2 {{\n\t\tdatabaseDirectory \"{dir_str}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars\n\trespond \"ok\"\n}}\n"
+        );
+        let cfg_default = compile(&defaulted).expect("defaulted geoip2 should compile");
+        let vars_default = cfg_default.servers[0].geoip2_vars.as_ref().unwrap();
+        assert_eq!(
+            vars_default.mode,
+            pingclair_core::config::Geoip2VarsMode::TrustedProxies
+        );
+        assert_eq!(vars_default.db_paths.len(), 1);
+        assert!(vars_default.db_paths[0].ends_with("GeoLite2-City.mmdb"));
+
+        // Explicit `trusted_proxies` spelling matches default.
+        let explicit_tp = format!(
+            "{{\n\tgeoip2 {{\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars trusted_proxies\n\trespond \"ok\"\n}}\n",
+            fixtures.join("city_primary.mmdb").display()
+        );
+        assert!(compile(&explicit_tp).is_ok());
+
+        // Refused options and modes fail closed cleanly.
+        for bad in [
+            format!(
+                "{{\n\tgeoip2 {{\n\t\taccountId 12345\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars\n\trespond \"ok\"\n}}\n",
+                fixtures.join("city_primary.mmdb").display()
+            ),
+            format!(
+                "{{\n\tgeoip2 {{\n\t\tlicenseKey secret\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars\n\trespond \"ok\"\n}}\n",
+                fixtures.join("city_primary.mmdb").display()
+            ),
+            format!(
+                "{{\n\tgeoip2 {{\n\t\tlockFile /tmp/geo.lock\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars\n\trespond \"ok\"\n}}\n",
+                fixtures.join("city_primary.mmdb").display()
+            ),
+            format!(
+                "{{\n\tgeoip2 {{\n\t\tupdateFrequency 24h\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars\n\trespond \"ok\"\n}}\n",
+                fixtures.join("city_primary.mmdb").display()
+            ),
+            format!(
+                "{{\n\tgeoip2 {{\n\t\tdb_path \"{}\"\n\t}}\n}}\nexample.com {{\n\tgeoip2_vars wild\n\trespond \"ok\"\n}}\n",
+                fixtures.join("city_primary.mmdb").display()
+            ),
+            "example.com {\n\tgeoip2_vars\n\trespond \"ok\"\n}\n".to_string(),
+            "{\n\tgeoip2 {\n\t\teditionID GeoLite2-City\n\t}\n}\nexample.com {\n\tgeoip2_vars\n\trespond \"ok\"\n}\n".to_string(),
+            "{\n\tgeoip2 {\n\t\tdb_path \"/no/such/file.mmdb\"\n\t}\n}\nexample.com {\n\tgeoip2_vars\n\trespond \"ok\"\n}\n".to_string(),
+        ] {
+            assert!(compile(&bad).is_err(), "expected failure for:\n{bad}");
+        }
+    }
 }

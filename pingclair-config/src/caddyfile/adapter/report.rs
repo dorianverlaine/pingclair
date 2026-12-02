@@ -583,7 +583,10 @@ fn walk_single_matcher(d: &Directive, collector: &mut FindingCollector) {
 }
 
 fn record_matcher_name(name: &str, collector: &mut FindingCollector) {
-    if let Some(spec) = registry::matcher(name).or_else(|| registry::plugin_anywhere(name))
+    if let Some(spec) = registry::matcher(name)
+        .or_else(|| registry::plugin_anywhere(name))
+        .or_else(|| registry::global_option(name))
+        .or_else(|| registry::directive(name))
         && let Some(module) = spec.module
     {
         collector.record_spec(spec.name, DirectiveScope::Matcher, spec.support, module);
@@ -619,11 +622,7 @@ mod tests {
 }
 
 example.com {
-    @blocked {
-        geoip2 {
-            db_path /var/lib/GeoIP/GeoLite2-Country.mmdb
-        }
-    }
+    replace "old" "new"
     rate_limit 20 1m
     security {
         local identity store localdb
@@ -631,7 +630,7 @@ example.com {
     coraza_waf {
         load_owasp_crs
     }
-    respond @blocked 403
+    respond 200
 }
 "#;
         let report = report_source(source, None).expect("report parses");
@@ -650,7 +649,7 @@ example.com {
         assert!(rendered.contains("2 native, 1 tracked, 1 out-of-process, 1 refused"));
         assert!(rendered.contains("github.com/mholt/caddy-l4"));
         assert!(rendered.contains("github.com/mholt/caddy-ratelimit"));
-        assert!(rendered.contains("github.com/zhangjiayin/caddy-geoip2"));
+        assert!(rendered.contains("github.com/caddyserver/replace-response"));
         assert!(rendered.contains("github.com/greenpau/caddy-security"));
         assert!(rendered.contains("github.com/corazawaf/coraza-caddy/v2"));
         assert!(rendered.contains("Refused:"));
