@@ -320,6 +320,9 @@ jobs:
           # them the way `run` does (#218): an empty stub is refused by name.
           # The same throwaway self-signed pair the binary smoke above uses.
           certs="$(mktemp -d)"
+          # 🔐 The release image runs as non-root `USER pingclair` (`0700` from
+          # `mktemp -d` refuses directory traversal inside `/etc/pingclair/certs`).
+          chmod 0755 "$certs"
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
             -nodes -days 1 -subj "/CN=example.com" \
             -addext "subjectAltName=DNS:example.com" \
