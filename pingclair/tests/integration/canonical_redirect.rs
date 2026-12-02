@@ -67,6 +67,16 @@ async fn test_canonical_redirect_query_and_origin() {
             name.eq_ignore_ascii_case("location").then(|| value.trim())
         });
         assert_eq!(location, Some(expected), "{target}");
+        let declared = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim())
+        });
+        assert_eq!(
+            declared,
+            Some("0"),
+            "{target}: a redirect must declare its empty body"
+        );
         assert!(
             response[split + 4..].is_empty(),
             "redirect body must remain empty"

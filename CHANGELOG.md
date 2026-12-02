@@ -467,6 +467,24 @@ void every other site's number. The bound applies to HTTP/1 connections
 today; the HTTP/2 and HTTP/3 sessions do not carry the counter, and the
 engineering memory tracks that gap (#58).
 
+### 📏 The connection-ceiling 503 declares the body it actually sends
+
+An HTTP/1 connection refused at the listener's `limits { max_connections }`
+ceiling was answered with `Content-Length: 19` over a 17-byte body. A client
+that frames the response by the declared length waits for two bytes that never
+arrive and treats the refusal as truncated. The rejection response is now
+assembled from its body when the listener starts, so the declared length is
+the body's own length rather than a second number to keep in step.
+
+### 📏 Redirects declare the empty body they send
+
+`redir` and the file server's directory redirect answered with a `Location`
+header and no `Content-Length`. Pingora framed the empty body by closing the
+connection, after the response header had already promised
+`Connection: keep-alive`; HTTP/3 sent `content-length: 0` for the same
+response, so the transports disagreed. Both now declare `Content-Length: 0`,
+as the automatic HTTPS redirect already did.
+
 ## [0.2.3]
 
 ### 🔀 Each proxy in a `route` block reaches its own upstream

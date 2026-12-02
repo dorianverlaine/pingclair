@@ -4,6 +4,7 @@
 //! 🧱 Listener-side resource guards that must run before HTTP routing.
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use pingclair_core::config::ResourceLimitsConfig;
 use pingclair_proxy::body_timeout::H2BodyWatch;
 use pingclair_proxy::server::PingclairProxy;
@@ -21,6 +22,9 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// 🧾 Body of the 503 that refuses a connection above the listener ceiling.
+const EXCESS_CONNECTION_BODY: &str = "Connection limit\n";
 
 /// 🔁 Decides whether a plaintext connection opens with the h2c preface.
 ///
@@ -71,6 +75,13 @@ pub struct ResourceGuardedProxy {
     ///
     /// [`DEFAULT_HEADER_TIMEOUT`]: pingclair_proxy::header_timeout::DEFAULT_HEADER_TIMEOUT
     header_timeout: Duration,
+    /// 🧾 The complete 503 written to an HTTP/1 connection over the ceiling.
+    ///
+    /// 📏 Built from [`EXCESS_CONNECTION_BODY`] so `Content-Length` is the
+    /// body's own length. Hand-writing both is how the header once came to
+    /// claim 19 bytes over a 17-byte body, which left every client waiting for
+    /// two bytes the server never sent.
+    excess_connection_response: Bytes,
 }
 
 impl ResourceGuardedProxy {
@@ -95,21 +106,22 @@ impl ResourceGuardedProxy {
             .max_connections
             .map(|limit| Arc::new(Semaphore::new(limit)));
         let header_timeout = pingclair_proxy::header_timeout::resolve(&limits);
+        let excess_connection_response = Bytes::from(format!(
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{EXCESS_CONNECTION_BODY}",
+            EXCESS_CONNECTION_BODY.len()
+        ));
         Self {
             proxy: Arc::new(proxy),
             connections,
             header_timeout,
+            excess_connection_response,
         }
     }
 
     /// 🚫 Rejects an excess HTTP/1 connection immediately with a complete response.
-    async fn reject_excess_connection(mut stream: Stream) {
+    async fn reject_excess_connection(mut stream: Stream, response: &[u8]) {
         if !matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 19\r\nContent-Type: text/plain\r\n\r\nConnection limit\n",
-                )
-                .await;
+            let _ = stream.write_all(response).await;
             let _ = stream.shutdown().await;
         }
     }
@@ -263,7 +275,7 @@ impl ServerApp for ResourceGuardedProxy {
                     tracing::warn!(
                         "🚫 Rejecting a downstream connection at the connection ceiling"
                     );
-                    Self::reject_excess_connection(stream).await;
+                    Self::reject_excess_connection(stream, &self.excess_connection_response).await;
                     return None;
                 }
             },
