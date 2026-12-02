@@ -88,8 +88,9 @@ pub(super) fn build(config: &pingclair_core::config::PingclairConfig) -> (Server
     );
     tracing::info!("🧵 Worker threads per service: {}", server_conf.threads);
     tracing::info!(
-        "🛡️ Trusted proxy networks: {}",
-        config.global.trusted_proxies.len()
+        "🛡️ Trusted proxy networks: {} static, {} dynamic source(s)",
+        config.global.trusted_proxies.len(),
+        config.global.trusted_proxy_sources.len(),
     );
     {
         let required: Vec<&str> = config

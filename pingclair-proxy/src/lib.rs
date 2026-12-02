@@ -54,6 +54,7 @@ mod static_encode;
 mod subrequest;
 pub mod tls_identity;
 pub mod tls_name_alert;
+pub mod trusted_proxy_sources;
 pub mod upstream;
 pub mod upstream_failure;
 pub mod upstream_tls;
@@ -67,6 +68,7 @@ pub use http_policy::request_host_is_valid;
 pub use load_balancer::{DnsRefresh, FAIL_COOLDOWN, LoadBalancer, Strategy, UpstreamEntry};
 pub use rate_limit::{RateLimitConfig, RateLimitInfo, RateLimiter};
 pub use server::PingclairProxy;
+pub use trusted_proxy_sources::{TrustedProxyManager, TrustedProxyNetworks, TrustedProxySnapshot};
 pub use upstream::Upstream;
 
 // MARK: - Tests

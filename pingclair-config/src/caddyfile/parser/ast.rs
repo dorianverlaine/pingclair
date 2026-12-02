@@ -87,6 +87,8 @@ pub struct GlobalBlock {
     pub persist_config_off: bool,
     /// 🛡️ Proxy IP or CIDR ranges allowed to supply client identity headers.
     pub trusted_proxies: Vec<String>,
+    /// ☁️ Dynamic trusted-proxy sources (`trusted_proxies cloudflare`).
+    pub trusted_proxy_sources: Vec<pingclair_core::config::TrustedProxySource>,
     /// 🚫 Peers refused before anything is read (`deny`), on every listener.
     pub blocked_ips: Vec<String>,
     /// 🛡️ Headers a trusted proxy may name the client in (`client_ip_headers`).
@@ -157,6 +159,8 @@ pub struct ListenerOptions {
     pub http3: Option<bool>,
     /// 🛡️ Proxies whose forwarded client address this listener believes.
     pub trusted_proxies: Option<Vec<String>>,
+    /// ☁️ Dynamic trusted-proxy sources for this listener (`trusted_proxies cloudflare`).
+    pub trusted_proxy_sources: Option<Vec<pingclair_core::config::TrustedProxySource>>,
     /// 🛡️ Headers this listener reads the client address from.
     pub client_ip_headers: Option<Vec<String>>,
 }

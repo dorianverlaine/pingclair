@@ -14,6 +14,32 @@ fact.
 
 ## [Unreleased]
 
+### ☁️ Dynamic `trusted_proxies cloudflare` CIDR synchronization
+
+`trusted_proxies cloudflare` (including optional `interval` and `timeout`
+settings) now fetches Cloudflare's IPv4 and IPv6 CIDR lists over HTTPS at
+startup and refreshes them on a jittered interval instead of relying on pinned
+static ranges (#361). Updates validate CIDR syntax strictly, publish lock-free
+via `ArcSwap` across HTTP/1.1, HTTP/2, HTTP/3, and PROXY-protocol listeners,
+preserve the last valid range set when any part of a refresh fails, expose
+refresh outcome and staleness metrics (`pingclair_trusted_proxy_source_*`), and
+move `pingclair.ip_sources.cloudflare` to `Native` in `adapt --report` and
+`list-modules --packages`.
+
+- **Startup behavior when unreachable:** startup waits up to `timeout`
+  (default `15s`) for the initial fetch before binding listeners. If that first
+  fetch fails, Pingclair still starts fail-closed with an empty dynamic set
+  (`pingclair_trusted_proxy_source_stale=1`, warning logged once per failed
+  refresh): forwarded headers (`X-Forwarded-For`, etc.) are not believed and
+  `proxy_protocol` listeners backed only by `cloudflare` drop peers until a
+  scheduled refresh succeeds.
+- **Automatic HTTP companions:** `auto_https` port-80 companion listeners now
+  apply addressed `servers <addr> { trusted_proxies … }` and
+  `client_ip_headers` overrides consistently with their paired HTTPS listeners.
+- **Test override guard:** `PINGCLAIR_CLOUDFLARE_IPS_BASE_URL` is restricted to
+  loopback authorities (`127.0.0.1`, `[::1]`, `localhost`) and logs a warning
+  when set.
+
 ### 🧹 Removed unwired plugin stub crate and `HandlerConfig::Plugin` variant
 
 The unused `pingclair-plugin` workspace crate, the dead AST/IR `Plugin` handler

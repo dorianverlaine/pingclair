@@ -60,6 +60,10 @@ mod cli_empty;
 #[path = "integration/plugin_diagnostics.rs"]
 mod plugin_diagnostics;
 
+// ☁️ Dynamic `trusted_proxies cloudflare` fetching, refresh, and failure preservation (#361).
+#[path = "integration/cloudflare_trusted_proxies.rs"]
+mod cloudflare_trusted_proxies;
+
 #[path = "integration/markdown_negotiation.rs"]
 mod markdown_negotiation;
 

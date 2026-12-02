@@ -344,6 +344,7 @@ fn merge_globals(
         local_certs,
         blocked_ips,
         trusted_proxies,
+        trusted_proxy_sources,
         client_ip_headers,
         expected_underscore_headers,
         listener_options,
@@ -511,6 +512,11 @@ fn merge_globals(
     into.trusted_proxies.extend(trusted_proxies);
     into.blocked_ips.dedup();
     into.trusted_proxies.dedup();
+    for source in trusted_proxy_sources {
+        if !into.trusted_proxy_sources.contains(&source) {
+            into.trusted_proxy_sources.push(source);
+        }
+    }
     Ok(())
 }
 

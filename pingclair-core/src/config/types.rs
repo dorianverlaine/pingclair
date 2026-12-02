@@ -119,10 +119,50 @@ pub struct ListenerOptions {
     /// 🛡️ Proxies whose forwarded client address this listener believes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<Vec<String>>,
+    /// ☁️ Dynamic trusted-proxy sources for this listener (`trusted_proxies cloudflare`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_proxy_sources: Option<Vec<TrustedProxySource>>,
     /// 🛡️ The headers this listener reads the client address from, replacing
     /// the global [`GlobalConfig::client_ip_headers`] for this one socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip_headers: Option<Vec<String>>,
+}
+
+impl ListenerOptions {
+    /// 🛡️ Whether this listener block explicitly overrides the global
+    /// trusted-proxy policy (`static` rules, dynamic sources, or both).
+    pub fn has_trusted_proxy_override(&self) -> bool {
+        self.trusted_proxies.is_some() || self.trusted_proxy_sources.is_some()
+    }
+}
+
+/// ⏱️ Default Cloudflare IP refresh interval (1 hour, matching upstream `caddy-cloudflare-ip`).
+pub const fn default_cloudflare_ip_interval_ms() -> u64 {
+    3_600_000
+}
+
+/// ⏱️ Default per-request HTTP timeout when fetching Cloudflare IP lists (15 seconds).
+pub const fn default_cloudflare_ip_timeout_ms() -> u64 {
+    15_000
+}
+
+/// ☁️ Dynamic source of trusted proxy IP/CIDR ranges fetched at runtime.
+///
+/// Pingclair intentionally tags this enum explicitly (`provider`) rather than
+/// using an untagged representation, so invalid or unknown providers fail closed
+/// during deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum TrustedProxySource {
+    /// ☁️ Official Cloudflare IPv4 and IPv6 edge proxy CIDR feeds.
+    Cloudflare {
+        /// 🔄 Refresh interval in milliseconds.
+        #[serde(default = "default_cloudflare_ip_interval_ms")]
+        interval_ms: u64,
+        /// ⏱️ Per-feed HTTP request timeout in milliseconds.
+        #[serde(default = "default_cloudflare_ip_timeout_ms")]
+        timeout_ms: u64,
+    },
 }
 
 /// Global configuration options
@@ -243,6 +283,10 @@ pub struct GlobalConfig {
     /// 🛡️ Proxy IP or CIDR ranges allowed to supply client identity headers.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+
+    /// ☁️ Dynamic trusted-proxy sources (`trusted_proxies cloudflare`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_sources: Vec<TrustedProxySource>,
 
     /// 🛡️ The request headers a trusted proxy may name the client in, in the
     /// order they are consulted (Caddy's `client_ip_headers`).
@@ -530,6 +574,7 @@ impl Default for GlobalConfig {
             local_certs: false,
             blocked_ips: Vec::new(),
             trusted_proxies: Vec::new(),
+            trusted_proxy_sources: Vec::new(),
             client_ip_headers: Vec::new(),
             expected_underscore_headers: Vec::new(),
             listener_options: BTreeMap::new(),

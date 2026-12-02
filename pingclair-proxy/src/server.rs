@@ -2175,6 +2175,32 @@ impl PingclairProxy {
         self
     }
 
+    /// ☁️ Attaches dynamically refreshed trusted-proxy snapshots onto this proxy.
+    pub fn with_dynamic_trusted_proxies(
+        mut self,
+        snapshots: Vec<crate::TrustedProxySnapshot>,
+    ) -> Self {
+        if !snapshots.is_empty() {
+            self.trusted_proxies = Arc::new(
+                TrustedProxyPolicy::clone(&self.trusted_proxies).with_dynamic_snapshots(snapshots),
+            );
+        }
+        self
+    }
+
+    /// 🛡️ Replaces this proxy's static + dynamic trusted-proxy network matcher.
+    pub fn with_trusted_proxy_networks(mut self, networks: crate::TrustedProxyNetworks) -> Self {
+        self.trusted_proxies =
+            Arc::new(TrustedProxyPolicy::clone(&self.trusted_proxies).with_networks(networks));
+        self
+    }
+
+    /// 🛡️ Returns a lock-free matcher sharing this proxy's static and dynamic
+    /// trusted-proxy snapshots (used by paired PROXY-protocol ingress listeners).
+    pub fn trusted_proxy_networks(&self) -> crate::TrustedProxyNetworks {
+        self.trusted_proxies.networks()
+    }
+
     /// 🛡️ Resolves the verified client address shared by all request policies.
     pub(crate) fn verified_client_ip(&self, peer: IpAddr, headers: &http::HeaderMap) -> IpAddr {
         self.trusted_proxies.verified_client_ip(peer, headers)

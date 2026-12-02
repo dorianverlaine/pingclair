@@ -27,7 +27,6 @@ pub(super) struct ListenerInputs<'a> {
     pub(super) proxy_protocol_addresses: &'a HashSet<String>,
     pub(super) prepared_listener_policies: &'a HashMap<String, PreparedListenerPolicy>,
     pub(super) tls_manager: &'a Arc<pingclair_tls::manager::TlsManager>,
-    pub(super) proxy_protocol_networks: &'a [ipnet::IpNet],
     pub(super) blocked_client_networks: &'a [ipnet::IpNet],
     pub(super) http3_globally_enabled: bool,
     /// 🧭 Options an addressed `servers <address> { … }` block set, so a
@@ -57,7 +56,6 @@ pub(super) fn register(
         proxy_protocol_addresses,
         prepared_listener_policies,
         tls_manager,
-        proxy_protocol_networks,
         blocked_client_networks,
         http3_globally_enabled,
         listener_options,
@@ -265,7 +263,7 @@ pub(super) fn register(
                     anyhow::anyhow!("failed to bind PROXY protocol ingress on {addr}: {error}")
                 })?;
                 let registry = proxy_logic.proxy_protocol_registry();
-                let trusted = proxy_protocol_networks.to_vec();
+                let trusted = proxy_logic.trusted_proxy_networks();
                 let blocked = blocked_client_networks.to_vec();
                 bg_handle.spawn(async move {
                     if let Err(error) = pingclair_proxy::proxy_protocol::run_ingress(

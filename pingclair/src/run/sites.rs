@@ -13,7 +13,7 @@
 use crate::listen::automatic_http_companions;
 use pingclair_proxy::client_auth::PublishedListenerPolicy;
 use pingclair_proxy::server::PingclairProxy;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 📍 Sites grouped by listen address.
@@ -24,14 +24,49 @@ pub(super) struct SiteGroups {
     pub(super) tls_listeners: HashSet<String>,
 }
 
+/// 🛡️ Builds one listener's [`PingclairProxy`], applying any addressed
+/// `servers <address>` overrides for trusted proxies, forwarding headers, and
+/// underscore headers.
+pub(crate) fn build_listener_proxy(
+    config: &pingclair_core::config::PingclairConfig,
+    address: &str,
+    tls_manager: &Arc<pingclair_tls::manager::TlsManager>,
+    trusted_proxy_manager: &pingclair_proxy::TrustedProxyManager,
+    proxy_protocol_required: bool,
+    listener_policy: Arc<PublishedListenerPolicy>,
+) -> PingclairProxy {
+    // 🛡️ An addressed `servers <address> { trusted_proxies … }` block
+    // replaces the global rules and dynamic sources for that listener.
+    let addressed =
+        pingclair_core::config::listener_options_for(&config.global.listener_options, address);
+    let trusted_networks = trusted_proxy_manager.networks_for_listener(config, address);
+    // 🛡️ Which headers name the client is decided the same way: the addressed
+    // block replaces the global list for its listener.
+    let client_ip_headers = addressed
+        .and_then(|options| options.client_ip_headers.as_deref())
+        .unwrap_or(&config.global.client_ip_headers);
+    let expected_underscore_headers = addressed
+        .and_then(|options| options.expected_underscore_headers.as_deref())
+        .unwrap_or(&config.global.expected_underscore_headers);
+
+    PingclairProxy::with_listener_policy(
+        Arc::clone(tls_manager),
+        &[],
+        proxy_protocol_required,
+        listener_policy,
+    )
+    .with_trusted_proxy_networks(trusted_networks)
+    .reading_client_ip_from(client_ip_headers)
+    .expecting_underscore_headers(expected_underscore_headers)
+}
+
 /// 📍 Places every configured site on its addresses and logs the result.
 pub(super) fn group_by_address(
     config: &pingclair_core::config::PingclairConfig,
     listener_security_by_address: &HashMap<String, Arc<PublishedListenerPolicy>>,
     automatic_http_available: bool,
     tls_manager: &Arc<pingclair_tls::manager::TlsManager>,
-    trusted_proxies: &[String],
-    listener_options: &BTreeMap<String, pingclair_core::config::ListenerOptions>,
+    trusted_proxy_manager: &pingclair_proxy::TrustedProxyManager,
     proxy_protocol_addresses: &HashSet<String>,
 ) -> anyhow::Result<SiteGroups> {
     let mut port_proxies: HashMap<String, PingclairProxy> = HashMap::new();
@@ -90,32 +125,14 @@ pub(super) fn group_by_address(
                 .get(&addr)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no prepared listener policy for {addr}"))?;
-            // 🛡️ An addressed `servers <address> { trusted_proxies … }` block
-            // replaces the global list for that one listener: believing a
-            // forwarded address is a decision about who is in front of *this*
-            // socket, and two deployments behind different load balancers is
-            // the case the address exists to separate.
-            let addressed = pingclair_core::config::listener_options_for(listener_options, &addr);
-            let trusted = addressed
-                .and_then(|options| options.trusted_proxies.as_deref())
-                .unwrap_or(trusted_proxies);
-            // 🛡️ Which headers name the client is decided the same way: the
-            // addressed block replaces the global list for its listener.
-            let client_ip_headers = addressed
-                .and_then(|options| options.client_ip_headers.as_deref())
-                .unwrap_or(&config.global.client_ip_headers);
             let proxy = port_proxies.entry(addr.clone()).or_insert_with(|| {
-                pingclair_proxy::server::PingclairProxy::with_listener_policy(
-                    tls_manager.clone(),
-                    trusted,
+                build_listener_proxy(
+                    config,
+                    &addr,
+                    tls_manager,
+                    trusted_proxy_manager,
                     proxy_protocol_addresses.contains(&addr),
                     listener_policy,
-                )
-                .reading_client_ip_from(client_ip_headers)
-                .expecting_underscore_headers(
-                    addressed
-                        .and_then(|options| options.expected_underscore_headers.as_deref())
-                        .unwrap_or(&config.global.expected_underscore_headers),
                 )
             });
 
@@ -149,17 +166,13 @@ pub(super) fn group_by_address(
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no prepared listener policy for {addr}"))?;
             let proxy = port_proxies.entry(addr.clone()).or_insert_with(|| {
-                pingclair_proxy::server::PingclairProxy::with_listener_policy(
-                    tls_manager.clone(),
-                    trusted_proxies,
+                build_listener_proxy(
+                    config,
+                    &addr,
+                    tls_manager,
+                    trusted_proxy_manager,
                     proxy_protocol_addresses.contains(&addr),
                     listener_policy,
-                )
-                .reading_client_ip_from(&config.global.client_ip_headers)
-                .expecting_underscore_headers(
-                    pingclair_core::config::listener_options_for(listener_options, &addr)
-                        .and_then(|options| options.expected_underscore_headers.as_deref())
-                        .unwrap_or(&config.global.expected_underscore_headers),
                 )
             });
             binding_info.entry(addr).or_default().push(format!(
