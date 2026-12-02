@@ -21,6 +21,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
+use crate::http1_response::plain_response;
+
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// 🧾 Body of the 503 that refuses a connection above the listener ceiling.
@@ -106,9 +108,9 @@ impl ResourceGuardedProxy {
             .max_connections
             .map(|limit| Arc::new(Semaphore::new(limit)));
         let header_timeout = pingclair_proxy::header_timeout::resolve(&limits);
-        let excess_connection_response = Bytes::from(format!(
-            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{EXCESS_CONNECTION_BODY}",
-            EXCESS_CONNECTION_BODY.len()
+        let excess_connection_response = Bytes::from(plain_response(
+            "503 Service Unavailable",
+            EXCESS_CONNECTION_BODY,
         ));
         Self {
             proxy: Arc::new(proxy),
@@ -216,7 +218,8 @@ impl ResourceGuardedProxy {
             )
             .await?;
             if let Err(rejection) = crate::h1_request_head::prepare_request_head(&mut head) {
-                let _ = stream.write_all(rejection.response()).await;
+                let response = rejection.response();
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
                 return None;
             }
