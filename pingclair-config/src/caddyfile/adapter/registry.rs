@@ -361,8 +361,8 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "github.com/caddyserver/forwardproxy",
         "A `CONNECT` forward proxy is a separate product with open-relay administrative and security boundaries that do not belong in an origin reverse proxy.",
     ),
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
-    plugin_tracked("geoip2_vars", "github.com/zhangjiayin/caddy-geoip2", 358),
+    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 372),
+    plugin_tracked("geoip2_vars", "github.com/zhangjiayin/caddy-geoip2", 372),
     plugin_out_of_process(
         "git",
         "github.com/abiosoft/caddy-git",
@@ -377,7 +377,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "ipfilter",
         "github.com/jpillora/ipfilter-caddy",
         "access_control",
-        "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching requires GeoIP.",
+        "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching is available natively via `maxmind_geolocation`.",
     ),
     plugin_tracked("jwt", "github.com/ggicci/caddy-jwt", 359),
     plugin_out_of_process(
@@ -556,7 +556,7 @@ pub(super) static MATCHERS: &[Spec] = &[
     recognised("url_pattern"),
     recognised("vars_regexp"),
     // MARK: - Third-party Caddy modules
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
+    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 372),
 ];
 
 /// 🧩 Third-party Caddy modules selected as arguments inside built-in options

@@ -34,13 +34,31 @@ using the `maxminddb` reader without introducing an `openssl-sys` dependency
   in a weak process-wide in-memory cache (`MatcherNode::MaxmindGeolocation`)
   so request-path evaluation performs zero disk I/O and shared listeners or
   unchanged reloads reuse the preloaded MMDB.
-- **Scope and reloads:** follows `porech/caddy-maxmind-geolocation` permit-list
-  polarity (`deny_*` overrides `allow_*`, missing values map to `"UNK"` / `0`,
-  optional `AS` prefix accepted on numeric ASNs) and intentionally excludes
-  `subdivisions`, `metro_codes`, `city` lookups, automatic database downloads,
-  and live file watching (replacing an `.mmdb` on disk requires a reload or
-  restart). Promoted `maxmind_geolocation` to `Native` in `adapt --report` and
-  `pingclair.matchers.maxmind_geolocation` in `list-modules --packages`.
+- **Scope, matcher polarity, and reloads:** follows
+  `porech/caddy-maxmind-geolocation` permit-list semantics—the matcher matches
+  requests the rules permit (`deny_*` overrides `allow_*`, missing values map to
+  `"UNK"` / `0`, optional `AS` prefix accepted on numeric ASNs). Because a
+  `deny_countries` rule alone matches every request *not* from those countries,
+  wrap it in `not { … }` when guarding a blocking response:
+
+  ```caddyfile
+  @country_denied {
+      not {
+          maxmind_geolocation {
+              db_path "/var/lib/GeoIP/GeoLite2-Country.mmdb"
+              deny_countries KP RU
+          }
+      }
+  }
+  respond @country_denied 403
+  ```
+
+  Subdivisions, metro codes, city lookups, automatic database downloads, and
+  live file watching remain excluded in v1 (replacing an `.mmdb` on disk
+  requires a reload or restart). Promoted `maxmind_geolocation` to `Native` in
+  `adapt --report` and `pingclair.matchers.maxmind_geolocation` in
+  `list-modules --packages`; `geoip2` / `geoip2_vars` (`{geoip2.*}`
+  placeholders and city/subdivision lookups) remain tracked in #372.
 
 ### ☁️ Dynamic `trusted_proxies cloudflare` CIDR synchronization
 
