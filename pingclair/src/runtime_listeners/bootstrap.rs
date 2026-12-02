@@ -19,6 +19,7 @@ pub(crate) struct BootstrapRuntime {
     pub(crate) handle: tokio::runtime::Handle,
     pub(crate) configuration: Arc<pingora_core::server::configuration::ServerConf>,
     pub(crate) shutdown: pingora_core::server::ShutdownWatch,
+    pub(crate) trusted_proxy_manager: pingclair_proxy::TrustedProxyManager,
 }
 
 /// 🛡️ Owns bound sockets until the whole document is ready to publish.
@@ -41,25 +42,13 @@ impl BootstrapRuntime {
         let mut listeners = Vec::with_capacity(policies.len());
         for (address, prepared) in policies {
             let policy = Arc::new(PublishedListenerPolicy::new(prepared.client_auth.clone()));
-            let trusted = pingclair_core::config::listener_options_for(
-                &config.global.listener_options,
+            let proxy = crate::run::sites::build_listener_proxy(
+                config,
                 address,
-            )
-            .and_then(|options| options.trusted_proxies.as_deref())
-            .unwrap_or(&config.global.trusted_proxies);
-            let proxy = PingclairProxy::with_listener_policy(
-                tls_manager.clone(),
-                trusted,
+                tls_manager,
+                &self.trusted_proxy_manager,
                 false,
                 policy.clone(),
-            )
-            .expecting_underscore_headers(
-                pingclair_core::config::listener_options_for(
-                    &config.global.listener_options,
-                    address,
-                )
-                .and_then(|options| options.expected_underscore_headers.as_deref())
-                .unwrap_or(&config.global.expected_underscore_headers),
             );
             for server in &prepared.servers {
                 proxy.add_server(server.clone());

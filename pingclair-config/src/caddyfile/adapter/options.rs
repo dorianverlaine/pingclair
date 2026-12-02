@@ -356,7 +356,11 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                 },
                 "trusted_proxies" => {
                     refuse_second_trusted_proxies(&mut trusted_proxies_seen)?;
-                    parse_trusted_proxies(&sub.args, &mut global.trusted_proxies)?;
+                    parse_trusted_proxies(
+                        &sub,
+                        &mut global.trusted_proxies,
+                        &mut global.trusted_proxy_sources,
+                    )?;
                 }
                 "client_ip_headers" => {
                     global.client_ip_headers = parse_client_ip_headers(&sub.args)?;
@@ -693,11 +697,17 @@ pub(super) fn expand_servers_block(
                     options.http3 = Some(protocols.contains(&Protocol::H3));
                 }
                 "trusted_proxies" => {
-                    let mut seen = options.trusted_proxies.is_some();
+                    let mut seen = options.trusted_proxies.is_some()
+                        || options.trusted_proxy_sources.is_some();
                     refuse_second_trusted_proxies(&mut seen)?;
                     let mut rules = Vec::new();
-                    parse_trusted_proxies(&child.args, &mut rules)?;
-                    options.trusted_proxies = Some(rules);
+                    let mut sources = Vec::new();
+                    parse_trusted_proxies(child, &mut rules, &mut sources)?;
+                    if !sources.is_empty() {
+                        options.trusted_proxy_sources = Some(sources);
+                    } else {
+                        options.trusted_proxies = Some(rules);
+                    }
                 }
                 "client_ip_headers" => {
                     options.client_ip_headers = Some(parse_client_ip_headers(&child.args)?);
@@ -767,22 +777,46 @@ fn parse_listener_wrappers_child(child: &Directive) -> Result<bool, AdapterError
 /// spelled without `static`; it keeps loading there. Inside `servers {}`, the
 /// position Caddy does define, the bare form is refused before this function
 /// runs (`require_ip_source_module`), because Caddy refuses it too.
-fn parse_trusted_proxies(args: &[String], into: &mut Vec<String>) -> Result<(), AdapterError> {
-    if args.is_empty() {
+fn parse_trusted_proxies(
+    directive: &Directive,
+    into: &mut Vec<String>,
+    sources: &mut Vec<pingclair_core::config::TrustedProxySource>,
+) -> Result<(), AdapterError> {
+    if directive.args.is_empty() {
         return Err(AdapterError::ArgumentCount("trusted_proxies".into(), 1, 0));
     }
-    let rules: &[String] = match args.first().map(String::as_str) {
-        Some("static") => &args[1..],
+    match directive.args.first().map(String::as_str) {
+        Some("cloudflare") => {
+            if directive.args.len() > 1 {
+                return Err(AdapterError::InvalidArgument(
+                    "trusted_proxies cloudflare".into(),
+                    format!("unexpected argument `{}`", directive.args[1]),
+                ));
+            }
+            sources.push(parse_cloudflare_trusted_proxies(directive.block.as_ref())?);
+            return Ok(());
+        }
+        _ => {
+            if directive.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    "trusted_proxies".into(),
+                    "only the `cloudflare` ip_source accepts a configuration block".into(),
+                ));
+            }
+        }
+    }
+    let rules: &[String] = match directive.args.first().map(String::as_str) {
+        Some("static") => &directive.args[1..],
         Some(other) if !looks_like_address(other) => {
             return Err(AdapterError::UnsupportedFeature(
                 format!("trusted_proxies {other}"),
                 format!(
                     "`{other}` names an ip_source module; this build implements \
-                     the `static` one, whose arguments are the ranges themselves"
+                     `static` and `cloudflare`"
                 ),
             ));
         }
-        _ => args,
+        _ => &directive.args,
     };
     for rule in rules {
         // 🧭 `private_ranges` is a keyword *inside* `static`, not a module of
@@ -805,6 +839,58 @@ fn parse_trusted_proxies(args: &[String], into: &mut Vec<String>) -> Result<(), 
         into.push(rule.clone());
     }
     Ok(())
+}
+
+/// ☁️ Parses the optional `{ interval <d>; timeout <d> }` block of
+/// `trusted_proxies cloudflare`, matching `WeidiDeng/caddy-cloudflare-ip`.
+fn parse_cloudflare_trusted_proxies(
+    block: Option<&Block>,
+) -> Result<pingclair_core::config::TrustedProxySource, AdapterError> {
+    let mut interval_ms = None;
+    let mut timeout_ms = None;
+
+    if let Some(block) = block {
+        for entry in &block.directives {
+            if entry.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    format!("trusted_proxies cloudflare: {}", entry.name),
+                    "does not accept a nested block".into(),
+                ));
+            }
+            match entry.name.as_str() {
+                "interval" => {
+                    if interval_ms.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "trusted_proxies cloudflare".into(),
+                            "duplicate `interval` option".into(),
+                        ));
+                    }
+                    interval_ms = Some(parse_required_duration(entry)?);
+                }
+                "timeout" => {
+                    if timeout_ms.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "trusted_proxies cloudflare".into(),
+                            "duplicate `timeout` option".into(),
+                        ));
+                    }
+                    timeout_ms = Some(parse_required_duration(entry)?);
+                }
+                other => {
+                    return Err(AdapterError::UnknownDirective(format!(
+                        "trusted_proxies cloudflare: {other}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(pingclair_core::config::TrustedProxySource::Cloudflare {
+        interval_ms: interval_ms
+            .unwrap_or_else(pingclair_core::config::default_cloudflare_ip_interval_ms),
+        timeout_ms: timeout_ms
+            .unwrap_or_else(pingclair_core::config::default_cloudflare_ip_timeout_ms),
+    })
 }
 
 /// 🚫 Parses one global `deny` line: addresses, CIDR ranges, or

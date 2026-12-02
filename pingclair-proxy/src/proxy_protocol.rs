@@ -130,7 +130,7 @@ pub async fn run_ingress(
     listener: StdTcpListener,
     internal_listener: SocketAddr,
     registry: Arc<ProxyProtocolRegistry>,
-    trusted_proxies: Vec<IpNet>,
+    trusted_proxies: crate::TrustedProxyNetworks,
     blocked_clients: Vec<IpNet>,
     max_connections: Option<usize>,
 ) -> Result<()> {
@@ -143,10 +143,7 @@ pub async fn run_ingress(
         // dual-stack PROXY ingress reports an IPv4 proxy as `::ffff:…`, which
         // an IPv4 `trusted_proxies` entry does not contain.
         let transport_ip = crate::server::canonical_client_ip(transport_peer.ip());
-        if !trusted_proxies
-            .iter()
-            .any(|network| network.contains(&transport_ip))
-        {
+        if !trusted_proxies.contains(transport_ip) {
             // 🚫 Dropped before a permit is taken: an untrusted flood must not
             // be able to exhaust the budget meant for real downstream traffic.
             tracing::warn!(
@@ -462,7 +459,7 @@ mod admission_tests {
             public,
             internal,
             Arc::new(ProxyProtocolRegistry::default()),
-            vec!["127.0.0.0/8".parse().unwrap()],
+            crate::TrustedProxyNetworks::new(vec!["127.0.0.0/8".parse().unwrap()]),
             Vec::new(),
             Some(1),
         ));
@@ -526,7 +523,7 @@ mod admission_tests {
             internal,
             Arc::new(ProxyProtocolRegistry::default()),
             // Loopback is deliberately *not* trusted here.
-            vec!["203.0.113.0/24".parse().unwrap()],
+            crate::TrustedProxyNetworks::new(vec!["203.0.113.0/24".parse().unwrap()]),
             Vec::new(),
             Some(1),
         ));

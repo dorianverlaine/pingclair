@@ -2812,13 +2812,63 @@ mod fail_closed_tests {
     #[test]
     fn trusted_proxies_refuses_an_unimplemented_ip_source_by_name() {
         let error = compile_err(
-            "{\n    servers {\n        trusted_proxies cloudflare\n    }\n}\n\
+            "{\n    servers {\n        trusted_proxies fastly\n    }\n}\n\
              example.com {\n    respond \"x\"\n}",
         );
         assert!(
-            error.contains("cloudflare") && error.contains("ip_source"),
+            error.contains("fastly") && error.contains("ip_source"),
             "an unimplemented ip_source must be named as such; got {error}"
         );
+    }
+
+    #[test]
+    fn trusted_proxies_cloudflare_loads_bare_and_with_options() {
+        let bare = crate::compile(
+            "{\n    servers {\n        trusted_proxies cloudflare\n    }\n}\n\
+             example.com {\n    respond \"x\"\n}",
+        )
+        .expect("trusted_proxies cloudflare must load");
+        assert_eq!(
+            bare.global.trusted_proxy_sources,
+            [pingclair_core::config::TrustedProxySource::Cloudflare {
+                interval_ms: pingclair_core::config::default_cloudflare_ip_interval_ms(),
+                timeout_ms: pingclair_core::config::default_cloudflare_ip_timeout_ms(),
+            }]
+        );
+
+        let tuned = crate::compile(
+            "{\n    servers :8443 {\n        trusted_proxies cloudflare {\n            interval 30m\n            timeout 5s\n        }\n    }\n}\n\
+             :8443 {\n    respond \"x\"\n}",
+        )
+        .expect("addressed servers cloudflare trusted_proxies must load");
+        let per_listener = tuned
+            .global
+            .listener_options
+            .get(":8443")
+            .expect(":8443 options recorded");
+        assert_eq!(
+            per_listener.trusted_proxy_sources.as_deref(),
+            Some(
+                [pingclair_core::config::TrustedProxySource::Cloudflare {
+                    interval_ms: 1_800_000,
+                    timeout_ms: 5_000,
+                }]
+                .as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_cloudflare_refuses_invalid_arguments_and_options() {
+        for bad in [
+            "{\n    servers {\n        trusted_proxies cloudflare extra\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+            "{\n    servers {\n        trusted_proxies cloudflare {\n            interval 0s\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+            "{\n    servers {\n        trusted_proxies cloudflare {\n            timeout 0ms\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+            "{\n    servers {\n        trusted_proxies cloudflare {\n            unknown 10s\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+            "{\n    servers {\n        trusted_proxies cloudflare {\n            interval 1m\n            interval 2m\n        }\n    }\n}\nexample.com {\n    respond \"x\"\n}",
+        ] {
+            assert!(crate::compile(bad).is_err(), "expected refusal for:\n{bad}");
+        }
     }
 
     /// 📌 The bare address list is this build's own top-level option, which

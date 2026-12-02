@@ -400,6 +400,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     }
 
     config.global.trusted_proxies = global.trusted_proxies.clone();
+    config.global.trusted_proxy_sources = global.trusted_proxy_sources.clone();
     config.global.blocked_ips = global.blocked_ips.clone();
     config.global.client_ip_headers = global.client_ip_headers.clone();
     config.global.expected_underscore_headers = global.expected_underscore_headers.clone();
@@ -450,6 +451,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
             options.proxy_protocol.is_some()
                 || options.http3.is_some()
                 || options.trusted_proxies.is_some()
+                || options.trusted_proxy_sources.is_some()
                 || options.client_ip_headers.is_some()
                 || options.expected_underscore_headers.is_some()
         })
@@ -461,6 +463,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
                     proxy_protocol: options.proxy_protocol,
                     http3: options.http3,
                     trusted_proxies: options.trusted_proxies.clone(),
+                    trusted_proxy_sources: options.trusted_proxy_sources.clone(),
                     client_ip_headers: options.client_ip_headers.clone(),
                 },
             )
@@ -1251,6 +1254,29 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 return Err(CompileError::InvalidServer {
                     message: format!("{option} contains invalid IP or CIDR `{rule}`"),
                 });
+            }
+        }
+    }
+    for source in &config.global.trusted_proxy_sources {
+        validate_trusted_proxy_source(source)?;
+    }
+    for (address, options) in &config.global.listener_options {
+        if let Some(rules) = &options.trusted_proxies {
+            for rule in rules {
+                if rule.parse::<ipnet::IpNet>().is_err()
+                    && rule.parse::<std::net::IpAddr>().is_err()
+                {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "trusted_proxies for listener `{address}` contains invalid IP or CIDR `{rule}`"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(sources) = &options.trusted_proxy_sources {
+            for source in sources {
+                validate_trusted_proxy_source(source)?;
             }
         }
     }
@@ -3380,12 +3406,59 @@ pub(crate) fn validate_proxy_protocol_listeners(config: &PingclairConfig) -> Com
         }
     }
 
-    if !requires.is_empty() && config.global.trusted_proxies.is_empty() {
+    let has_trusted_proxies = |address: &str| {
+        if let Some(options) =
+            pingclair_core::config::listener_options_for(&config.global.listener_options, address)
+            && options.has_trusted_proxy_override()
+        {
+            let has_static = options
+                .trusted_proxies
+                .as_ref()
+                .is_some_and(|rules| !rules.is_empty());
+            let has_dynamic = options
+                .trusted_proxy_sources
+                .as_ref()
+                .is_some_and(|sources| !sources.is_empty());
+            return has_static || has_dynamic;
+        }
+        !config.global.trusted_proxies.is_empty() || !config.global.trusted_proxy_sources.is_empty()
+    };
+
+    if requires.iter().any(|address| !has_trusted_proxies(address)) {
         return Err(CompileError::InvalidServer {
             message: "proxy_protocol requires at least one trusted_proxies rule".to_string(),
         });
     }
     Ok(())
+}
+
+/// ☁️ Rejects zero or multi-year dynamic trusted-proxy refresh schedules.
+fn validate_trusted_proxy_source(
+    source: &pingclair_core::config::TrustedProxySource,
+) -> CompileResult<()> {
+    const MAX_DURATION_MS: u64 = 31_536_000_000;
+    match source {
+        pingclair_core::config::TrustedProxySource::Cloudflare {
+            interval_ms,
+            timeout_ms,
+        } => {
+            if *interval_ms == 0 || *interval_ms > MAX_DURATION_MS {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "trusted_proxies cloudflare interval must be between 1ms and {MAX_DURATION_MS}ms (got {interval_ms}ms)"
+                    ),
+                });
+            }
+            if *timeout_ms == 0 || *timeout_ms > MAX_DURATION_MS {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "trusted_proxies cloudflare timeout must be between 1ms and {MAX_DURATION_MS}ms (got {timeout_ms}ms)"
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 /// 🛡️ Rejects plaintext listener declarations that cannot be honoured.

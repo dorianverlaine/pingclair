@@ -37,6 +37,12 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected cloudflare DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains(
+            "pingclair.ip_sources.cloudflare pingclair caddy_module=github.com/WeidiDeng/caddy-cloudflare-ip"
+        ),
+        "expected cloudflare ip_source package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains("http.handlers.reverse_proxy pingclair\n"),
         "expected built-in module package in --packages output: {text}"
     );
@@ -72,6 +78,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
         (
             "dns.providers.cloudflare",
             "github.com/caddy-dns/cloudflare",
+        ),
+        (
+            "pingclair.ip_sources.cloudflare",
+            "github.com/WeidiDeng/caddy-cloudflare-ip",
         ),
     ] {
         let row = find_row(name);
@@ -129,7 +139,9 @@ fn cli_adapt_report_diagnoses_all_module_directives_and_exits_by_readiness() {
         .stdin
         .take()
         .expect("stdin pipe")
-        .write_all(b":8080 {\n\trate_limit 10 1m\n\trespond \"ok\"\n}\n")
+        .write_all(
+            b"{\n\tservers {\n\t\ttrusted_proxies cloudflare\n\t}\n}\n:8080 {\n\trate_limit 10 1m\n\trespond \"ok\"\n}\n",
+        )
         .expect("write stdin");
     let native_report = child.wait_with_output().expect("wait for adapt --report");
     assert!(
@@ -139,7 +151,7 @@ fn cli_adapt_report_diagnoses_all_module_directives_and_exits_by_readiness() {
     );
     let native_out = String::from_utf8_lossy(&native_report.stdout);
     assert!(
-        native_out.contains("1 third-party module directive(s) found (1 native"),
+        native_out.contains("2 third-party module directive(s) found (2 native"),
         "{native_out}"
     );
     assert!(

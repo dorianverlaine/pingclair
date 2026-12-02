@@ -11,7 +11,7 @@
 //! by prepending an address. Everything here is parsing and trust policy; the
 //! request lifecycle that consults it stays in `server.rs`.
 
-use ipnet::IpNet;
+use crate::trusted_proxy_sources::{TrustedProxyNetworks, TrustedProxySnapshot};
 use std::net::IpAddr;
 
 /// 🧱 Maximum accepted hops in an inbound `X-Forwarded-For` chain.
@@ -20,7 +20,7 @@ pub(super) const MAX_FORWARDED_HOPS: usize = 32;
 /// 🛡️ Pre-parsed proxy networks allowed to assert downstream client identity.
 #[derive(Debug, Clone)]
 pub(super) struct TrustedProxyPolicy {
-    networks: Vec<IpNet>,
+    networks: TrustedProxyNetworks,
     /// 🛡️ The headers a trusted peer may name the client in; `None` is the
     /// built-in set. Parsed into `HeaderName`s once, at load.
     client_ip_headers: Option<Box<[http::HeaderName]>>,
@@ -28,25 +28,24 @@ pub(super) struct TrustedProxyPolicy {
 
 impl TrustedProxyPolicy {
     pub(super) fn from_rules(rules: &[String]) -> Self {
-        let networks = rules
-            .iter()
-            .filter_map(|rule| {
-                rule.parse::<IpNet>()
-                    .or_else(|_| rule.parse::<IpAddr>().map(IpNet::from))
-                    .map_err(|error| {
-                        tracing::error!(
-                            rule,
-                            %error,
-                            "❌ Invalid trusted proxy IP/CIDR; the rule is ignored"
-                        );
-                    })
-                    .ok()
-            })
-            .collect();
         Self {
-            networks,
+            networks: TrustedProxyNetworks::from_rules(rules),
             client_ip_headers: None,
         }
+    }
+
+    pub(super) fn with_networks(mut self, networks: TrustedProxyNetworks) -> Self {
+        self.networks = networks;
+        self
+    }
+
+    pub(super) fn with_dynamic_snapshots(mut self, snapshots: Vec<TrustedProxySnapshot>) -> Self {
+        self.networks = self.networks.with_dynamic_snapshots(snapshots);
+        self
+    }
+
+    pub(super) fn networks(&self) -> TrustedProxyNetworks {
+        self.networks.clone()
     }
 
     /// 🛡️ Restricts the client address to the headers `names` lists, in order.
@@ -79,9 +78,7 @@ impl TrustedProxyPolicy {
     }
 
     pub(super) fn contains(&self, address: IpAddr) -> bool {
-        self.networks
-            .iter()
-            .any(|network| network.contains(&address))
+        self.networks.contains(address)
     }
 
     pub(super) fn verified_client_ip(&self, peer: IpAddr, headers: &http::HeaderMap) -> IpAddr {

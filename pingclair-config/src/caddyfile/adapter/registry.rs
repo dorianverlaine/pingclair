@@ -406,7 +406,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "realip",
         "github.com/kirsch33/realip",
         "trusted_proxies",
-        "Client IP extraction is configured globally with `trusted_proxies` and `client_ip_headers`; dynamic CDN IP range syncing (`trusted_proxies cloudflare`) is separate.",
+        "Client IP extraction is configured globally with `trusted_proxies` (including `trusted_proxies cloudflare`) and `client_ip_headers`.",
     ),
     plugin_tracked("replace", "github.com/caddyserver/replace-response", 360),
     plugin_tracked(
@@ -615,10 +615,13 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "trusted_proxies cloudflare",
         scope: DirectiveScope::SubOption,
-        support: Support::Plugin,
+        support: Support::Implemented,
         module: PluginModule {
             package: "github.com/WeidiDeng/caddy-cloudflare-ip",
-            status: ModuleStatus::Tracked(361),
+            status: ModuleStatus::Native {
+                directive: "trusted_proxies cloudflare",
+                reason: "Pingclair implements dynamic Cloudflare IPv4/IPv6 trusted proxy synchronization natively via `trusted_proxies cloudflare`.",
+            },
         },
     },
 ];

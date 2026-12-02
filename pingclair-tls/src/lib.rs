@@ -14,6 +14,7 @@ pub mod acme;
 pub mod auto_https;
 pub mod cert_store;
 pub mod dns01;
+pub mod http_fetch;
 pub mod internal_ca;
 pub mod manager;
 pub mod persistent_challenge_handler;

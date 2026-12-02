@@ -475,6 +475,55 @@ pub static H3_REQUESTS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+/// ☁️ Dynamic trusted-proxy feed refresh attempts, by provider and outcome.
+pub static TRUSTED_PROXY_SOURCE_REFRESHES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "pingclair_trusted_proxy_source_refreshes_total",
+            "Dynamic trusted-proxy IP feed refresh attempts by provider and outcome",
+        ),
+        &["provider", "outcome"],
+    )
+    .expect("metric can be created")
+});
+
+/// ⚠️ Whether a dynamic trusted-proxy feed's latest refresh failed (1) or succeeded (0).
+pub static TRUSTED_PROXY_SOURCE_STALE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "pingclair_trusted_proxy_source_stale",
+            "1 when the most recent refresh for a dynamic trusted-proxy source failed, 0 otherwise",
+        ),
+        &["provider"],
+    )
+    .expect("metric can be created")
+});
+
+/// 🛡️ Active CIDR ranges published by a dynamic trusted-proxy feed.
+pub static TRUSTED_PROXY_SOURCE_RANGES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "pingclair_trusted_proxy_source_ranges",
+            "Number of active CIDR ranges held for each dynamic trusted-proxy provider",
+        ),
+        &["provider"],
+    )
+    .expect("metric can be created")
+});
+
+/// 🕐 Unix timestamp (seconds) of the last successful dynamic trusted-proxy refresh.
+pub static TRUSTED_PROXY_SOURCE_LAST_SUCCESS_TIMESTAMP_SECONDS: LazyLock<IntGaugeVec> =
+    LazyLock::new(|| {
+        IntGaugeVec::new(
+            Opts::new(
+                "pingclair_trusted_proxy_source_last_success_timestamp_seconds",
+                "Unix timestamp in seconds of the most recent successful dynamic trusted-proxy refresh",
+            ),
+            &["provider"],
+        )
+        .expect("metric can be created")
+    });
+
 /// 🚦 Whether this instance is currently accepting traffic (1) or not (0).
 ///
 /// Deliberately a gauge rather than something derived from request counts: an
@@ -670,6 +719,12 @@ pub fn init() {
         let _ = REGISTRY.register(Box::new(ACCEPT_ERRORS_TOTAL.clone()));
         let _ = REGISTRY.register(Box::new(H3_CONNECTIONS.clone()));
         let _ = REGISTRY.register(Box::new(H3_REQUESTS_TOTAL.clone()));
+        let _ = REGISTRY.register(Box::new(TRUSTED_PROXY_SOURCE_REFRESHES_TOTAL.clone()));
+        let _ = REGISTRY.register(Box::new(TRUSTED_PROXY_SOURCE_STALE.clone()));
+        let _ = REGISTRY.register(Box::new(TRUSTED_PROXY_SOURCE_RANGES.clone()));
+        let _ = REGISTRY.register(Box::new(
+            TRUSTED_PROXY_SOURCE_LAST_SUCCESS_TIMESTAMP_SECONDS.clone(),
+        ));
         let _ = REGISTRY.register(Box::new(READY.clone()));
         let _ = REGISTRY.register(Box::new(CONFIG_VERSION.clone()));
         let _ = REGISTRY.register(Box::new(CACHE_REQUESTS_TOTAL.clone()));

@@ -46,7 +46,7 @@ mod listeners;
 #[cfg(unix)]
 pub(crate) mod reload;
 mod server_conf;
-mod sites;
+pub(crate) mod sites;
 
 pub(crate) fn run_server(
     config_path: String,
@@ -265,7 +265,6 @@ pub(crate) fn run_server_with_adapter(
     // 🚫 Sites that asked to stay off HTTP/3; see `h3_excluded_domains`.
     let h3_excluded_domains = h3_excluded_domains(&config);
     let http3_globally_enabled = config.global.http3;
-    let trusted_proxies = config.global.trusted_proxies.clone();
     // 🧭 Which listen addresses require a PROXY header, resolved once. The
     // compiler has already rejected any address two servers disagree about, so
     // membership here is the whole answer for a given socket.
@@ -291,10 +290,18 @@ pub(crate) fn run_server_with_adapter(
             None => {}
         }
     }
-    let proxy_protocol_networks =
-        pingclair_proxy::proxy_protocol::parse_networks(&trusted_proxies)?;
     let blocked_client_networks =
         pingclair_proxy::proxy_protocol::parse_networks(&config.global.blocked_ips)?;
+
+    // ☁️ Initialize and fetch dynamic trusted-proxy sources (such as
+    // `trusted_proxies cloudflare`) before listeners accept traffic, then
+    // refresh them on their jittered schedules in the background.
+    let trusted_proxy_manager = pingclair_proxy::TrustedProxyManager::from_config(&config)
+        .map_err(|error| anyhow::anyhow!("trusted proxy source setup failed: {error}"))?;
+    if !trusted_proxy_manager.is_empty() {
+        bg_handle.block_on(trusted_proxy_manager.initial_refresh());
+        trusted_proxy_manager.spawn_background_refreshes(&bg_handle);
+    }
 
     // 📍 Place every site on its addresses before anything is bound; see
     // `sites`.
@@ -306,8 +313,7 @@ pub(crate) fn run_server_with_adapter(
         &listener_security_by_address,
         automatic_http_available,
         &tls_manager,
-        &trusted_proxies,
-        &config.global.listener_options,
+        &trusted_proxy_manager,
         &proxy_protocol_addresses,
     )?;
     let port_proxies = Arc::new(RwLock::new(port_proxies));
@@ -324,7 +330,6 @@ pub(crate) fn run_server_with_adapter(
             proxy_protocol_addresses: &proxy_protocol_addresses,
             prepared_listener_policies: &prepared_listener_policies,
             tls_manager: &tls_manager,
-            proxy_protocol_networks: &proxy_protocol_networks,
             blocked_client_networks: &blocked_client_networks,
             http3_globally_enabled,
             listener_options: &config.global.listener_options,
@@ -396,6 +401,7 @@ pub(crate) fn run_server_with_adapter(
                     handle: bg_handle.clone(),
                     configuration: server.configuration.clone(),
                     shutdown: stop_watch.clone(),
+                    trusted_proxy_manager: trusted_proxy_manager.clone(),
                 },
                 port_proxies: port_proxies.clone(),
                 tls_manager: tls_manager.clone(),
