@@ -1,83 +1,101 @@
-# Full-featured example — every directive below compiles, and the file is a
-# valid Caddyfile: nothing here is spelled a way the format does not spell it.
+# 🎯 Full-featured example — every directive below compiles cleanly.
+#
 # Simpler starting points: Pingclairfile.example, basic.pingclair.
 #
-# 📌 `pingclair validate` still rejects this file, and correctly so: it checks
-# that the TLS certificate paths below exist, and they are illustrative paths
-# on a machine that is not yours. Point `tls` at real files, or switch it to
-# `tls auto`, and it validates.
+# 📌 `pingclair validate` reads manual TLS files on disk, so it rejects this
+# file unless `/etc/pingclair/certs/example.com.{pem,key}` exist (CI generates a
+# throwaway pair before validating it) or `tls` is switched to `tls internal` /
+# `tls auto`.
 
-# Global options block
-{
-	# ACME account email (Let's Encrypt)
-	email admin@example.com
-
-	# Automatic HTTPS: on | off | disable_redirects
-	auto_https off
-
-	# Admin API on 127.0.0.1:2019, protected by a Bearer token.
-	# Without a token the API only accepts loopback connections.
-	admin 127.0.0.1:2019 your-secret-key-here
-
-	# 📊 Collect Prometheus metrics, served at the admin API's /metrics.
-	# Collection is off unless this line is present, as in Caddy.
-	metrics
-
-	# 🛡️ Only proxies you operate may supply client identity headers.
-	# Changes to this global policy currently require a restart.
-	# trusted_proxies 10.0.0.0/8 2001:db8::/32
-}
-
-# Main site. The port belongs in the site address, exactly as upstream writes
-# it — a separate listen directive would be a second place to keep in agreement
-# with the first.
-example.com:8080 {
-	# 📂 The site root. `file_server` accepts a `root` of its own, but setting
-	# it here instead is what lets `try_files` and the file server agree about
-	# where the site lives — they both read this one.
-	root * ./public
-
-	# Manual certificate + HTTP/3 (QUIC). Use `tls auto` for ACME instead.
-	tls {
-		cert /etc/pingclair/certs/example.com.pem
-		key /etc/pingclair/certs/example.com.key
-		http3
-	}
-
-	# Response compression. Argument order is the server's preference when
-	# more than one coding is acceptable to the client, so zstd comes first.
-	# Brotli is deliberately absent: the proxy has no streaming Brotli
-	# encoder, and `encode br` is a compile error rather than a silent
-	# downgrade to gzip.
-	encode zstd gzip
-	# 🗜️ Reverse-proxy gzip uses these exact or wildcard MIME patterns.
-	gzip_types text/* application/json application/*+json application/x-ndjson
-
-	# Response headers: set, append with +, remove with -
+# 🧩 Reusable named route expanded with `invoke` inside any site or handle block.
+&(security_headers) {
 	header {
 		X-Frame-Options "DENY"
 		X-Content-Type-Options "nosniff"
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		-X-Powered-By
 	}
+}
 
-	# 🔐 The admin area uses a bcrypt hash; replace this demonstration hash.
-	# Its example plaintext is "change-me". The arguments are the hash
-	# algorithm and the realm, in that order; accounts go in the block, one
-	# `<username> <hashed_password>` per line.
+# 🌐 Global options block.
+{
+	# 📧 ACME account email for Let's Encrypt issuance.
+	email admin@example.com
+
+	# 🔒 Automatic HTTPS: on | off | disable_redirects | ignore_loaded_certs.
+	auto_https off
+
+	# 🛠️ Admin API on 127.0.0.1:2019 protected by a Bearer token.
+	# Without a token, only loopback connections are admitted.
+	admin 127.0.0.1:2019 your-secret-key-here
+
+	# 📊 Collect Prometheus metrics, served at the Admin API `/metrics` endpoint.
+	metrics
+
+	# 🛡️ Only proxies you operate may supply forwarded client-identity headers.
+	servers {
+		trusted_proxies static 10.0.0.0/8 2001:db8::/32
+	}
+}
+
+# 🧭 Main site. The port belongs in the site address rather than a second
+# directive, so listener ports and hostnames stay coupled in one place.
+example.com:8080 {
+	# 📂 Site root shared by `try_files` and `file_server`.
+	root * ./public
+
+	# 🔐 Manual certificate + HTTP/3 (QUIC). Switch to `tls auto` for ACME or
+	# `tls internal` for local development.
+	tls {
+		cert /etc/pingclair/certs/example.com.pem
+		key /etc/pingclair/certs/example.com.key
+		http3
+	}
+
+	# 🔁 Expand shared response headers declared above.
+	invoke security_headers
+
+	# 🗜️ Response compression in server preference order (zstd before gzip).
+	# `encode br` is a compile error because no streaming Brotli encoder exists.
+	encode zstd gzip
+	gzip_types text/* application/json application/*+json application/x-ndjson
+
+	# 🌍 CORS headers for browser clients calling `/api/*`.
+	cors https://app.example.com {
+		methods GET POST OPTIONS
+		headers Authorization Content-Type
+	}
+
+	# 🗺️ Derive a per-request log tag from the path prefix once and reuse it.
+	map {path} {route_tier} {
+		/api/* api
+		/admin/* admin
+		default static
+	}
+
+	# 🔐 Protected admin endpoints using bcrypt authentication.
+	# Example plaintext password: "change-me".
 	handle /admin/* {
 		basic_auth bcrypt "Admin Area" {
 			admin "$2y$12$iKzVHkDoCr2oz1DAOzX9wec0yf3A.FZM3SmsP9dYHmhE2O.3TSpSW"
 		}
+		log_append tier {route_tier}
 		respond "Welcome to the admin area"
 	}
 
-	# API backend. flush_interval -1 enables per-chunk streaming, which
-	# keeps SSE / LLM-style endpoints responsive through the proxy.
+	# 🌊 Streaming API proxy with per-IP rate limiting and short response cache.
 	handle /api/* {
+		rate_limit 120 1m {
+			burst 30
+			key ip
+		}
+		log_append tier {route_tier}
 		reverse_proxy localhost:3000 localhost:3001 {
 			header_up X-Forwarded-Host {host}
 			flush_interval -1
+			cache {
+				ttl 30s
+			}
 			transport http {
 				read_timeout 300s
 				write_timeout 300s
@@ -85,13 +103,25 @@ example.com:8080 {
 		}
 	}
 
-	# Custom response for a health-check endpoint
+	# 🩺 Health check route.
 	handle /healthz {
+		log_skip
 		respond "ok"
 	}
 
-	# Static files for everything else
+	# 🛟 Error fallbacks: proxy 502/503 gateway errors and respond for others.
+	handle_errors 502 503 {
+		reverse_proxy 127.0.0.1:3002
+	}
+
+	handle_errors {
+		respond "{err.status_code} {err.status_text}"
+	}
+
+	# 📦 Static files with SPA fallback and Markdown negotiation.
+	try_files {path} /index.html
 	file_server {
 		index index.html
+		negotiate markdown
 	}
 }

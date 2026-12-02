@@ -1,31 +1,35 @@
-# Pingclairfile Example
+# 🦀 Pingclairfile example configuration.
 #
-# 📌 A Pingclairfile is a Caddyfile. Everything below is written the way the
-# format's own documentation writes it, and that is the rule for every example
-# in this repository: if a configuration that works upstream does not work
-# here, the defect is ours.
-
-# Global options. The block is unnamed and comes first in the file.
+# 📌 Installed as `/etc/Pingclair/Pingclairfile.example`. Validate changes with
+# `pingclair validate`, then apply them without dropping connections using
+# `sudo pc service reload`.
 {
-	# 🚩 `debug` is a bare flag.
-	debug
+	# 📧 ACME contact address for automatic public certificates.
+	# email admin@example.com
 
-	# 🌐 Protocols are a server-scoped option, so they live in `servers`.
+	# 📊 Expose Prometheus metrics on the Admin API `/metrics` endpoint.
+	# metrics
+
+	# 🌐 Server-wide protocol policy and trusted proxy configuration.
 	servers {
 		protocols h1 h2 h3
+
+		# ☁️ Trust Cloudflare edge IPs dynamically when proxied behind Cloudflare.
+		# trusted_proxies cloudflare
+		# client_ip_headers CF-Connecting-IP
 	}
 }
 
-# Simple reverse proxy. The scheme in the site address is what selects plain
-# HTTP; there is no separate listen directive to keep in agreement with it.
+# 🌐 Plain HTTP site: the `http://` scheme binds HTTP without TLS.
 http://example.com {
+	encode zstd gzip
 	reverse_proxy localhost:3000
 }
 
-# Multiple upstreams and path matching. A bare hostname is served over HTTPS
-# with an automatically issued certificate.
+# 🔒 Bare hostnames serve HTTPS automatically over ports 80 and 443.
 api.example.com {
-	handle /api/* {
+	@api path /api/*
+	handle @api {
 		reverse_proxy localhost:8080 localhost:8081
 	}
 

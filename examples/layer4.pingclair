@@ -1,9 +1,9 @@
-# 🔌 TCP routing by TLS ClientHello, written where upstream keeps it: a
-# `layer4` block among the global options.
+# 🔌 TCP routing by TLS ClientHello inside the global `layer4` block.
 #
 # The listener reads the ClientHello without terminating TLS, picks a route by
-# SNI and ALPN, and forwards the original bytes, so TLS stays end to end. Timeouts
-# and buffers take nginx's stream-module names.
+# SNI, ALPN, or source IP, and replays the original bytes so TLS stays end to
+# end. When no HTTP listener terminates TLS, Pingclair skips opening the TLS
+# certificate store at startup.
 {
 	layer4 {
 		:9443 {
@@ -11,6 +11,29 @@
 			proxy_connect_timeout 5s
 			proxy_timeout 5m
 			proxy_half_close on
+
+			# 📝 Structured JSON session log for accepted TCP connections.
+			log {
+				format json
+			}
+
+			# 🔍 Route exact SNI + HTTP/2 ALPN traffic to a dedicated backend pool.
+			@api_h2 tls {
+				sni api.example.test
+				alpn h2
+			}
+			route @api_h2 {
+				proxy {
+					# 🌐 Background DNS refresh with bounded cache lifetimes (nginx stream semantics).
+					dynamic a {
+						name backend.internal
+						port 8443
+						valid 30s
+						stale 2m
+						allow_ip 10.0.0.0/8
+					}
+				}
+			}
 
 			@git tls sni git.example.test
 			route @git {

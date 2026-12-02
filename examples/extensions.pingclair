@@ -1,26 +1,42 @@
-# 🧩 Words Pingclair adds to the Caddyfile.
+# 🧩 Words Pingclair adds where the Caddyfile has no built-in equivalent.
 #
-# 📌 Each one sits where upstream keeps options of its kind, and takes nginx's
-# name when nginx has the concept. None of them changes what an upstream
-# directive means.
+# 📌 Each extension lives where upstream places options of the same scope, and
+# adopts nginx terminology where nginx already defines the concept. Related
+# global extensions (`layer4` and `allow_empty`) are demonstrated separately.
 {
-	# 🚫 Peers refused before any TLS or HTTP is read, on every listener.
+	# 🚫 Peers refused at accept time before any TLS or HTTP bytes are read.
 	deny 192.0.2.0/24 203.0.113.7
 }
 
 :8080 {
 	root * ./public
 
+	# 🗜️ MIME patterns matched when gzip-compressing proxied responses.
+	gzip_types text/* application/json application/*+json
+
+	# 🛡️ Native request filtering by client IP, User-Agent, and Referer.
+	access_control {
+		deny_user_agent "BadBot/*"
+	}
+
 	limits {
-		# 📮 The longest pause between two writes to a client; `0` turns it off.
+		# 📮 Longest pause between two writes to a client; `0` turns it off.
 		send_timeout 60s
-		# 🔁 Requests one keepalive connection serves before it is closed.
+		# 🔁 Maximum HTTP/1.1 keepalive requests served on one connection.
 		keepalive_requests 1000
 	}
 
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3000 {
+			# 🗄️ Per-upstream bounded H1/H2 response cache (replaces Caddy cache-handler).
+			cache {
+				ttl 5m
+			}
+		}
+	}
+
 	file_server {
-		# 🧭 Serves `page.md` beside `page.html` to a client whose `Accept`
-		# prefers Markdown; browsers keep getting HTML.
+		# 🧭 Serves `page.md` beside `page.html` when `Accept: text/markdown` is preferred.
 		negotiate markdown
 	}
 }

@@ -1,0 +1,52 @@
+# 🛡️ Request security, rate limiting, CORS, and authentication policies.
+#
+# 📌 Uses high ports and `tls internal` so `pingclair validate` succeeds without
+# root privileges or external certificate files. For GeoIP country/ASN blocking
+# with `maxmind_geolocation` and `geoip2_vars`, see `examples/README.md`.
+{
+	# 🚫 Refuse known hostile CIDRs before TLS handshakes or HTTP parsing.
+	deny 198.51.100.0/24
+}
+
+https://security.example.test:8443 {
+	tls internal
+
+	# 🌍 Enforce explicit origin, method, and credential rules for browser requests.
+	cors https://portal.example.test {
+		methods GET POST PUT OPTIONS
+		headers Authorization Content-Type
+		allow_credentials
+	}
+
+	# 🛡️ Native allowlist / blocklist by peer IP, Referer, and User-Agent.
+	access_control {
+		deny_user_agent "curl/0.*"
+		deny_referer spam.example.invalid
+	}
+
+	# 🚦 Limit public API callers per client IP and partner routes by header key.
+	handle /public/* {
+		rate_limit 60 1m {
+			burst 15
+			key ip
+		}
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	handle /partner/* {
+		rate_limit 600 1m {
+			key header X-API-Key
+		}
+		reverse_proxy 127.0.0.1:3001
+	}
+
+	# 🔐 Protect admin routes with bcrypt credentials (demo plaintext: "change-me").
+	handle /admin/* {
+		basic_auth bcrypt "Admin Area" {
+			admin "$2y$12$iKzVHkDoCr2oz1DAOzX9wec0yf3A.FZM3SmsP9dYHmhE2O.3TSpSW"
+		}
+		respond "authorized"
+	}
+
+	respond "ok"
+}

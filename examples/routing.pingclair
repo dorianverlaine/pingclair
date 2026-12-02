@@ -1,0 +1,63 @@
+# 🧭 Routing, reusable named routes, structured log routing, and error fallbacks.
+#
+# 📌 Demonstrates `&(name)` / `invoke`, `map`, `log_append`, `log_name`,
+# `uri strip_prefix`, `try_files`, and `reverse_proxy` inside `handle_errors`.
+
+# 🧩 Shared header fragment invoked across multiple routes or sites.
+&(common_headers) {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}
+
+{
+	# 📝 Named access-log channels referenced by `log` and `log_name` below.
+	log api_audit {
+		output stdout
+		format json
+	}
+
+	log web_access {
+		output stdout
+		format console
+	}
+}
+
+https://routing.example.test:8443 {
+	tls internal
+	root * ./public
+
+	# 🔗 Attach both named loggers so per-request `log_name` can pick one.
+	log api_audit
+	log web_access
+
+	invoke common_headers
+
+	# 🗺️ Map path prefixes into a custom variable once per request.
+	map {path} {log_channel} {route_area} {
+		~^/v[0-9]+/api/ api_audit api
+		default web_access web
+	}
+
+	# 🏷️ Select the access logger dynamically and record the derived label.
+	log_name {log_channel}
+	log_append route_area {route_area}
+
+	handle /v1/api/* {
+		uri strip_prefix /v1
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	# 🛟 Proxy 502/503/504 upstream errors to a dedicated fallback service.
+	handle_errors 502 503 504 {
+		reverse_proxy 127.0.0.1:3002
+	}
+
+	handle_errors {
+		respond "{err.status_code} {err.status_text}"
+	}
+
+	try_files {path} /index.html
+	file_server
+}

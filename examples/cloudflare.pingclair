@@ -1,0 +1,36 @@
+# ☁️ Cloudflare integration: dynamic trusted proxies and automated DNS-01 TLS.
+#
+# 📌 `trusted_proxies cloudflare` downloads Cloudflare's IPv4/IPv6 CIDR lists
+# before binding listeners and refreshes them in the background. `tls { dns
+# cloudflare ... }` enables automatic HTTPS without writing `auto` separately.
+#
+# 🛡️ Replace the placeholder DNS token below with a real token or `{env.CF_API_TOKEN}`
+# when `CF_API_TOKEN` is exported in the process environment.
+{
+	metrics
+
+	servers {
+		trusted_proxies cloudflare {
+			interval 1h
+			timeout 15s
+		}
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+# 🌐 Origin behind Cloudflare proxy or `cloudflared` tunnel.
+http://origin.example.test:8080 {
+	reverse_proxy 127.0.0.1:3000
+}
+
+# 🔐 Direct HTTPS site using Cloudflare DNS-01 challenges for issuance.
+https://dns01.example.test:8443 {
+	tls {
+		dns cloudflare replace-with-your-cloudflare-token
+		resolvers 1.1.1.1 8.8.8.8
+		propagation_delay 10s
+		propagation_timeout 2m
+	}
+
+	reverse_proxy 127.0.0.1:3001
+}
