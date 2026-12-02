@@ -4969,6 +4969,11 @@ impl PingclairProxy {
                 response
                     .insert_header("Location", location.as_ref())
                     .unwrap();
+                // 📏 A redirect has no body, and that length must be declared.
+                // Without it Pingora frames the response by closing the
+                // connection while the header it already sent promised
+                // `Connection: keep-alive`.
+                response.insert_header("Content-Length", "0").unwrap();
                 self.write_local_response(session, ctx, response, LocalResponseBody::Empty, false)
                     .await?;
                 Ok(true)
@@ -5189,6 +5194,10 @@ impl PingclairProxy {
                             let mut header =
                                 Self::build_downstream_header(session, 308, Some(2)).unwrap();
                             header.insert_header("Location", location.as_str()).unwrap();
+                            // 📏 Same rule as `redir`: an empty body declared
+                            // as zero keeps the connection reusable instead of
+                            // letting the close frame it.
+                            header.insert_header("Content-Length", "0").unwrap();
                             self.write_local_response(
                                 session,
                                 ctx,

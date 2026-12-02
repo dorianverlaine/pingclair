@@ -9404,6 +9404,15 @@ async fn test_redirect_expands_host_and_uri_placeholders() {
         location,
         format!("https://{}/deep/path?q=1", server.address(0).ip())
     );
+    assert_eq!(
+        response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok()),
+        Some("0"),
+        "a bodiless redirect must declare an empty body, not leave the \
+         connection to delimit it"
+    );
 }
 
 /// 🧭 A directive inside `route` carries its own matcher, exactly as the

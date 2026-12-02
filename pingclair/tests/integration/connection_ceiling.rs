@@ -25,6 +25,48 @@ async fn send_get(stream: &mut tokio::net::TcpStream, connection: &str) -> Strin
         .into_owned()
 }
 
+/// 📏 Reads one HTTP/1 response and frames its body by the declared length.
+///
+/// 🚨 The old assertion stopped at the header terminator and searched for the
+/// body text, so a header claiming 19 bytes over a 17-byte body still passed.
+/// Reading exactly `Content-Length` bytes is what a client does: a short body
+/// fails here rather than leaving someone waiting for bytes that never arrive.
+async fn read_framed_response(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let received = read_until_marker(stream, b"\r\n\r\n", Duration::from_secs(5)).await;
+    let split = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("the marker that ended the read must still be present")
+        + 4;
+    let (head, body) = received.split_at(split);
+    let head = String::from_utf8_lossy(head).into_owned();
+    let declared = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.eq_ignore_ascii_case("content-length") {
+                return None;
+            }
+            value.trim().parse::<usize>().ok()
+        })
+        .expect("every complete HTTP/1 response must declare a Content-Length");
+    let mut body = body.to_vec();
+    assert!(
+        body.len() <= declared,
+        "the response carried {} body bytes for a declared {declared}",
+        body.len()
+    );
+    if body.len() < declared {
+        let mut rest = vec![0; declared - body.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut rest))
+            .await
+            .expect("timed out waiting for the declared body")
+            .expect("the connection closed before Content-Length bytes arrived");
+        body.extend_from_slice(&rest);
+    }
+    (head, body)
+}
+
 #[tokio::test]
 async fn max_connections_is_enforced_from_the_configuration_file() {
     let config = r#"
@@ -65,13 +107,26 @@ async fn max_connections_is_enforced_from_the_configuration_file() {
     let mut rejected = tokio::net::TcpStream::connect(server.address(0))
         .await
         .expect("connect the second client");
-    let second = send_get(&mut rejected, "close").await;
+    rejected
+        .write_all(b"GET / HTTP/1.1\r\nHost: limit.test\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write the rejected request");
+    let (head, body) = read_framed_response(&mut rejected).await;
     assert!(
-        second.starts_with("HTTP/1.1 503") && second.contains("Connection limit"),
-        "the configured ceiling must answer the excess connection: {second}"
+        head.starts_with("HTTP/1.1 503"),
+        "the configured ceiling must answer the excess connection: {head}"
     );
+    assert_eq!(
+        body.as_slice(),
+        b"Connection limit\n",
+        "the rejection body must carry exactly the bytes its header declares"
+    );
+
+    // 🌊 Nothing may follow the declared body, or the client would read the
+    // leftover bytes as the start of another response.
     let mut tail = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(2), rejected.read_to_end(&mut tail)).await;
+    assert!(tail.is_empty(), "bytes beyond Content-Length: {tail:?}");
 
     drop(held);
     let mut third = String::new();
