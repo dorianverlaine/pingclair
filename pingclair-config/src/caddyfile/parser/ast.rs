@@ -6,7 +6,7 @@
 //! This module defines every node produced by the parser.
 
 use crate::caddyfile::parser::lexer::Location;
-use pingclair_core::config::BasicAuthAlgorithm;
+use pingclair_core::config::{BasicAuthAlgorithm, MaxmindGeolocationMatcher};
 use std::collections::{BTreeMap, HashMap};
 
 /// A node with source location information
@@ -140,6 +140,8 @@ pub struct GlobalBlock {
     pub default_bind: Vec<String>,
     /// 🔗 The issuer chain an operator prefers. Recorded, never acted on.
     pub preferred_chains: Option<pingclair_core::config::PreferredChains>,
+    /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
+    pub geoip2: Option<pingclair_core::config::Geoip2Config>,
     pub directives: Vec<Directive>,
 }
 
@@ -302,6 +304,9 @@ pub struct ServerBlock {
 
     /// 🧰 Site-level `vars` rules, least specific first.
     pub vars_routes: Vec<VarsRule>,
+
+    /// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+    pub geoip2_vars: Option<pingclair_core::config::Geoip2VarsConfig>,
 
     /// Other directives (including macro calls)
     pub directives: Vec<Directive>,
@@ -622,6 +627,9 @@ pub enum Matcher {
         /// ASCII path split delimiters.
         split_path: Vec<String>,
     },
+
+    /// 🌍 Match by client country code or numeric ASN from a `.mmdb` database.
+    MaxmindGeolocation(MaxmindGeolocationMatcher),
 
     /// Combined matchers with AND
     And(Box<Matcher>, Box<Matcher>),
@@ -1375,6 +1383,7 @@ impl ServerBlock {
             error_pages: Vec::new(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
             directives: Vec::new(),
             limits: ResourceLimitsConfig::default(),
         }

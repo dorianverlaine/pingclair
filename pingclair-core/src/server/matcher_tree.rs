@@ -22,12 +22,14 @@ use crate::config::Matcher;
 pub(super) enum MatcherNode {
     /// 🧩 A `path` matcher: matches when any of its patterns does.
     Path(Box<[PathPattern<Box<str>>]>),
+    /// 🌍 A precompiled `maxmind_geolocation` leaf with shared MMDB reader state.
+    MaxmindGeolocation(crate::geoip::CompiledGeoMatcher),
     And(Box<MatcherNode>, Box<MatcherNode>),
     Or(Box<MatcherNode>, Box<MatcherNode>),
     Not(Box<MatcherNode>),
     /// 🌿 Any other matcher, evaluated from its configuration. It is never
-    /// `Path`, `And`, `Or` or `Not`: [`MatcherNode::compile`] turns those
-    /// into the variants above.
+    /// `Path`, `MaxmindGeolocation`, `And`, `Or` or `Not`: [`MatcherNode::compile`]
+    /// turns those into the variants above.
     Leaf(Matcher),
 }
 
@@ -41,6 +43,9 @@ impl MatcherNode {
                     .map(|pattern| PathPattern::of(pattern).to_owned())
                     .collect(),
             ),
+            Matcher::MaxmindGeolocation(spec) => {
+                Self::MaxmindGeolocation(crate::geoip::CompiledGeoMatcher::compile(spec))
+            }
             Matcher::And(left, right) => Self::And(
                 Box::new(Self::compile(left)),
                 Box::new(Self::compile(right)),

@@ -437,6 +437,50 @@ pub(super) fn adapt_server(
                 "limits" => {
                     server.limits = adapt_resource_limits(&sub_d)?;
                 }
+                "geoip2_vars" => {
+                    if sub_d.block.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "geoip2_vars".into(),
+                            "geoip2_vars does not take a block".into(),
+                        ));
+                    }
+                    if server.geoip2_vars.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "geoip2_vars".into(),
+                            "geoip2_vars may only be configured once per site".into(),
+                        ));
+                    }
+                    let mode = match sub_d.args.as_slice() {
+                        [] => pingclair_core::config::Geoip2VarsMode::TrustedProxies,
+                        [arg] if arg == "trusted_proxies" => {
+                            pingclair_core::config::Geoip2VarsMode::TrustedProxies
+                        }
+                        [arg] if arg == "strict" => pingclair_core::config::Geoip2VarsMode::Strict,
+                        [arg] if arg == "wild" => {
+                            return Err(AdapterError::UnsupportedFeature(
+                                "geoip2_vars wild".into(),
+                                "Pingclair refuses unverified forwarded IP headers (`wild`); use `geoip2_vars` or `geoip2_vars trusted_proxies` with global `trusted_proxies`, or `geoip2_vars strict` for the peer socket IP".into(),
+                            ));
+                        }
+                        [arg] => {
+                            return Err(AdapterError::InvalidArgument(
+                                "geoip2_vars".into(),
+                                format!("expected `trusted_proxies` or `strict`, got `{arg}`"),
+                            ));
+                        }
+                        [_, _, ..] => {
+                            return Err(AdapterError::ArgumentCount(
+                                "geoip2_vars".into(),
+                                1,
+                                sub_d.args.len(),
+                            ));
+                        }
+                    };
+                    server.geoip2_vars = Some(pingclair_core::config::Geoip2VarsConfig {
+                        mode,
+                        db_paths: Vec::new(),
+                    });
+                }
                 "error_page" => {
                     // nginx-style: error_page 404 /404.html
                     //              error_page 500 502 503 504 /50x.html

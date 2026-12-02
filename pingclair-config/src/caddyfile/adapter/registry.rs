@@ -261,6 +261,12 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     implemented("error_page"),
     implemented("file_server"),
     implemented("forward_auth"),
+    native_plugin(
+        "geoip2_vars",
+        "github.com/zhangjiayin/caddy-geoip2",
+        "geoip2_vars",
+        "Pingclair implements site-level `geoip2_vars` (`trusted_proxies` and `strict`) for `{geoip2.*}` placeholders over global `geoip2` `.mmdb` databases; unverified `wild` lookups are refused.",
+    ),
     implemented("gzip_types"),
     implemented("handle"),
     implemented("handle_errors"),
@@ -361,8 +367,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "github.com/caddyserver/forwardproxy",
         "A `CONNECT` forward proxy is a separate product with open-relay administrative and security boundaries that do not belong in an origin reverse proxy.",
     ),
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
-    plugin_tracked("geoip2_vars", "github.com/zhangjiayin/caddy-geoip2", 358),
     plugin_out_of_process(
         "git",
         "github.com/abiosoft/caddy-git",
@@ -377,7 +381,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "ipfilter",
         "github.com/jpillora/ipfilter-caddy",
         "access_control",
-        "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching requires GeoIP.",
+        "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching is available natively via `maxmind_geolocation`.",
     ),
     plugin_tracked("jwt", "github.com/ggicci/caddy-jwt", 359),
     plugin_out_of_process(
@@ -466,6 +470,12 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("dns_refresh"),
     implemented("email"),
     implemented("expected_underscore_headers"),
+    native_plugin(
+        "geoip2",
+        "github.com/zhangjiayin/caddy-geoip2",
+        "geoip2",
+        "Pingclair implements the global `geoip2` option (`databaseDirectory`, `editionID`, and `db_path`) for site-level `geoip2_vars` lookups; automatic database downloads and lock files are refused.",
+    ),
     implemented("grace_period"),
     implemented("http_port"),
     implemented("https_port"),
@@ -536,6 +546,12 @@ pub(super) static MATCHERS: &[Spec] = &[
     implemented("header"),
     implemented("header_regexp"),
     implemented("host"),
+    native_plugin(
+        "maxmind_geolocation",
+        "github.com/porech/caddy-maxmind-geolocation",
+        "maxmind_geolocation",
+        "Pingclair implements `maxmind_geolocation` country (`allow_countries`, `deny_countries`) and numeric ASN (`allow_asn`, `deny_asn`) filtering over operator-supplied `.mmdb` files; `subdivisions`, `metro_codes`, and `city` lookups stay outside this subset.",
+    ),
     implemented("method"),
     implemented("not"),
     implemented("path"),
@@ -549,13 +565,6 @@ pub(super) static MATCHERS: &[Spec] = &[
     recognised("tls"),
     recognised("url_pattern"),
     recognised("vars_regexp"),
-    // MARK: - Third-party Caddy modules
-    plugin_tracked("geoip2", "github.com/zhangjiayin/caddy-geoip2", 358),
-    plugin_tracked(
-        "maxmind_geolocation",
-        "github.com/porech/caddy-maxmind-geolocation",
-        358,
-    ),
 ];
 
 /// 🧩 Third-party Caddy modules selected as arguments inside built-in options
@@ -827,6 +836,7 @@ mod tests {
             ("encode", "encode gzip"),
             ("error_page", "error_page 404 /404.html"),
             ("file_server", "file_server"),
+            ("geoip2_vars", "geoip2_vars"),
             ("gzip_types", "gzip_types text/*"),
             ("handle", "handle {\n respond \"x\"\n }"),
             ("handle_path", "handle_path /api/* {\n respond \"x\"\n }"),
@@ -969,6 +979,7 @@ mod tests {
                         .unwrap_or(target);
                     let known = directive(head)
                         .is_some_and(|spec| spec.support == Support::Implemented)
+                        || matcher(head).is_some_and(|spec| spec.support == Support::Implemented)
                         || global_option(head)
                             .is_some_and(|spec| spec.support == Support::Implemented)
                         || sub_option(target)

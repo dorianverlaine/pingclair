@@ -482,6 +482,9 @@ fn evaluate_node(
             let matching = crate::percent::decode_for_matching(request.path);
             bool_verdict(patterns.iter().any(|pattern| pattern.matches(&matching)))
         }
+        MatcherNode::MaxmindGeolocation(geo) => {
+            bool_verdict(geo.matches(request.addresses.client_ip))
+        }
         MatcherNode::Leaf(matcher) => evaluate_leaf(matcher, compiled, request),
         MatcherNode::And(left, right) => match evaluate_node(left, compiled, request) {
             MatcherVerdict::NoMatch => MatcherVerdict::NoMatch,
@@ -511,8 +514,12 @@ fn evaluate_leaf(
         // 🛡️ `MatcherNode::compile` never makes a leaf of these; answering
         // no-match keeps an impossible state fail-closed instead of a panic
         // on the request path.
-        Matcher::Path { .. } | Matcher::And(..) | Matcher::Or(..) | Matcher::Not(_) => {
-            debug_assert!(false, "a combinator or path matcher reached a leaf");
+        Matcher::Path { .. }
+        | Matcher::MaxmindGeolocation(_)
+        | Matcher::And(..)
+        | Matcher::Or(..)
+        | Matcher::Not(_) => {
+            debug_assert!(false, "a combinator, path, or geo matcher reached a leaf");
             MatcherVerdict::NoMatch
         }
         Matcher::Header { name, condition } => {
@@ -957,6 +964,7 @@ pub const MATCHER_PLACEHOLDER_PREFIXES: &[&str] = &[
     "re.",
     "labels.",
     "http.request.host.labels.",
+    "geoip2.",
 ];
 
 /// 🧭 Expands the placeholders the file matcher understands.
@@ -1018,7 +1026,11 @@ fn resolve_matcher_placeholder(name: &str, request: &MatcherRequest<'_>, path: &
             .cloned()
             .unwrap_or_default();
     }
-    if name.starts_with("http.request.orig_uri.") || name == "re" || name.starts_with("re.") {
+    if name.starts_with("http.request.orig_uri.")
+        || name == "re"
+        || name.starts_with("re.")
+        || name.starts_with("geoip2.")
+    {
         return request
             .vars
             .as_deref()

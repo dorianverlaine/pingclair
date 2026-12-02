@@ -356,6 +356,7 @@ fn merge_globals(
         renewal_window_ratio,
         default_bind,
         preferred_chains,
+        geoip2,
     } = from;
 
     // 📝 Scalars: a file that said something overrides one that did not. The
@@ -404,6 +405,10 @@ fn merge_globals(
     if preferred_chains.is_some() {
         claims.claim("preferred_chains", path)?;
         into.preferred_chains = preferred_chains;
+    }
+    if geoip2.is_some() {
+        claims.claim("geoip2", path)?;
+        into.geoip2 = geoip2;
     }
     if http_port != default.http_port {
         claims.claim("http_port", path)?;

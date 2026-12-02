@@ -229,6 +229,29 @@ pub fn compile_ast(ast: &Ast) -> CompileResult<PingclairConfig> {
     // each site said for itself, so it cannot be applied while parsing one.
     apply_global_dns_challenge(&mut config);
 
+    // 🌍 Propagate resolved global `geoip2` database paths onto sites that
+    // enable `geoip2_vars` without opening files during `adapt`.
+    if let Some(geoip2) = &config.global.geoip2
+        && config
+            .servers
+            .iter()
+            .any(|server| server.geoip2_vars.is_some())
+    {
+        let resolved_paths =
+            pingclair_core::geoip::resolve_geoip2_paths(geoip2).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?;
+        for server in &mut config.servers {
+            if let Some(vars_cfg) = server.geoip2_vars.as_mut()
+                && vars_cfg.db_paths.is_empty()
+            {
+                vars_cfg.db_paths = resolved_paths.clone();
+            }
+        }
+    }
+
     // 🌍 Convert valid Unicode domains and `*.` wildcards across all config
     // fields into canonical lowercase ASCII A-labels once at compilation time.
     crate::domains::normalize(&mut config);
@@ -352,6 +375,9 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     // particular chain.
     if let Some(preference) = &global.preferred_chains {
         config.global.preferred_chains = Some(preference.clone());
+    }
+    if let Some(geoip2) = &global.geoip2 {
+        config.global.geoip2 = Some(geoip2.clone());
     }
 
     // 🔐 Caddy's `local_certs` option selects the built-in local authority
@@ -588,6 +614,7 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         error_pages: server.error_pages.iter().cloned().collect(),
         error_routes: Vec::new(),
         vars_routes: Vec::new(),
+        geoip2_vars: server.geoip2_vars.clone(),
     };
 
     // Listen addresses
@@ -748,6 +775,8 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
             })
         })
         .collect::<CompileResult<Vec<_>>>()?;
+
+    config.geoip2_vars = server.geoip2_vars.clone();
 
     // 📂 Hand the `root` directive to every file server that did not name its
     // own root. Caddy's `file_server` takes no root argument; the site root
@@ -1209,6 +1238,17 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::domains::validate(config)?;
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
+    let global_geoip2_paths = if let Some(geoip2) = &config.global.geoip2 {
+        Some(
+            pingclair_core::geoip::validate_geoip2_global_config(geoip2).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?,
+        )
+    } else {
+        None
+    };
     for server in &config.servers {
         pingclair_core::server::Router::validate_paths(&server.routes).map_err(|error| {
             CompileError::InvalidRoute {
@@ -1680,6 +1720,19 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             if let Some(matcher) = &rule.matcher {
                 validate_matcher(matcher)?;
             }
+        }
+        if let Some(vars_cfg) = &server.geoip2_vars {
+            let mut effective = vars_cfg.clone();
+            if effective.db_paths.is_empty()
+                && let Some(paths) = &global_geoip2_paths
+            {
+                effective.db_paths = paths.clone();
+            }
+            pingclair_core::geoip::validate_geoip2_vars(&effective).map_err(|err| {
+                CompileError::InvalidServer {
+                    message: err.to_string(),
+                }
+            })?;
         }
 
         let Some(tls) = &server.tls else {
@@ -2984,6 +3037,13 @@ fn validate_matcher(matcher: &pingclair_core::config::Matcher) -> CompileResult<
         // 🧰 A `vars` matcher key in braces is a placeholder, and the same
         // short list answers it that answers a `file` matcher candidate.
         pingclair_core::config::Matcher::Vars { name, .. } => validate_vars_matcher_key(name),
+        pingclair_core::config::Matcher::MaxmindGeolocation(spec) => {
+            pingclair_core::geoip::validate_matcher_spec(spec).map_err(|err| {
+                CompileError::InvalidRoute {
+                    message: err.to_string(),
+                }
+            })
+        }
         pingclair_core::config::Matcher::Not(inner) => validate_matcher(inner),
         pingclair_core::config::Matcher::Path { .. }
         | pingclair_core::config::Matcher::Method { .. }
@@ -3833,6 +3893,7 @@ fn compile_matcher(
             try_policy: try_policy.clone(),
             split_path: split_path.clone(),
         },
+        Matcher::MaxmindGeolocation(spec) => CoreMatcher::MaxmindGeolocation(spec.clone()),
         Matcher::And(left, right) => CoreMatcher::And(
             Box::new(compile_matcher(left, matchers, depth + 1)?),
             Box::new(compile_matcher(right, matchers, depth + 1)?),
@@ -5543,5 +5604,81 @@ mod fail_closed_handler_tests {
             validate_config(&config_with(handler))
                 .expect("an implemented handler must still compile");
         }
+    }
+
+    #[test]
+    fn validate_config_checks_maxmind_db_and_schema_for_json_configs() {
+        use pingclair_core::config::{Matcher, MaxmindGeolocationMatcher};
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures");
+        let country_db = fixtures.join("country_primary.mmdb");
+        let asn_db = fixtures.join("asn_primary.mmdb");
+        let ipinfo_db = fixtures.join("ipinfo_lite_primary.mmdb");
+        let missing_db = fixtures.join("does_not_exist.mmdb");
+
+        let config_with_geo = |geo: MaxmindGeolocationMatcher| -> PingclairConfig {
+            let mut cfg = config_with(harmless());
+            cfg.servers[0].routes[0].matcher = Some(Matcher::MaxmindGeolocation(geo));
+            cfg
+        };
+
+        validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: country_db.to_string_lossy().into_owned(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect("country DB accepts country rules");
+
+        validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: ipinfo_db.to_string_lossy().into_owned(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: vec![13335],
+            deny_asn: Vec::new(),
+        }))
+        .expect("IPinfo Lite DB accepts both country and ASN rules");
+
+        let missing_str = missing_db.to_string_lossy().into_owned();
+        let missing_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: missing_str.clone(),
+            allow_countries: vec!["US".into()],
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect_err("missing DB must fail validation")
+        .to_string();
+        assert!(missing_err.contains(&missing_str), "{missing_err}");
+
+        let mismatch_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: country_db.to_string_lossy().into_owned(),
+            allow_countries: Vec::new(),
+            deny_countries: Vec::new(),
+            allow_asn: Vec::new(),
+            deny_asn: vec![64496],
+        }))
+        .expect_err("ASN rule against Country DB must fail validation")
+        .to_string();
+        assert!(
+            mismatch_err.contains("autonomous_system_number"),
+            "{mismatch_err}"
+        );
+
+        let country_on_asn_err = validate_config(&config_with_geo(MaxmindGeolocationMatcher {
+            db_path: asn_db.to_string_lossy().into_owned(),
+            allow_countries: Vec::new(),
+            deny_countries: vec!["RU".into()],
+            allow_asn: Vec::new(),
+            deny_asn: Vec::new(),
+        }))
+        .expect_err("country rule against ASN DB must fail validation")
+        .to_string();
+        assert!(
+            country_on_asn_err.contains("country.iso_code"),
+            "{country_on_asn_err}"
+        );
     }
 }

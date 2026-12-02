@@ -377,6 +377,45 @@ pub struct GlobalConfig {
     /// preference into an outage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_chains: Option<PreferredChains>,
+    /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip2: Option<Geoip2Config>,
+}
+
+/// 🌐 Global `geoip2` MMDB database settings shared across sites.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Geoip2Config {
+    /// 📁 Directory scanned for `<edition>.mmdb` database files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_directory: Option<String>,
+    /// 🏷️ Edition names resolved under `database_directory` (e.g. `GeoLite2-City`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edition_ids: Vec<String>,
+    /// 📄 Explicit MMDB file paths merged in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_paths: Vec<String>,
+}
+
+/// 🌐 Client-IP selection mode for site-level `geoip2_vars`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Geoip2VarsMode {
+    /// 🛡️ Use `client_ip` after applying `trusted_proxies` (default).
+    #[default]
+    TrustedProxies,
+    /// 🔒 Always use the direct TCP/QUIC peer address (`remote_ip`).
+    Strict,
+}
+
+/// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Geoip2VarsConfig {
+    /// 🧭 How the client IP address is resolved per request.
+    #[serde(default)]
+    pub mode: Geoip2VarsMode,
+    /// 📄 Resolved MMDB paths copied from `global.geoip2` or set directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_paths: Vec<String>,
 }
 
 /// 🔗 Which issuer chain to prefer when a CA offers more than one.
@@ -588,6 +627,7 @@ impl Default for GlobalConfig {
             renewal_window_ratio: None,
             default_bind: Vec::new(),
             preferred_chains: None,
+            geoip2: None,
         }
     }
 }
@@ -817,6 +857,10 @@ pub struct ServerConfig {
     /// runs so the most specific value wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vars_routes: Vec<VarsRule>,
+
+    /// 🌐 Site-level `geoip2_vars` configuration exposing `{geoip2.*}` placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip2_vars: Option<Geoip2VarsConfig>,
 }
 
 /// 🚨 One `handle_errors [<codes…>]` block: a status-selective error route.
@@ -887,6 +931,7 @@ impl Default for ServerConfig {
             error_pages: BTreeMap::new(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
         }
     }
 }
@@ -1434,6 +1479,10 @@ pub enum Matcher {
         split_path: Vec<String>,
     },
 
+    /// 🌍 Match by client country code or numeric ASN from a MaxMind DB
+    /// (`.mmdb`) file, aligned with `porech/caddy-maxmind-geolocation`.
+    MaxmindGeolocation(MaxmindGeolocationMatcher),
+
     /// AND combination
     And(Box<Matcher>, Box<Matcher>),
 
@@ -1507,6 +1556,7 @@ impl<'de> Deserialize<'de> for Matcher {
                 #[serde(default)]
                 split_path: Vec<String>,
             },
+            MaxmindGeolocation(MaxmindGeolocationMatcher),
             And(Box<Matcher>, Box<Matcher>),
             Or(Box<Matcher>, Box<Matcher>),
             Not(Box<Matcher>),
@@ -1589,6 +1639,7 @@ impl<'de> Deserialize<'de> for Matcher {
                 try_policy,
                 split_path,
             },
+            Repr::Tagged(Tagged::MaxmindGeolocation(geo)) => Matcher::MaxmindGeolocation(geo),
             Repr::Tagged(Tagged::And(left, right)) => Matcher::And(left, right),
             Repr::Tagged(Tagged::Or(left, right)) => Matcher::Or(left, right),
             Repr::Tagged(Tagged::Not(inner)) => Matcher::Not(inner),
@@ -1600,6 +1651,27 @@ impl<'de> Deserialize<'de> for Matcher {
             Repr::Legacy(Legacy::And(left, right)) => Matcher::And(left, right),
         })
     }
+}
+
+/// 🌍 Configuration for matching requests by country code and ASN from a
+/// compliant `.mmdb` database (`porech/caddy-maxmind-geolocation` semantics).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxmindGeolocationMatcher {
+    /// 📂 Path to an operator-supplied MaxMind DB (`.mmdb`) file.
+    pub db_path: String,
+    /// 🌍 Permitted ISO 3166-1 alpha-2 country codes (or `"UNK"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_countries: Vec<String>,
+    /// 🚫 Denied ISO 3166-1 alpha-2 country codes (`deny` takes precedence).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_countries: Vec<String>,
+    /// 🔢 Permitted numeric Autonomous System Numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_asn: Vec<u32>,
+    /// 🚫 Denied numeric Autonomous System Numbers (`deny` takes precedence).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_asn: Vec<u32>,
 }
 
 /// Matcher condition
@@ -4021,6 +4093,7 @@ mod tests {
             error_pages: Default::default(),
             error_routes: Vec::new(),
             vars_routes: Vec::new(),
+            geoip2_vars: None,
         };
         assert_eq!(config.name, Some("example.com".to_string()));
     }
@@ -4194,6 +4267,20 @@ mod tests {
                 try_policy: None,
                 split_path: Vec::new(),
             },
+            Matcher::MaxmindGeolocation(MaxmindGeolocationMatcher {
+                db_path: "/etc/pingclair/GeoLite2-City.mmdb".into(),
+                allow_countries: vec!["US".into(), "TW".into()],
+                deny_countries: vec!["KP".into()],
+                allow_asn: vec![64496],
+                deny_asn: vec![64512],
+            }),
+            Matcher::MaxmindGeolocation(MaxmindGeolocationMatcher {
+                db_path: "/etc/pingclair/GeoLite2-Country.mmdb".into(),
+                allow_countries: Vec::new(),
+                deny_countries: Vec::new(),
+                allow_asn: vec![64496],
+                deny_asn: Vec::new(),
+            }),
         ] {
             assert_eq!(round_trip(&matcher), matcher, "{matcher:?}");
         }
@@ -4666,6 +4753,21 @@ mod tests {
                 propagation_delay_secs: Some(10),
                 propagation_timeout_secs: Some(120),
                 challenge_override_domain: Some("acme.example.net".into()),
+            },
+        );
+        round_trips(
+            "Geoip2Config",
+            Geoip2Config {
+                database_directory: Some("/var/lib/geoip".into()),
+                edition_ids: vec!["GeoLite2-City".into(), "GeoLite2-ASN".into()],
+                db_paths: vec!["/var/lib/geoip/ipinfo_lite.mmdb".into()],
+            },
+        );
+        round_trips(
+            "Geoip2VarsConfig",
+            Geoip2VarsConfig {
+                mode: Geoip2VarsMode::Strict,
+                db_paths: vec!["/var/lib/geoip/GeoLite2-City.mmdb".into()],
             },
         );
     }

@@ -266,6 +266,7 @@ fn collect_paths<'a>(
         | Matcher::PathRegexp { .. }
         | Matcher::HeaderRegexp { .. }
         | Matcher::File { .. }
+        | Matcher::MaxmindGeolocation(_)
         | Matcher::Or(..)
         | Matcher::Not(_) => {}
     }

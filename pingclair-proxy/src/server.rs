@@ -707,6 +707,13 @@ pub struct ProxyState {
     /// 🧭 Whether configured runtime text can observe original-URI variables.
     /// Most sites cannot, so their requests never build those owned map entries.
     needs_original_uri_vars: bool,
+    /// 🌍 Precompiled site-level `geoip2_vars` readers and client-IP mode.
+    geoip2_vars: Option<(
+        Arc<pingclair_core::geoip::CompiledGeoip2Vars>,
+        pingclair_core::config::Geoip2VarsMode,
+    )>,
+    /// 🧩 Matcher-referenced `geoip2.*` keys to materialize before route matching.
+    geoip2_matcher_keys: Vec<String>,
     /// 🪵 Every access-log destination this server can reach, already narrowed
     /// by each logger's `hostnames`.
     ///
@@ -1125,6 +1132,90 @@ fn redirect_authority(host: &str) -> Option<String> {
     well_formed.then(|| host.to_string())
 }
 
+fn collect_geoip2_keys_from_matcher(
+    matcher: &pingclair_core::config::Matcher,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use pingclair_core::config::Matcher;
+    match matcher {
+        Matcher::Vars { name, .. } => {
+            let trimmed = name.trim();
+            let key = trimmed
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(trimmed);
+            if key.starts_with("geoip2.") {
+                out.insert(key.to_string());
+            }
+        }
+        Matcher::And(left, right) | Matcher::Or(left, right) => {
+            collect_geoip2_keys_from_matcher(left, out);
+            collect_geoip2_keys_from_matcher(right, out);
+        }
+        Matcher::Not(inner) => collect_geoip2_keys_from_matcher(inner, out),
+        Matcher::Path { .. }
+        | Matcher::Header { .. }
+        | Matcher::Method { .. }
+        | Matcher::Query { .. }
+        | Matcher::Host(_)
+        | Matcher::RemoteIp(_)
+        | Matcher::ClientIp(_)
+        | Matcher::Protocol(_)
+        | Matcher::PathRegexp { .. }
+        | Matcher::HeaderRegexp { .. }
+        | Matcher::File { .. }
+        | Matcher::MaxmindGeolocation(_) => {}
+    }
+}
+
+fn collect_geoip2_keys_from_handler(
+    handler: &pingclair_core::config::HandlerConfig,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use pingclair_core::config::HandlerConfig;
+    match handler {
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                if let Some(matcher) = &element.matcher {
+                    collect_geoip2_keys_from_matcher(matcher, out);
+                }
+                collect_geoip2_keys_from_handler(&element.handler, out);
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => collect_geoip2_keys_from_handler(fallback, out),
+        _ => {}
+    }
+}
+
+fn collect_geoip2_matcher_keys(config: &ServerConfig) -> Vec<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for route in &config.routes {
+        if let Some(matcher) = &route.matcher {
+            collect_geoip2_keys_from_matcher(matcher, &mut keys);
+        }
+        collect_geoip2_keys_from_handler(&route.handler, &mut keys);
+    }
+    for rule in &config.vars_routes {
+        if let Some(matcher) = &rule.matcher {
+            collect_geoip2_keys_from_matcher(matcher, &mut keys);
+        }
+    }
+    for error_route in &config.error_routes {
+        for element in &error_route.handlers {
+            if let Some(matcher) = &element.matcher {
+                collect_geoip2_keys_from_matcher(matcher, &mut keys);
+            }
+            collect_geoip2_keys_from_handler(&element.handler, &mut keys);
+        }
+    }
+    keys.into_iter().collect()
+}
+
 /// 🧭 Groups one rewrite handler's immutable matching and replacement rules.
 struct RewriteRule<'a> {
     strip_prefix: Option<&'a str>,
@@ -1182,6 +1273,23 @@ impl ProxyState {
             .iter()
             .map(|rule| rule.matcher.as_ref().map(CompiledMatcher::compile))
             .collect();
+        let geoip2_vars = config.geoip2_vars.as_ref().and_then(|cfg| {
+            match pingclair_core::geoip::CompiledGeoip2Vars::compile(cfg) {
+                Ok(compiled) => Some((Arc::new(compiled), cfg.mode)),
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to compile geoip2_vars; placeholders will resolve empty"
+                    );
+                    None
+                }
+            }
+        });
+        let geoip2_matcher_keys = if geoip2_vars.is_some() {
+            collect_geoip2_matcher_keys(&config)
+        } else {
+            Vec::new()
+        };
         let host_label = config.name.clone().unwrap_or_else(|| "_".to_string());
 
         // 🧩 Initializes index-aligned components for each route.
@@ -1716,9 +1824,30 @@ impl ProxyState {
             cache_scopes,
             route_streaming,
             needs_original_uri_vars,
+            geoip2_vars,
+            geoip2_matcher_keys,
             log_targets,
             strict_transport,
         }
+    }
+
+    /// 🌍 Binds site-level `geoip2_vars` onto `vars` before `vars_routes` and routing.
+    pub(crate) fn init_request_geoip2(
+        &self,
+        vars: &mut crate::http_policy::RequestVars,
+        peer_ip: std::net::IpAddr,
+        verified_client_ip: std::net::IpAddr,
+    ) {
+        let Some((compiled, mode)) = &self.geoip2_vars else {
+            return;
+        };
+        vars.configure_geoip2(
+            Some(Arc::clone(compiled)),
+            *mode,
+            peer_ip,
+            verified_client_ip,
+        );
+        vars.populate_geoip2_keys(&self.geoip2_matcher_keys);
     }
 
     /// 🔐 The same answer for the proxy that actually matched.
@@ -6669,6 +6798,9 @@ fn resolve_single_placeholder(
     // `{http.matchers.file.*}` (published by the file matcher) and
     // `{http.reverse_proxy.status_code}` (published while response handlers
     // run) all live in the request-scoped variable map.
+    if name.starts_with("geoip2.") {
+        return vars.resolve_geoip2(name).to_string();
+    }
     if name.starts_with("http.request.orig_uri.")
         || name.starts_with("http.matchers.file.")
         || name == "http.reverse_proxy.status_code"
@@ -7788,6 +7920,11 @@ impl ProxyHttp for PingclairProxy {
             // route-level `vars` matcher and every later placeholder see
             // them. Rules are ordered least specific first, and all matching
             // rules run — the most specific value therefore wins.
+            state.init_request_geoip2(
+                &mut ctx.request_vars,
+                transport_client_ip.ip(),
+                verified_client_ip,
+            );
             for (index, rule) in state.config.vars_routes.iter().enumerate() {
                 let compiled = state.vars_precompiles.get(index).and_then(Option::as_ref);
                 let matches = match compiled {

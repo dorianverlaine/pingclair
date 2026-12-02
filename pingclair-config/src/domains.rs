@@ -141,7 +141,8 @@ fn normalize_matcher(matcher: &mut Matcher) {
         | Matcher::Vars { .. }
         | Matcher::PathRegexp { .. }
         | Matcher::HeaderRegexp { .. }
-        | Matcher::File { .. } => {}
+        | Matcher::File { .. }
+        | Matcher::MaxmindGeolocation(_) => {}
     }
 }
 

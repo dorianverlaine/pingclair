@@ -14,6 +14,81 @@ fact.
 
 ## [Unreleased]
 
+### 🌍 Native `geoip2` database configuration and `geoip2_vars` `{geoip2.*}` placeholders
+
+Added native support for the `zhangjiayin/caddy-geoip2` configuration surface:
+the global `geoip2` block (`databaseDirectory`, `editionID`, and explicit
+`db_path` entries) paired with the site-level `geoip2_vars` directive (#372).
+
+- **Multi-database and multi-schema MMDB resolution:** resolves
+  `<databaseDirectory>/<editionID>.mmdb` paths (defaulting `editionID` to
+  `GeoLite2-City` when omitted) plus explicit `db_path` entries in order,
+  merging populated `{geoip2.*}` fields (country, continent, first subdivision,
+  city, postal code, coordinates/timezone/radius/metro code, ASN, AS
+  organization, and `as_domain`) across GeoLite2 City/Country/ASN, DB-IP, and
+  IPinfo Core/Plus/Lite databases inside the shared weak `MMDB_CACHE`.
+- **Lazy per-request evaluation and transport parity:** requests without
+  `{geoip2.*}` references perform zero MMDB lookups or allocations; when a
+  placeholder or `vars {geoip2.*}` matcher executes, `RequestVars` resolves and
+  memoizes the lookup once per request via `OnceLock` symmetrically across
+  HTTP/1.1, HTTP/2, and HTTP/3. Accepts `{ order geoip2_vars first }`,
+  supports Hot Admin `/load` updates, and promotes `geoip2` and `geoip2_vars`
+  (`pingclair.geoip2`, `pingclair.handlers.geoip2_vars`) to `Native` in
+  `adapt --report` and `list-modules --packages`.
+- **Fail-closed security boundaries:** defaults `geoip2_vars` to
+  `trusted_proxies` and supports `strict` (always looking up the direct peer
+  IP), while refusing unverified `wild` forwarded header lookups, refusing
+  automatic download/lock options (`accountId`, `licenseKey`, `updateUrl`,
+  `updateFrequency`, `lockFile`), and validating every configured MMDB at
+  compile, CLI `validate`, startup, and Admin `/load` time.
+
+### 🌍 Native `maxmind_geolocation` country and ASN request matcher
+
+Added native support for the Caddy-compatible `maxmind_geolocation` request
+matcher (`db_path`, `allow_countries`, `deny_countries`, `allow_asn`, `deny_asn`)
+using the `maxminddb` reader without introducing an `openssl-sys` dependency
+(#358).
+
+- **Database-agnostic record lookup:** reads `country.iso_code` and numeric
+  `autonomous_system_number` without assuming `GeoLite2` filenames, and also
+  accepts IPinfo MMDB records (`country_code`, flat two-letter `country`, and
+  string `asn: "AS..."`), so operator-supplied MaxMind GeoLite2, IP2Location
+  LITE, IPinfo Lite/Core/Plus/country-ASN, and DB-IP `.mmdb` files work
+  uniformly over IPv4 and IPv6.
+- **Load-time validation and shared cache:** `validate_config` (Pingclairfile,
+  CLI `validate`, startup, and Admin `/load`) verifies the `.mmdb` file and
+  checks that country or ASN fields exist when matching rules reference them,
+  failing closed rather than silently matching nobody. Opened databases live
+  in a weak process-wide in-memory cache (`MatcherNode::MaxmindGeolocation`)
+  so request-path evaluation performs zero disk I/O and shared listeners or
+  unchanged reloads reuse the preloaded MMDB.
+- **Scope, matcher polarity, and reloads:** follows
+  `porech/caddy-maxmind-geolocation` permit-list semantics—the matcher matches
+  requests the rules permit (`deny_*` overrides `allow_*`, missing values map to
+  `"UNK"` / `0`, optional `AS` prefix accepted on numeric ASNs). Because a
+  `deny_countries` rule alone matches every request *not* from those countries,
+  wrap it in `not { … }` when guarding a blocking response:
+
+  ```caddyfile
+  @country_denied {
+      not {
+          maxmind_geolocation {
+              db_path "/var/lib/GeoIP/GeoLite2-Country.mmdb"
+              deny_countries KP RU
+          }
+      }
+  }
+  respond @country_denied 403
+  ```
+
+  Subdivisions, metro codes, city matchers, automatic database downloads, and
+  live file watching remain excluded from `maxmind_geolocation` (replacing an
+  `.mmdb` on disk requires a reload or restart); city, subdivision, location, and
+  `{geoip2.*}` placeholders are provided natively by global `geoip2` and
+  `geoip2_vars` (#372). Promoted `maxmind_geolocation` to `Native` in
+  `adapt --report` and `pingclair.matchers.maxmind_geolocation` in
+  `list-modules --packages`.
+
 ### ☁️ Dynamic `trusted_proxies cloudflare` CIDR synchronization
 
 `trusted_proxies cloudflare` (including optional `interval` and `timeout`

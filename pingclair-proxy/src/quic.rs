@@ -4320,6 +4320,7 @@ async fn handle_request_inner(
             .await;
             return Ok(());
         }
+        state.init_request_geoip2(request_vars, peer_address, verified_client_ip);
         for (index, rule) in state.config.vars_routes.iter().enumerate() {
             let compiled = state.vars_precompiles.get(index).and_then(Option::as_ref);
             let matches = match compiled {
@@ -10405,5 +10406,80 @@ mod tests {
                 "H1/H2 and H3 disagreed on the policy for: {description}"
             );
         }
+    }
+
+    #[test]
+    fn both_transports_resolve_geoip2_vars_and_modes_identically() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures");
+        let city = fixtures
+            .join("city_primary.mmdb")
+            .to_string_lossy()
+            .into_owned();
+        let asn = fixtures
+            .join("asn_primary.mmdb")
+            .to_string_lossy()
+            .into_owned();
+
+        let make_state = |mode| {
+            ProxyState::new(ServerConfig {
+                routes: vec![RouteConfig {
+                    path: "/*".to_string(),
+                    matcher: Some(pingclair_core::config::Matcher::Vars {
+                        name: "{geoip2.city_name}".to_string(),
+                        values: vec!["San Francisco".to_string()],
+                    }),
+                    handler: HandlerConfig::Respond {
+                        status: Some(200),
+                        body: Some(pingclair_core::config::ConfigText::Template(
+                            "{geoip2.country_code}:{geoip2.city_name}:{geoip2.autonomous_system_number}"
+                                .to_string(),
+                        )),
+                        headers: Default::default(),
+                    },
+                    methods: None,
+                }],
+                geoip2_vars: Some(pingclair_core::config::Geoip2VarsConfig {
+                    mode,
+                    db_paths: vec![city.clone(), asn.clone()],
+                }),
+                ..Default::default()
+            })
+        };
+
+        let peer_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let client_ip: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+        let req = pingora_http::RequestHeader::build("GET", b"/", None).unwrap();
+
+        // TrustedProxies uses `verified_client_ip`, populates matcher vars, and resolves template placeholders identically across H1/H2 and H3.
+        let trusted_state = make_state(pingclair_core::config::Geoip2VarsMode::TrustedProxies);
+        let mut vars_h12 = crate::http_policy::RequestVars::default();
+        trusted_state.init_request_geoip2(&mut vars_h12, peer_ip, client_ip);
+        let mut vars_h3 = crate::http_policy::RequestVars::default();
+        trusted_state.init_request_geoip2(&mut vars_h3, peer_ip, client_ip);
+
+        assert_eq!(vars_h12.get("geoip2.city_name"), Some("San Francisco"));
+        assert_eq!(vars_h3.get("geoip2.city_name"), Some("San Francisco"));
+        assert_eq!(
+            crate::server::resolve_caddy_placeholders(
+                &pingclair_core::config::ConfigText::Template(
+                    "{geoip2.country_code}:{geoip2.city_name}:{geoip2.autonomous_system_number}"
+                        .to_string(),
+                ),
+                &req,
+                Some("203.0.113.42"),
+                "https",
+                &vars_h3,
+            )
+            .as_ref(),
+            "US:San Francisco:64496"
+        );
+
+        // Strict mode ignores `verified_client_ip` and looks up `peer_ip` (`127.0.0.1`), returning empty.
+        let strict_state = make_state(pingclair_core::config::Geoip2VarsMode::Strict);
+        let mut strict_vars = crate::http_policy::RequestVars::default();
+        strict_state.init_request_geoip2(&mut strict_vars, peer_ip, client_ip);
+        assert_eq!(strict_vars.resolve_geoip2("geoip2.country_code"), "");
+        assert_eq!(strict_vars.get("geoip2.city_name"), Some(""));
     }
 }

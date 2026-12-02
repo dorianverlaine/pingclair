@@ -500,6 +500,15 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                 "preferred_chains" => {
                     global.preferred_chains = Some(parse_preferred_chains(&sub)?);
                 }
+                "geoip2" => {
+                    if global.geoip2.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "geoip2".into(),
+                            "a second `geoip2` global block is not allowed; combine editions and db_path entries in one block".into(),
+                        ));
+                    }
+                    global.geoip2 = Some(adapt_geoip2_global(&sub)?);
+                }
                 "protocols" => {
                     parse_protocols(&sub.args, &mut global.protocols)?;
                 }
@@ -986,6 +995,123 @@ fn parse_client_ip_headers(args: &[String]) -> Result<Vec<String>, AdapterError>
         }
     }
     Ok(args.to_vec())
+}
+
+/// 🌍 Parses the global `geoip2 { … }` block (`databaseDirectory`, `editionID`, `db_path`).
+///
+/// Automatic download and update-lock options (`accountId`, `licenseKey`,
+/// `updateUrl`, `updateFrequency`, `lockFile`) fail closed: Pingclair never
+/// downloads third-party databases at runtime.
+fn adapt_geoip2_global(
+    sub: &Directive,
+) -> Result<pingclair_core::config::Geoip2Config, AdapterError> {
+    if !sub.args.is_empty() {
+        return Err(AdapterError::ArgumentCount(
+            "geoip2".into(),
+            0,
+            sub.args.len(),
+        ));
+    }
+    let Some(block) = &sub.block else {
+        return Err(AdapterError::InvalidArgument(
+            "geoip2".into(),
+            "geoip2 expects a `{ … }` block with `databaseDirectory` or `db_path`".into(),
+        ));
+    };
+
+    let mut cfg = pingclair_core::config::Geoip2Config::default();
+    for entry in &block.directives {
+        match entry.name.as_str() {
+            "databaseDirectory" | "database_directory" => {
+                if entry.block.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "geoip2 databaseDirectory".into(),
+                        "unexpected nested block".into(),
+                    ));
+                }
+                let [dir] = entry.args.as_slice() else {
+                    return Err(AdapterError::ArgumentCount(
+                        "geoip2 databaseDirectory".into(),
+                        1,
+                        entry.args.len(),
+                    ));
+                };
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    return Err(AdapterError::InvalidArgument(
+                        "geoip2 databaseDirectory".into(),
+                        "directory path must not be empty".into(),
+                    ));
+                }
+                if cfg.database_directory.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "geoip2 databaseDirectory".into(),
+                        "databaseDirectory may only appear once in `geoip2`".into(),
+                    ));
+                }
+                cfg.database_directory = Some(trimmed.to_string());
+            }
+            "editionID" | "edition_id" => {
+                if entry.block.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "geoip2 editionID".into(),
+                        "unexpected nested block".into(),
+                    ));
+                }
+                if entry.args.is_empty() {
+                    return Err(AdapterError::ArgumentCount("geoip2 editionID".into(), 1, 0));
+                }
+                for arg in &entry.args {
+                    for part in arg.split(',') {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            return Err(AdapterError::InvalidArgument(
+                                "geoip2 editionID".into(),
+                                "editionID must not contain empty entries".into(),
+                            ));
+                        }
+                        cfg.edition_ids.push(trimmed.to_string());
+                    }
+                }
+            }
+            "db_path" => {
+                if entry.block.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "geoip2 db_path".into(),
+                        "unexpected nested block".into(),
+                    ));
+                }
+                if entry.args.is_empty() {
+                    return Err(AdapterError::ArgumentCount("geoip2 db_path".into(), 1, 0));
+                }
+                for raw in &entry.args {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(AdapterError::InvalidArgument(
+                            "geoip2 db_path".into(),
+                            "db_path entries must not be empty".into(),
+                        ));
+                    }
+                    cfg.db_paths.push(trimmed.to_string());
+                }
+            }
+            "accountId" | "account_id" | "licenseKey" | "license_key" | "updateUrl"
+            | "update_url" | "updateFrequency" | "update_frequency" | "lockFile" | "lock_file" => {
+                return Err(AdapterError::UnsupportedFeature(
+                    format!("geoip2 {}", entry.name),
+                    "Pingclair never automatically downloads databases or manages external update locks; supply `.mmdb` files via `databaseDirectory`/`editionID` or `db_path`".into(),
+                ));
+            }
+            other => {
+                return Err(AdapterError::UnknownDirective(format!("geoip2: {other}")));
+            }
+        }
+    }
+
+    pingclair_core::geoip::resolve_geoip2_paths(&cfg)
+        .map_err(|err| AdapterError::InvalidArgument("geoip2".into(), err.to_string()))?;
+
+    Ok(cfg)
 }
 
 /// 🌐 Parses one `protocols` line into `into`.
