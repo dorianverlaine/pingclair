@@ -6,6 +6,8 @@
 use bytes::BytesMut;
 use pingora_core::protocols::http::authority::{RawTargetAuthority, raw_target_authority};
 
+use crate::http1_response::plain_response;
+
 /// 🛡️ Pingora 0.9.0 repairs spaces and controls in a target while parsing
 /// (`escape_illegal_request_line`). Reject them while the original bytes still
 /// distinguish a malformed target from an explicitly percent-encoded one.
@@ -43,11 +45,17 @@ pub(crate) enum HeadRejection {
 }
 
 impl HeadRejection {
-    pub(crate) fn response(&self) -> &'static [u8] {
+    /// 🧾 The rejection answer, built from the body so its length cannot drift.
+    pub(crate) fn response(&self) -> Vec<u8> {
         match self {
-            Self::BadRequest => b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 15\r\nContent-Type: text/plain\r\n\r\n400 Bad Request",
-            Self::UnsupportedVersion => b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 30\r\nContent-Type: text/plain\r\n\r\n505 HTTP Version Not Supported",
-            Self::UnsupportedTransferEncoding => b"HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 19\r\nContent-Type: text/plain\r\n\r\n501 Not Implemented",
+            Self::BadRequest => plain_response("400 Bad Request", "400 Bad Request"),
+            Self::UnsupportedVersion => plain_response(
+                "505 HTTP Version Not Supported",
+                "505 HTTP Version Not Supported",
+            ),
+            Self::UnsupportedTransferEncoding => {
+                plain_response("501 Not Implemented", "501 Not Implemented")
+            }
         }
     }
 }
@@ -216,4 +224,39 @@ fn trim_ows(mut raw: &[u8]) -> &[u8] {
         raw = &raw[..raw.len() - 1];
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeadRejection;
+
+    /// 📏 Splits at the empty line and reads what the header declared.
+    fn declared_and_body(response: &[u8]) -> (usize, &[u8]) {
+        let boundary = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("every rejection has a header terminator")
+            + 4;
+        let head = std::str::from_utf8(&response[..boundary]).expect("ASCII header");
+        let declared = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("every rejection declares a length")
+            .parse()
+            .expect("the declared length is a number");
+        (declared, &response[boundary..])
+    }
+
+    #[test]
+    fn every_rejection_declares_the_body_it_sends() {
+        for rejection in [
+            HeadRejection::BadRequest,
+            HeadRejection::UnsupportedVersion,
+            HeadRejection::UnsupportedTransferEncoding,
+        ] {
+            let response = rejection.response();
+            let (declared, body) = declared_and_body(&response);
+            assert_eq!(declared, body.len(), "{}", String::from_utf8_lossy(body));
+        }
+    }
 }

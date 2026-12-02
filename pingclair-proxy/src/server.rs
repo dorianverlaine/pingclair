@@ -4069,7 +4069,6 @@ impl PingclairProxy {
         }
         let mut header = Self::build_downstream_header(session, answer.status(), Some(2))?;
         header.insert_header("Allow", crate::http_policy::ALLOWED_METHODS)?;
-        header.insert_header("Content-Length", "0")?;
         self.write_local_response(session, ctx, header, LocalResponseBody::Empty, false)
             .await?;
         Ok(true)
@@ -4112,6 +4111,17 @@ impl PingclairProxy {
         // local handler constructs a header with the HTTP/1.1 default.
         if session.req_header().version == http::Version::HTTP_10 {
             response.set_version(http::Version::HTTP_10);
+        }
+        // 📏 The body chosen here is the one that will be written, so it is the
+        // only correct source for `Content-Length`. An empty body declares zero
+        // here rather than at each handler: a hand-written length is how the
+        // connection-ceiling 503 once declared 19 bytes over a 17-byte body.
+        // Statuses that forbid the field (1xx, 204) and 304, where it describes
+        // the representation, keep their own rule.
+        if matches!(&body, LocalResponseBody::Empty)
+            && ResponseContent::for_status(response.status.as_u16()).has_body()
+        {
+            response.insert_header("Content-Length", "0")?;
         }
         Self::apply_local_response_headers(&mut response, ctx)?;
 
@@ -4969,11 +4979,6 @@ impl PingclairProxy {
                 response
                     .insert_header("Location", location.as_ref())
                     .unwrap();
-                // 📏 A redirect has no body, and that length must be declared.
-                // Without it Pingora frames the response by closing the
-                // connection while the header it already sent promised
-                // `Connection: keep-alive`.
-                response.insert_header("Content-Length", "0").unwrap();
                 self.write_local_response(session, ctx, response, LocalResponseBody::Empty, false)
                     .await?;
                 Ok(true)
@@ -5138,7 +5143,6 @@ impl PingclairProxy {
                             let mut header =
                                 Self::build_downstream_header(session, 405, Some(2)).unwrap();
                             header.insert_header("Allow", "GET, HEAD").unwrap();
-                            header.insert_header("Content-Length", "0").unwrap();
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5150,9 +5154,8 @@ impl PingclairProxy {
                             return Ok(true);
                         }
                         Ok(Some(pingclair_static::ServedResponse::PreconditionFailed)) => {
-                            let mut header =
+                            let header =
                                 Self::build_downstream_header(session, 412, Some(1)).unwrap();
-                            header.insert_header("Content-Length", "0").unwrap();
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5194,10 +5197,6 @@ impl PingclairProxy {
                             let mut header =
                                 Self::build_downstream_header(session, 308, Some(2)).unwrap();
                             header.insert_header("Location", location.as_str()).unwrap();
-                            // 📏 Same rule as `redir`: an empty body declared
-                            // as zero keeps the connection reusable instead of
-                            // letting the close frame it.
-                            header.insert_header("Content-Length", "0").unwrap();
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5328,9 +5327,8 @@ impl PingclairProxy {
                         // instead of falling through to upstream_peer, which
                         // would surface a 500 (ConnectNoRoute).
                         _ => {
-                            let mut header =
+                            let header =
                                 Self::build_downstream_header(session, 404, Some(2)).unwrap();
-                            header.insert_header("Content-Length", "0").unwrap();
                             if self
                                 .write_local_response(
                                     session,
@@ -7672,7 +7670,6 @@ impl ProxyHttp for PingclairProxy {
                         let mut header =
                             Self::build_downstream_header(session, 308, Some(1)).unwrap();
                         header.insert_header("Location", redirect.as_str()).unwrap();
-                        header.insert_header("Content-Length", "0").unwrap();
                         self.write_local_response(
                             session,
                             ctx,
@@ -7696,9 +7693,7 @@ impl ProxyHttp for PingclairProxy {
                     } else {
                         404
                     };
-                    let mut header =
-                        Self::build_downstream_header(session, status, Some(1)).unwrap();
-                    header.insert_header("Content-Length", "0").unwrap();
+                    let header = Self::build_downstream_header(session, status, Some(1)).unwrap();
                     self.write_local_response(
                         session,
                         ctx,

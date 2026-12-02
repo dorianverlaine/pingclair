@@ -30,6 +30,7 @@
 //! | [`paths`] | The config path and the store directory, both answered by convention. |
 //! | [`systemd`] | The two sentences this process says to systemd. |
 //! | [`resource_guard`] | Per-listener connection limits, wrapping the Pingora app. |
+//! | [`http1_response`] | The one builder for locally written HTTP/1 responses, so the declared length is the body's. |
 //! | [`log_bridge`] | Pingora's `log` records, forwarded to `tracing` at the level they deserve. |
 //!
 //! 📌 What stays here is only what has to run before anything can read a flag:
@@ -47,6 +48,7 @@ mod control;
 mod fd_budget;
 mod h1_request_head;
 mod header_deadline;
+mod http1_response;
 mod layer4;
 mod listen;
 mod log_bridge;
