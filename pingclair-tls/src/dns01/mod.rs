@@ -27,6 +27,7 @@ pub mod alidns;
 pub mod cloudflare;
 pub mod dnspod;
 pub mod exec;
+pub mod rfc2136;
 
 mod clock;
 mod credentials;

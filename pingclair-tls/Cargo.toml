@@ -45,9 +45,12 @@ http-body-util = "0.1"
 ring = "0.17"
 base64 = "0.22"
 
-# 🔎 Checking a TXT record has propagated. Already in the tree via the proxy's
-# dynamic upstream resolution.
+# 🔎 Checking a TXT record has propagated and sending RFC 2136 TSIG updates.
+# Already in the tree via `hickory-resolver`; `dnssec-ring` enables TSIG
+# signing and verification using `ring`, `bitflags`, `rustls-pki-types`, and
+# `time`, all already present in `Cargo.lock`.
 hickory-resolver.workspace = true
+hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
 
 # Serialization
 serde_json = "1"

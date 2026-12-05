@@ -11,10 +11,10 @@
 
 use crate::compiler::{CompileError, CompileResult, is_valid_srv_label};
 use pingclair_core::config::{
-    DynamicUpstreamConfig, HandlerConfig, Layer4Dynamic, Matcher, PingclairConfig,
-    normalize_admin_origin, normalize_cors_origin, normalize_domain_host, normalize_domain_pattern,
-    normalize_host_matcher_entry, normalize_host_or_hostport, normalize_site_name,
-    normalize_strict_domain_host,
+    DnsProviderConfig, DynamicUpstreamConfig, HandlerConfig, Layer4Dynamic, Matcher,
+    PingclairConfig, SecretString, normalize_admin_origin, normalize_cors_origin,
+    normalize_domain_host, normalize_domain_pattern, normalize_host_matcher_entry,
+    normalize_host_or_hostport, normalize_site_name, normalize_strict_domain_host,
 };
 use std::net::SocketAddr;
 
@@ -30,6 +30,13 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
                 *origin = normalized;
             }
         }
+    }
+
+    if let Some(provider) = config.global.dns.as_mut() {
+        normalize_dns_provider_hosts(provider);
+    }
+    if let Some(Some(provider)) = config.global.acme_dns.as_mut() {
+        normalize_dns_provider_hosts(provider);
     }
 
     for server in &mut config.servers {
@@ -62,6 +69,9 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
                     && let Ok(normalized) = normalize_domain_host(zone)
                 {
                     *zone = normalized;
+                }
+                if let Some(provider) = challenge.provider.as_mut() {
+                    normalize_dns_provider_hosts(provider);
                 }
             }
         }
@@ -119,6 +129,22 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
                 dns.name = normalized;
             }
         }
+    }
+}
+
+fn normalize_dns_provider_hosts(provider: &mut DnsProviderConfig) {
+    if provider.name != "rfc2136" {
+        return;
+    }
+    if let Some(server) = provider.settings.get_mut("server")
+        && let Ok(normalized) = normalize_host_or_hostport(server.expose())
+    {
+        *server = SecretString::from(normalized.as_str());
+    }
+    if let Some(key_name) = provider.settings.get_mut("key_name")
+        && let Ok(normalized) = normalize_domain_host(key_name.expose())
+    {
+        *key_name = SecretString::from(normalized.as_str());
     }
 }
 

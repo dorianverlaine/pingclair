@@ -492,8 +492,42 @@ fn build_dns_provider(
                 pingclair_tls::dns01::exec::ExecProvider::with_options(command, options)?;
             Ok(Arc::new(provider))
         }
+        "rfc2136" => {
+            let mut creds = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["server"], &["key_name"], &["key_alg"], &["key"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter();
+            let server = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the rfc2136 provider needs `server`, `key_name`, `key_alg`, `key`")
+            })?;
+            let key_name = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the rfc2136 provider needs `server`, `key_name`, `key_alg`, `key`")
+            })?;
+            let key_alg = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the rfc2136 provider needs `server`, `key_name`, `key_alg`, `key`")
+            })?;
+            let key = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the rfc2136 provider needs `server`, `key_name`, `key_alg`, `key`")
+            })?;
+            let transport = config
+                .settings
+                .get("transport")
+                .map(|raw| pingclair_tls::dns01::rfc2136::Rfc2136Transport::parse(raw.expose()))
+                .transpose()?
+                .unwrap_or_default();
+            let options = pingclair_tls::dns01::rfc2136::Rfc2136Options::default()
+                .with_transport(transport)
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider = pingclair_tls::dns01::rfc2136::Rfc2136Provider::with_options(
+                &server, &key_name, &key_alg, &key, options,
+            )?;
+            Ok(Arc::new(provider))
+        }
         other => anyhow::bail!(
-            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns`, `dnspod` and `exec`"
+            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns`, `dnspod`, `rfc2136` and `exec`"
         ),
     }
 }
