@@ -1217,6 +1217,115 @@ pub fn refuse_unservable_handlers(config: &PingclairConfig) -> CompileResult<()>
     Ok(())
 }
 
+/// 📡 The arguments each provider this build ships takes, and what they are.
+///
+/// 📌 The count is exact. The runtime reads these arguments by position, so a
+/// third word on an `alidns` line loads and is silently dropped: an operator who
+/// wrote it has been told their configuration does something it does not.
+const DNS_PROVIDERS: [(&str, usize, &str); 3] = [
+    ("alidns", 2, "the AccessKey ID and the AccessKey secret"),
+    ("cloudflare", 1, "the API token"),
+    ("dnspod", 2, "the SecretId and the SecretKey"),
+];
+
+/// 📡 Refuses a DNS provider this build cannot serve, or one named with anything
+/// other than exactly the arguments it needs.
+///
+/// 📌 Checked here rather than only in the provider's constructor because
+/// `validate` and the Admin `/load` endpoint both reach this path, and a
+/// document that parses but cannot be provisioned should be refused before a
+/// process is restarted around it. Only a count that was too *small* used to be
+/// refused, so `dns alidns id secret ignored-extra` loaded with the extra word
+/// dropped and `dns cloudflare` with no token passed `validate` entirely,
+/// failing at the first certificate order instead.
+///
+/// 🔐 The values themselves are never part of the message: they are credentials.
+fn validate_dns_provider(
+    provider: &pingclair_core::config::DnsProviderConfig,
+) -> CompileResult<()> {
+    let Some((name, required, what)) = DNS_PROVIDERS
+        .iter()
+        .find(|(name, _, _)| *name == provider.name.as_str())
+    else {
+        let other = &provider.name;
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns` and `dnspod`"
+            ),
+        });
+    };
+    let actual = provider.arguments.len();
+    if actual != *required {
+        // 🚫 Too few and too many are different mistakes: one leaves the
+        // provider without a credential, the other leaves a word that would be
+        // ignored. The refusal names which one happened, because "wrong number of
+        // arguments" sends an operator looking in the wrong place.
+        let problem = if actual < *required {
+            format!("is missing a credential: it takes {what}, and got {actual}")
+        } else {
+            format!(
+                "takes {what}, and got {actual}; the extra ones would be ignored, so they \
+                 are refused instead"
+            )
+        };
+        return Err(CompileError::InvalidServer {
+            message: format!("DNS provider `{name}` {problem}; see `docs/dns01-providers.md`"),
+        });
+    }
+    // 🔐 Every argument these providers take is a credential, and a blank one
+    // only fails later, when the provider is built for the first certificate the
+    // process ever orders. Refusing it here is the difference between "this
+    // configuration is wrong" and "issuance is broken, minutes from now".
+    if provider
+        .arguments
+        .iter()
+        .any(|argument| argument.expose().trim().is_empty())
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `{name}` has an empty credential; it takes {what}, and none \
+                 may be blank (see `docs/dns01-providers.md`)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 🏢 Refuses the challenge settings that would make every provider unusable.
+///
+/// 📌 These belong to the challenge rather than to one vendor, and no provider
+/// constructor ever sees them, so `validate` was the only place they could be
+/// caught — and it checked neither. `dns_zone ""` is a misspelling rather than
+/// "discover it": the field exists to *narrow* discovery to one zone, and an
+/// empty name reached the provider as a zone called nothing. A zero deadline
+/// abandons every API call before it is sent, which surfaces as "the provider is
+/// unreachable" instead of as the configuration mistake that produced it.
+fn validate_dns_challenge(
+    challenge: &pingclair_core::config::DnsChallengeConfig,
+) -> CompileResult<()> {
+    if challenge
+        .zone
+        .as_deref()
+        .is_some_and(|zone| zone.trim().is_empty())
+    {
+        return Err(CompileError::InvalidServer {
+            message: "`dns_zone` names no zone; name the zone the challenge record lives \
+                      in, or remove the setting so the provider discovers it"
+                .to_string(),
+        });
+    }
+    if challenge.request_timeout_secs == Some(0) {
+        return Err(CompileError::InvalidServer {
+            message: concat!(
+                "`dns_request_timeout` is zero, which abandons every provider API call ",
+                "before it is sent; set a real deadline or remove the setting"
+            )
+            .to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     // 🚫 A configuration with nothing to serve is refused here, where `run`,
     // `validate`, the Admin `/load` endpoint, and a reload all pass, rather
@@ -1457,36 +1566,27 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         });
     }
 
-    // 📡 One DNS provider is implemented. Every other upstream name is a real
-    // module there and nothing here, so the refusal names what this build does
-    // ship rather than calling the word unknown — an operator told `route53` is
-    // unrecognised would go looking for the right spelling of something that
-    // does not exist. Checked on the global options and on every site, because
-    // a site may name its own.
+    // 📡 Three DNS providers are implemented. Every other upstream name is a
+    // real module there and nothing here, so the refusal names what this build
+    // does ship rather than calling the word unknown — an operator told
+    // `route53` is unrecognised would go looking for the right spelling of
+    // something that does not exist. Checked on the global options and on
+    // every site, because a site may name its own.
     let global_providers = config
         .global
         .dns
         .iter()
-        .chain(config.global.acme_dns.iter().flatten())
-        .map(|provider| provider.name.as_str());
+        .chain(config.global.acme_dns.iter().flatten());
     let site_providers = config.servers.iter().filter_map(|server| {
         server
             .tls
             .as_ref()
             .and_then(|tls| tls.dns_challenge.as_ref())
             .and_then(|challenge| challenge.provider.as_ref())
-            .map(|provider| provider.name.as_str())
     });
-    for name in global_providers.chain(site_providers) {
-        if name != "cloudflare" {
-            return Err(CompileError::InvalidServer {
-                message: format!(
-                    "DNS provider `{name}` is not implemented yet (tracked in #357); this build ships `cloudflare` only"
-                ),
-            });
-        }
+    for provider in global_providers.chain(site_providers) {
+        validate_dns_provider(provider)?;
     }
-
     // 🔗 Refused rather than warned about. This build's ACME client downloads
     // whichever chain the authority offers first and cannot ask for another
     // (`instant-acme` 0.8.5, verified 2026-08-12), so honouring the setting is
@@ -1767,16 +1867,20 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         // Upstream refuses the same shapes — both the bare `acme_dns` with no
         // `dns` option and a `tls { propagation_delay … }` that names no
         // provider — which is why the message names the two ways to fix it.
-        if let Some(challenge) = &tls.dns_challenge
-            && challenge.provider.is_none()
-        {
-            return Err(CompileError::InvalidServer {
-                message: format!(
-                    "site {} asks for the DNS-01 challenge but names no DNS provider; \
-                     set one with `tls {{ dns <provider> }}` or the global `dns` option",
-                    server.name.as_deref().unwrap_or("_")
-                ),
-            });
+        if let Some(challenge) = &tls.dns_challenge {
+            if challenge.provider.is_none() {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "site {} asks for the DNS-01 challenge but names no DNS provider; \
+                         set one with `tls {{ dns <provider> }}` or the global `dns` option",
+                        server.name.as_deref().unwrap_or("_")
+                    ),
+                });
+            }
+            // 🏢 The zone and the per-request deadline belong to the challenge,
+            // so they are refused here rather than at the provider, which never
+            // sees them until it is built.
+            validate_dns_challenge(challenge)?;
         }
 
         // 🚫 `auto_https off` disables public ACME acquisition globally, so a
@@ -4542,6 +4646,70 @@ mod tests {
             error.contains("handle_response") && error.contains("match"),
             "the message must name the shape and the setting: {error}"
         );
+    }
+
+    /// 📡 The DNS challenge is validated from JSON too, where no adapter runs.
+    ///
+    /// 📌 `pingclair validate` and the Admin `/load` endpoint deserialise straight
+    /// into `PingclairConfig`, so a rule that lived only in the Caddyfile adapter
+    /// was a rule they skipped. An empty `zone` and a zero
+    /// `request_timeout_secs` are the two settings no provider constructor ever
+    /// sees, so nothing else could have refused them: they reached the provider as
+    /// a zone called nothing, and as a deadline that abandons every API call
+    /// before it is sent.
+    #[test]
+    fn an_unusable_dns_challenge_is_refused_from_json() {
+        let document = |challenge: &str| {
+            format!(
+                r#"{{
+                    "servers": [{{
+                        "name": "example.com",
+                        "routes": [{{
+                            "path": "/*",
+                            "handler": {{"type": "respond", "status": 200, "body": "hi"}}
+                        }}],
+                        "tls": {{"auto": true, "dns_challenge": {challenge}}}
+                    }}]
+                }}"#
+            )
+        };
+        let refusal = |challenge: &str, reason: &str| {
+            let source = document(challenge);
+            let config: PingclairConfig = serde_json::from_str(&source)
+                .unwrap_or_else(|error| panic!("`{reason}` must parse as JSON: {error}"));
+            validate_config(&config)
+                .expect_err(&format!("`{reason}` must be refused: {source}"))
+                .to_string()
+        };
+
+        let message = refusal(
+            r#"{"provider": {"name": "alidns", "arguments": ["id", "secret"]}, "zone": ""}"#,
+            "an empty dns_zone",
+        );
+        assert!(message.contains("dns_zone"), "{message}");
+
+        let message = refusal(
+            r#"{"provider": {"name": "cloudflare", "arguments": ["token"]},
+                "request_timeout_secs": 0}"#,
+            "a zero request timeout",
+        );
+        assert!(message.contains("dns_request_timeout"), "{message}");
+
+        // 🚪 A JSON document gets no longer leash than a Pingclairfile: the
+        // argument count and the blank credential are refused on this path too.
+        for (challenge, reason) in [
+            (
+                r#"{"provider": {"name": "cloudflare", "arguments": []}}"#,
+                "a provider with no token",
+            ),
+            (
+                r#"{"provider": {"name": "alidns", "arguments": ["id", "  "]}}"#,
+                "a blank AccessKey secret",
+            ),
+        ] {
+            let message = refusal(challenge, reason);
+            assert!(message.contains("DNS provider"), "{reason}: {message}");
+        }
     }
 
     /// 🚫 A namespace in both `include` and `exclude` is a contradiction.

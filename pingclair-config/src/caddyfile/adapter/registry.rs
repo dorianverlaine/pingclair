@@ -583,6 +583,18 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
         },
     },
     PluginDiagnosticEntry {
+        name: "dns alidns",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/alidns",
+            status: ModuleStatus::Native {
+                directive: "dns alidns",
+                reason: "Pingclair implements Alibaba Cloud DNS-01 natively via `dns alidns <access-key-id> <access-key-secret>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
         name: "dns cloudflare",
         scope: DirectiveScope::SubOption,
         support: Support::Implemented,
@@ -591,6 +603,18 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
             status: ModuleStatus::Native {
                 directive: "dns cloudflare",
                 reason: "Pingclair implements Cloudflare DNS-01 natively via `dns cloudflare <token>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
+        name: "dns dnspod",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/dnspod",
+            status: ModuleStatus::Native {
+                directive: "dns dnspod",
+                reason: "Pingclair implements Tencent Cloud DNSPod DNS-01 natively via `dns dnspod <secret-id> <secret-key>`.",
             },
         },
     },

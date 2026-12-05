@@ -338,6 +338,11 @@ methodology.
 | [Project status](https://pingclair.com/project/status/) | Release support, unsupported names, known limitations, and upcoming changes. |
 | [Benchmarks](https://pingclair.com/project/benchmarks/) | Current results, test conditions, and interpretation limits. |
 
+DNS-01 providers for Alibaba Cloud DNS and Tencent Cloud DNSPod ship in this
+repository. [docs/dns01-providers.md](docs/dns01-providers.md) covers the
+credential policies, configuration, wildcard certificates, and troubleshooting
+for both.
+
 The repository [changelog](CHANGELOG.md) records upgrade-relevant changes on
 `main` and between releases. It should be read before changing a deployed
 version.

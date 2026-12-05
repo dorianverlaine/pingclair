@@ -467,7 +467,9 @@ fn walk_global_block(directives: &[Directive], collector: &mut FindingCollector)
             },
             "dns" | "acme_dns" => {
                 let key = match sub.args.first().map(String::as_str) {
+                    Some("alidns") => Some("dns alidns"),
                     Some("cloudflare") => Some("dns cloudflare"),
+                    Some("dnspod") => Some("dns dnspod"),
                     Some(_) => Some("dns <provider>"),
                     None => None,
                 };
@@ -530,7 +532,9 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
                     for inner in &block.directives {
                         if inner.name == "dns" {
                             let key = match inner.args.first().map(String::as_str) {
+                                Some("alidns") => Some("dns alidns"),
                                 Some("cloudflare") => Some("dns cloudflare"),
+                                Some("dnspod") => Some("dns dnspod"),
                                 Some(_) => Some("dns <provider>"),
                                 None => None,
                             };

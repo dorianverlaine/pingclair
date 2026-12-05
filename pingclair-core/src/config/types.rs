@@ -1218,6 +1218,24 @@ pub struct DnsChallengeConfig {
     /// who keep ACME records in a zone separate from the served one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_override_domain: Option<String>,
+
+    /// 🏢 The zone to write the record into, instead of discovering it.
+    ///
+    /// 📌 `None` means "ask the provider which zone holds the challenge name",
+    /// which is the only behaviour that existed before this field. Naming the
+    /// zone skips that lookup, which matters when the credential may list
+    /// records but not domains, or when a large account's zone list is slow to
+    /// page through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+
+    /// ⏱️ How long one provider API request may take before it is abandoned.
+    ///
+    /// 📌 The providers have a generous built-in default, because a spurious
+    /// timeout here costs a renewal. The setting exists for an account whose
+    /// API is slower than that, and for tests that must not wait for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
 }
 
 /// 🪪 How strictly a client certificate is demanded and checked.
@@ -4753,6 +4771,8 @@ mod tests {
                 propagation_delay_secs: Some(10),
                 propagation_timeout_secs: Some(120),
                 challenge_override_domain: Some("acme.example.net".into()),
+                zone: Some("example.com".into()),
+                request_timeout_secs: Some(30),
             },
         );
         round_trips(

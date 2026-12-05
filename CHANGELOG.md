@@ -14,6 +14,24 @@ fact.
 
 ## [Unreleased]
 
+### 📡 DNS-01 providers for Alibaba Cloud DNS and Tencent Cloud DNSPod
+
+`tls { dns alidns <access-key-id> <access-key-secret> }` and
+`tls { dns dnspod <secret-id> <secret-key> }` now answer the ACME DNS-01
+challenge beside Cloudflare. Zones are discovered from the account — the
+longest suffix that ends on a label boundary, so a delegated child zone wins
+over its parent — or named explicitly with the new `dns_zone` directive. The
+new `dns_request_timeout` bounds one provider API request.
+
+TXT records are added beside whatever is already at the challenge name and are
+deleted by id, so an apex order and a wildcard order no longer erase each
+other's proof. A record the provider wrote carries a
+`pingclair-acme:<digest>` remark; a record with the same value but without
+that remark is never reused or deleted. Both providers publish a 600-second TTL
+when a smaller one is configured, because that is the free-tier minimum on both
+clouds, and log the value they used. The full guide, including the smallest RAM
+and CAM policies that work, is in `docs/dns01-providers.md`.
+
 ### 🌍 Native `geoip2` database configuration and `geoip2_vars` `{geoip2.*}` placeholders
 
 Added native support for the `zhangjiayin/caddy-geoip2` configuration surface:

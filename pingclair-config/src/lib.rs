@@ -652,6 +652,113 @@ mod tests {
         }
     }
 
+    /// 📡 The three providers this build ships are accepted; a provider named
+    /// with too few arguments is refused before startup.
+    ///
+    /// 📌 The second half is the one that saves an operator a restart loop: a
+    /// `dns alidns <id>` line is structurally valid, and without this check the
+    /// refusal would arrive when the first certificate is ordered.
+    #[test]
+    fn the_shipped_dns_providers_are_accepted_and_incomplete_ones_are_refused() {
+        for source in [
+            "example.com {
+	tls {
+		dns alidns access-key-id access-key-secret
+	}
+}",
+            "example.com {
+	tls {
+		dns dnspod secret-id secret-key
+	}
+}",
+        ] {
+            assert!(compile(source).is_ok(), "{source}");
+        }
+
+        for source in [
+            "example.com {
+	tls {
+		dns alidns only-the-id
+	}
+}",
+            "example.com {
+	tls {
+		dns dnspod only-the-id
+	}
+}",
+        ] {
+            let error = compile(source).expect_err("the credential pair is required");
+            let message = error.to_string();
+            // 🧾 The message names the arguments the provider takes, so an
+            // operator is told which credential is missing rather than only that
+            // the count is wrong.
+            assert!(
+                message.contains("missing a credential") && message.contains("and got 1"),
+                "the refusal has to name the missing credential: {message}"
+            );
+        }
+    }
+
+    /// 📡 The count is exact, and every argument has to be a credential.
+    ///
+    /// 📌 Only a count that was too *small* used to be refused, so
+    /// `dns alidns id secret ignored-extra` loaded with the extra word dropped —
+    /// an operator told nothing about a configuration that reads as if it does
+    /// something it does not. A blank credential was refused only when the
+    /// provider was built, which is minutes later at the first certificate order.
+    #[test]
+    fn a_dns_provider_is_refused_for_a_stray_argument_or_a_blank_credential() {
+        let cases = [
+            (
+                "example.com {
+	tls {
+		dns alidns id secret ignored-extra
+	}
+}",
+                "every extra argument",
+            ),
+            (
+                "example.com {
+	tls {
+		dns cloudflare token another-token
+	}
+}",
+                "the extra token",
+            ),
+            (
+                "example.com {
+	tls {
+		dns cloudflare
+	}
+}",
+                "the missing token",
+            ),
+            (
+                "example.com {
+	tls {
+		dns alidns \"\" secret
+	}
+}",
+                "the empty AccessKey ID",
+            ),
+            (
+                "example.com {
+	tls {
+		dns dnspod id \"   \"
+	}
+}",
+                "the blank SecretKey",
+            ),
+        ];
+        for (source, reason) in cases {
+            let error = compile(source).expect_err(reason);
+            assert!(
+                error.to_string().contains("DNS provider"),
+                "{reason} must be refused by the shared validation: {error}"
+            );
+        }
+    }
+
     /// 🧩 `adapt` converts; `compile` also validates.
     ///
     /// The distinction is the point. A document can be structurally sound and

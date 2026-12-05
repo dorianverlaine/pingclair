@@ -461,6 +461,42 @@
   "I can translate this" is honest; refusing to **serve** is where the line belongs.
   Same reasoning as K3's `client_auth`.
 
+- 🏢 **The newer providers pick a zone by label boundary, never by label count.**
+  `example.co.uk` and `example.com.cn` are three-label registrable domains,
+  `api.example.com` is a delegated zone, and only the account knows which
+  suffix it serves. `dns01/record.rs` lists the account's zones once and picks
+  the longest suffix that starts one label to the right of a dot, so
+  `notexample.com` never matches `example.com`. The lookup is cached, and a
+  miss refreshes the list once before it becomes `ZoneNotFound` — a zone added
+  after the first read is the ordinary reason a miss happens.
+- ⏱️ **Both clouds have a plan-dependent TTL floor, and the provider publishes
+  the smallest value every plan accepts.** Alibaba Cloud's free and personal
+  editions start at 600s (enterprise at 1s), DNSPod's free plan at 600s. A
+  smaller configured TTL is raised to 600 and the value actually published is
+  logged, because a rejected TTL fails the order and a silent rewrite would hide
+  it. Verified against the vendors' TTL pages on 2026-11-30.
+- 🏷️ **Ownership is a remark, and the create path differs per vendor.**
+  Alibaba Cloud's create call has no comment field, so `alidns.rs` creates the
+  record, sets `UpdateDomainRecordRemark` to `pingclair-acme:<digest>`, and
+  rolls the create back if the remark cannot be stored. DNSPod's `CreateRecord`
+  takes `Remark` directly, so there is no unmarked window at all. A record is
+  reused only when the remark and the value both match; equal TXT content with
+  somebody else's (or no) remark is left alone and a second record is created
+  beside it.
+- 🐢 **DNSPod acknowledges a create before its list query can see it.** The
+  official documentation puts the index delay at up to about thirty seconds, so
+  a redeployed challenge would read "absent" and create a duplicate. The
+  provider remembers the handle it created and returns it; the memory is per
+  process, and a duplicate created across a restart is harmless for validation
+  (RFC 8555 §8.4) and is removed by the handle that owns it.
+- 🔤 **Internationalised names match in A-label form in `pingclair-tls`.** ACME
+  sends `xn--…` identifiers; configuration loading (`pingclair-config`)
+  normalizes valid Unicode U-labels in site names,
+  `dns_challenge_override_domain`, and `dns_zone` into lowercase ASCII A-labels
+  before handoff, while `pingclair-tls`'s `canonical_name` still requires ASCII
+  A-labels at the crate boundary so provider matching never compares
+  un-normalized strings.
+
 ---
 
 ## 🔁 Upstream TLS for inline subrequests (2026-08-17)

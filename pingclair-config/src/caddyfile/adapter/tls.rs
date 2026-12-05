@@ -346,6 +346,27 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
                         .challenge_override_domain =
                         Some(expect_single(sub, "tls dns_challenge_override_domain")?);
                 }
+                // 🏢 Names the zone a provider would otherwise discover. It
+                // is not a second provider: the same challenge keeps one
+                // provider and one record, and this only says where.
+                "dns_zone" => {
+                    let zone = expect_single(sub, "tls dns_zone")?;
+                    if zone.trim().is_empty() {
+                        return Err(AdapterError::InvalidArgument(
+                            "tls dns_zone".into(),
+                            "the zone name cannot be empty".into(),
+                        ));
+                    }
+                    tls.dns_challenge.get_or_insert_default().zone = Some(zone);
+                }
+                // ⏱️ The per-request budget for the provider's API. Separate
+                // from the propagation timers: this bounds one HTTP round
+                // trip, not the wait for the record to become visible.
+                "dns_request_timeout" => {
+                    tls.dns_challenge
+                        .get_or_insert_default()
+                        .request_timeout_secs = Some(parse_required_duration(sub)?.div_ceil(1000));
+                }
                 // 🔄 A renewal window for this site's certificate. Caddy turns
                 // this into its own automation policy for the site's subjects
                 // (caddy v2.11.4, `caddyconfig/httpcaddyfile/tlsapp.go:146-149`
@@ -428,7 +449,7 @@ pub(super) fn is_tls_option(name: &str) -> bool {
 }
 
 /// 🧾 Every `tls { … }` option this crate implements.
-const SUPPORTED_TLS_OPTIONS: [&str; 16] = [
+const SUPPORTED_TLS_OPTIONS: [&str; 18] = [
     "cert",
     "key",
     "acme_email",
@@ -444,6 +465,8 @@ const SUPPORTED_TLS_OPTIONS: [&str; 16] = [
     "propagation_delay",
     "propagation_timeout",
     "dns_challenge_override_domain",
+    "dns_zone",
+    "dns_request_timeout",
     "renewal_window_ratio",
 ];
 
@@ -733,6 +756,39 @@ mod dns_challenge_tests {
         assert_eq!(challenge.ttl_secs, Some(310));
         assert_eq!(challenge.propagation_delay_secs, Some(30));
         assert_eq!(challenge.propagation_timeout_secs, Some(600));
+    }
+
+    /// 🏢 The zone and the request deadline are challenge settings, not
+    /// provider arguments: they apply to whichever provider the line names.
+    #[test]
+    fn a_zone_and_a_request_deadline_reach_the_challenge() {
+        let challenge = challenge_of(
+            r#"
+            app.example.test {
+                tls {
+                    dns alidns access-key-id access-key-secret
+                    dns_zone example.com
+                    dns_request_timeout 20s
+                }
+            }
+            "#,
+        );
+        assert_eq!(challenge.zone.as_deref(), Some("example.com"));
+        assert_eq!(challenge.request_timeout_secs, Some(20));
+
+        // 🚫 An empty zone is not "discover it"; it is a misspelling.
+        let empty = crate::compile(
+            r#"
+            app.example.test {
+                tls {
+                    dns alidns id secret
+                    dns_zone ""
+                }
+            }
+            "#,
+        )
+        .expect_err("an empty dns_zone must be refused");
+        assert!(empty.to_string().contains("dns_zone"), "{empty}");
     }
 
     /// 📡 The global `dns` provider and `tls_resolvers` fill in what a site

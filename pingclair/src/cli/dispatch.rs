@@ -194,11 +194,15 @@ const ADMIN_API_MODULES: [&str; 3] = [
 ///
 /// 🛡️ The runtime half is unmeasured here, deliberately: proving an ACME
 /// DNS-01 challenge needs a public zone and an API token, and neither was
-/// available. What is claimed is narrower and checked — the provider is
-/// implemented (`pingclair-tls/src/dns01/cloudflare.rs`), the adapter accepts
-/// `dns cloudflare <token>`, and any other provider name is refused by name at
-/// startup.
-const PLUGIN_MODULES: [&str; 1] = ["dns.providers.cloudflare"];
+/// available. What is claimed is narrower and checked — the providers are
+/// implemented (`pingclair-tls/src/dns01/cloudflare.rs`,
+/// `alidns.rs`, `dnspod.rs`), the adapter accepts `dns <provider> <args>`,
+/// and any other provider name is refused by name at startup.
+const PLUGIN_MODULES: [&str; 3] = [
+    "dns.providers.alidns",
+    "dns.providers.cloudflare",
+    "dns.providers.dnspod",
+];
 
 /// 🚩 Facts about this build that are not modules and have no Caddy module ID.
 ///
@@ -249,11 +253,21 @@ fn module_ids() -> Vec<String> {
 
 /// 🏷️ What kind of thing one printed name is, in Caddy's own vocabulary.
 ///
-/// `standard` means "a module a standard build of the server has", which is the
-/// only kind this build has: nothing here is a plugin.
+/// `standard` means "a module a standard build of the server has" and
+/// `non-standard` means it came from a plugin. This build has both kinds.
+///
+/// 🕵️‍♂️📦 The DNS providers are the plugin kind. Upstream registers none of them:
+/// every one arrives through `xcaddy` as a `caddy-dns/<vendor>` plugin, so
+/// `caddy list-modules --skip-standard` on a real build prints them and a
+/// standard-only build prints nothing for them. Reporting them as `standard`
+/// therefore hid exactly the modules a plugin-aware capability check looks for,
+/// and `dns.providers.cloudflare` disappeared from the answer to "can this build
+/// do DNS-01?" (#350).
 fn module_type(id: &str) -> &'static str {
     if id.starts_with("pingclair.") {
         "pingclair"
+    } else if id.starts_with("dns.providers.") {
+        "non-standard"
     } else {
         "standard"
     }
@@ -268,7 +282,7 @@ fn module_version() -> String {
 ///
 /// Every module compiled into this binary belongs to `"pingclair"`. Native
 /// capabilities that answer a third-party Caddy module (`rate_limit`, `layer4`,
-/// `dns cloudflare`) read their corresponding Caddy package path from
+/// `dns cloudflare`, `dns alidns`, `dns dnspod`) read their corresponding Caddy package path from
 /// [`pingclair_config::caddyfile::native_module_package`] for the separate
 /// `caddy_module` field so provenance and compatibility are never conflated.
 const MODULE_PACKAGE: &str = "pingclair";
@@ -279,7 +293,9 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
         "pingclair.layer4" => Some("layer4"),
+        "dns.providers.alidns" => Some("dns alidns"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
+        "dns.providers.dnspod" => Some("dns dnspod"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
         "pingclair.matchers.maxmind_geolocation" => Some("maxmind_geolocation"),
         _ => None,
@@ -534,8 +550,10 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             skip_standard,
         } => {
             let ids = module_ids();
-            // 🚫 Every module here is standard, so `--skip-standard` prints
-            // nothing — the same answer a plugin-free Caddy build gives.
+            // 🚫 `--skip-standard` drops the modules a standard build would
+            // have and keeps the plugin ones, which is what the flag means
+            // upstream: a DNS provider is a plugin there too, so hiding it
+            // turned a capability check into a false negative.
             let ids: Vec<String> = ids
                 .into_iter()
                 .filter(|id| !(skip_standard && module_type(id) == "standard"))
@@ -1305,6 +1323,30 @@ mod tests {
         }
     }
 
+    /// 🕵️‍♂️📦 `--skip-standard` keeps the DNS providers, because upstream they
+    /// arrive as plugins.
+    ///
+    /// 🤡 Reporting all three as `standard` made the flag drop them, so a
+    /// capability check asking "does this build do DNS-01 with Cloudflare?"
+    /// answered no about a build that ships three providers (#350).
+    #[test]
+    fn skip_standard_keeps_the_dns_providers() {
+        let kept: Vec<String> = module_ids()
+            .into_iter()
+            .filter(|id| module_type(id) != "standard")
+            .collect();
+        for name in PLUGIN_MODULES {
+            assert!(
+                kept.contains(&name.to_string()),
+                "`--skip-standard` hides `{name}`, which a plugin build lists"
+            );
+        }
+        assert!(
+            !kept.contains(&"http.handlers.static_response".to_string()),
+            "`--skip-standard` still has to drop the standard modules"
+        );
+    }
+
     /// 🚩 No name may be printed that Caddy could also print while meaning
     /// something else, and none may be printed twice.
     ///
@@ -1387,6 +1429,8 @@ mod tests {
         for id in module_ids() {
             let expected = if id.starts_with("pingclair.") {
                 "pingclair"
+            } else if id.starts_with("dns.providers.") {
+                "non-standard"
             } else {
                 "standard"
             };
@@ -1447,8 +1491,16 @@ mod tests {
             Some("github.com/mholt/caddy-l4")
         );
         assert_eq!(
+            super::caddy_module("dns.providers.alidns"),
+            Some("github.com/caddy-dns/alidns")
+        );
+        assert_eq!(
             super::caddy_module("dns.providers.cloudflare"),
             Some("github.com/caddy-dns/cloudflare")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.dnspod"),
+            Some("github.com/caddy-dns/dnspod")
         );
         assert_eq!(
             super::caddy_module("pingclair.ip_sources.cloudflare"),

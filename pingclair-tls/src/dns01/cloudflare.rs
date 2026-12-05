@@ -61,6 +61,13 @@ pub struct CloudflareProvider {
     records: RwLock<HashMap<String, (String, String)>>,
     /// ⏱️ How long one API round trip may take before it is abandoned.
     request_timeout: std::time::Duration,
+    /// 🏢 An explicit zone name from configuration, used instead of trying
+    /// every suffix of the challenge name.
+    ///
+    /// 📌 Cloudflare still addresses records by zone id, so this shortens the
+    /// search to one lookup; it does not replace it. `None` is the behaviour
+    /// this provider always had.
+    zone_override: Option<String>,
 }
 
 /// ⏱️ The per-request budget. Generous, because DNS APIs are occasionally slow
@@ -118,14 +125,31 @@ impl CloudflareProvider {
             zones: RwLock::new(HashMap::new()),
             records: RwLock::new(HashMap::new()),
             request_timeout: REQUEST_TIMEOUT,
+            zone_override: None,
         })
     }
 
-    /// ⏱️ Overrides the per-request deadline. Tests only — a mock that never
-    /// answers should not cost the suite the production budget.
-    #[cfg(test)]
-    fn set_request_timeout(&mut self, timeout: std::time::Duration) {
-        self.request_timeout = timeout;
+    /// ⏱️ Overrides the per-request deadline.
+    ///
+    /// 📌 Production uses the constant above; a test whose mock never answers
+    /// should not spend the production budget waiting to find that out.
+    pub fn with_request_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        if let Some(timeout) = timeout {
+            self.request_timeout = timeout;
+        }
+        self
+    }
+
+    /// 🏢 Writes into a named zone instead of discovering it.
+    ///
+    /// 📌 The name is lower-cased and stripped of a trailing dot here, because
+    /// the compare against an account zone is exact and a configuration file
+    /// is free to spell it either way.
+    pub fn with_zone(mut self, zone: Option<String>) -> Self {
+        if let Some(zone) = zone {
+            self.zone_override = Some(zone.trim().trim_end_matches('.').to_ascii_lowercase());
+        }
+        self
     }
 
     /// 📨 One authenticated JSON round trip, under a deadline.
@@ -240,37 +264,54 @@ impl CloudflareProvider {
     /// the name says which suffix is the zone — only the account knows. Longest
     /// first so a delegated sub-zone wins over its parent, which is the whole
     /// point of delegating it.
+    ///
+    /// 🏢 A configured zone shortens this to one lookup, and still goes through
+    /// the API: records are addressed by zone id, not by name.
     async fn zone_for(&self, fqdn: &str) -> Result<String, DnsError> {
         let name = fqdn.trim_end_matches('.');
+        if let Some(zone) = &self.zone_override {
+            return match self.zone_id(zone).await? {
+                Some(id) => Ok(id),
+                None => Err(DnsError::ZoneNotFound(zone.clone())),
+            };
+        }
+
         let labels: Vec<&str> = name.split('.').collect();
 
         // 🌐 A zone needs at least two labels; anything shorter cannot be one.
         for start in 0..labels.len().saturating_sub(1) {
             let candidate = labels[start..].join(".");
-            if let Some(id) = self.zones.read().get(&candidate) {
-                return Ok(id.clone());
-            }
-
-            let answer = self
-                .request(
-                    Method::GET,
-                    &format!("/zones?name={candidate}&status=active"),
-                    None,
-                )
-                .await?;
-            if let Some(id) = answer
-                .get("result")
-                .and_then(|result| result.as_array())
-                .and_then(|zones| zones.first())
-                .and_then(|zone| zone.get("id"))
-                .and_then(|id| id.as_str())
-            {
-                self.zones.write().insert(candidate, id.to_string());
-                return Ok(id.to_string());
+            if let Some(id) = self.zone_id(&candidate).await? {
+                return Ok(id);
             }
         }
 
         Err(DnsError::ZoneNotFound(name.to_string()))
+    }
+
+    /// 🗺️ The id of one zone, from the cache or the API.
+    async fn zone_id(&self, name: &str) -> Result<Option<String>, DnsError> {
+        if let Some(id) = self.zones.read().get(name) {
+            return Ok(Some(id.clone()));
+        }
+        let answer = self
+            .request(
+                Method::GET,
+                &format!("/zones?name={name}&status=active"),
+                None,
+            )
+            .await?;
+        let id = answer
+            .get("result")
+            .and_then(|result| result.as_array())
+            .and_then(|zones| zones.first())
+            .and_then(|zone| zone.get("id"))
+            .and_then(|id| id.as_str())
+            .map(str::to_string);
+        if let Some(id) = &id {
+            self.zones.write().insert(name.to_string(), id.clone());
+        }
+        Ok(id)
     }
 }
 
@@ -561,9 +602,9 @@ mod tests {
     #[tokio::test]
     async fn a_silent_api_is_given_up_on() {
         let base = mock_api(Mode::Silent).await;
-        let mut provider =
-            CloudflareProvider::with_api_base("test-token".to_string(), base).unwrap();
-        provider.set_request_timeout(Duration::from_millis(300));
+        let provider = CloudflareProvider::with_api_base("test-token".to_string(), base)
+            .unwrap()
+            .with_request_timeout(Some(Duration::from_millis(300)));
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
