@@ -9,7 +9,10 @@
 //! than at the first certificate order.
 
 use crate::compiler::{CompileError, CompileResult};
-use pingclair_core::config::{DnsChallengeConfig, DnsProviderConfig, SecretString};
+use pingclair_core::config::{
+    DnsChallengeConfig, DnsProviderConfig, SecretString, normalize_domain_host,
+    normalize_host_or_hostport,
+};
 use std::collections::BTreeMap;
 
 /// 📡 Built-in positional providers validated uniformly by credential count and
@@ -55,6 +58,9 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
     if provider.name.as_str() == "exec" {
         return validate_exec_provider(provider);
     }
+    if provider.name.as_str() == "rfc2136" {
+        return validate_rfc2136_provider(provider);
+    }
 
     let Some(spec) = POSITIONAL_PROVIDERS
         .iter()
@@ -63,7 +69,7 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
         let other = &provider.name;
         return Err(CompileError::InvalidServer {
             message: format!(
-                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns`, `dnspod` and `exec`"
+                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns`, `dnspod`, `rfc2136` and `exec`"
             ),
         });
     };
@@ -263,6 +269,137 @@ fn validate_exec_provider(provider: &DnsProviderConfig) -> CompileResult<()> {
     Ok(())
 }
 
+fn validate_rfc2136_provider(provider: &DnsProviderConfig) -> CompileResult<()> {
+    if !provider.arguments.is_empty() {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `rfc2136` takes named settings inside `{{ server …; key_name …; \
+                 key_alg …; key … }}` rather than positional arguments (got {})",
+                provider.arguments.len()
+            ),
+        });
+    }
+
+    for key in provider.settings.keys() {
+        if !matches!(
+            key.as_str(),
+            "server" | "key_name" | "key_alg" | "key" | "transport"
+        ) {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS provider `rfc2136` does not recognise setting `{key}`; supported \
+                     settings are `server`, `key_name`, `key_alg`, `key`, and `transport`"
+                ),
+            });
+        }
+    }
+
+    let server = required_rfc2136_setting(provider, "server")?;
+    let normalized_server =
+        normalize_host_or_hostport(server).map_err(|error| CompileError::InvalidServer {
+            message: format!("DNS provider `rfc2136` `server` is invalid: {error}"),
+        })?;
+    if has_zero_port(&normalized_server) {
+        return Err(CompileError::InvalidServer {
+            message: "DNS provider `rfc2136` `server` port cannot be 0".into(),
+        });
+    }
+
+    let key_name = required_rfc2136_setting(provider, "key_name")?;
+    normalize_domain_host(key_name).map_err(|error| CompileError::InvalidServer {
+        message: format!("DNS provider `rfc2136` `key_name` has {error}"),
+    })?;
+
+    let key_alg = required_rfc2136_setting(provider, "key_alg")?;
+    if !matches!(
+        key_alg
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
+        "hmac-sha256" | "hmac-sha384" | "hmac-sha512"
+    ) {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `rfc2136` `key_alg` `{key_alg}` is unsupported; use `hmac-sha256`, \
+                 `hmac-sha384`, or `hmac-sha512`"
+            ),
+        });
+    }
+
+    let key = required_rfc2136_setting(provider, "key")?;
+    if !is_valid_nonempty_base64(key.trim()) {
+        return Err(CompileError::InvalidServer {
+            message: "DNS provider `rfc2136` `key` must be valid non-empty Base64 key material"
+                .into(),
+        });
+    }
+
+    if let Some(transport) = provider.settings.get("transport") {
+        let lower = transport.expose().trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "udp" | "tcp") {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS provider `rfc2136` `transport` `{}` must be `udp` or `tcp`",
+                    transport.expose()
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn has_zero_port(authority: &str) -> bool {
+    if authority.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if let Some((_, rest)) = authority.strip_prefix('[').and_then(|s| s.split_once("]:")) {
+        return rest.parse::<u16>().is_ok_and(|port| port == 0);
+    }
+    authority
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .is_some_and(|port| port == 0)
+}
+
+fn required_rfc2136_setting<'a>(
+    provider: &'a DnsProviderConfig,
+    key: &str,
+) -> CompileResult<&'a str> {
+    let Some(secret) = provider.settings.get(key) else {
+        return Err(CompileError::InvalidServer {
+            message: format!("DNS provider `rfc2136` is missing required setting `{key}`"),
+        });
+    };
+    let value = secret.expose();
+    if value.trim().is_empty() {
+        return Err(CompileError::InvalidServer {
+            message: format!("DNS provider `rfc2136` setting `{key}` cannot be empty"),
+        });
+    }
+    Ok(value)
+}
+
+fn is_valid_nonempty_base64(input: &str) -> bool {
+    if input.is_empty() || input.len() % 4 == 1 {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    let pad = if bytes.ends_with(b"==") && input.len().is_multiple_of(4) {
+        2
+    } else if bytes.ends_with(b"=") && input.len().is_multiple_of(4) {
+        1
+    } else {
+        0
+    };
+    let data = &bytes[..bytes.len() - pad];
+    !data.is_empty()
+        && data
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
 fn validate_exec_program_path(label: &str, value: &str) -> CompileResult<()> {
     if value.trim().is_empty() {
         return Err(CompileError::InvalidServer {
@@ -430,5 +567,104 @@ mod tests {
             );
             assert!(adapt(source).is_ok());
         }
+    }
+
+    #[test]
+    fn dns_rfc2136_validates_settings_normalizes_idn_and_refuses_invalid_inputs() {
+        let compiled = compile(
+            "example.com {\n\
+                 tls {\n\
+                     dns rfc2136 {\n\
+                         server 例子.测试:5353\n\
+                         key_name tsig.例子.测试\n\
+                         key_alg hmac-sha256\n\
+                         key c2VjcmV0LWtleS1mb3ItdGVzdGluZw==\n\
+                         transport tcp\n\
+                     }\n\
+                 }\n\
+                 respond \"ok\"\n\
+             }\n",
+        )
+        .expect("valid rfc2136 config compiles");
+        let provider = compiled.servers[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .dns_challenge
+            .as_ref()
+            .unwrap()
+            .provider
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            provider.settings.get("server").unwrap().expose(),
+            "xn--fsqu00a.xn--0zwm56d:5353"
+        );
+        assert_eq!(
+            provider.settings.get("key_name").unwrap().expose(),
+            "tsig.xn--fsqu00a.xn--0zwm56d"
+        );
+
+        for (source, needle) in [
+            (
+                "example.com {\n    tls {\n        dns rfc2136 positional\n    }\n}\n",
+                "positional",
+            ),
+            (
+                "example.com {\n    tls {\n        dns rfc2136 {\n            server 127.0.0.1:53\n            key_name k.example\n            key_alg hmac-md5\n            key YQ==\n        }\n    }\n}\n",
+                "hmac-sha256",
+            ),
+            (
+                "example.com {\n    tls {\n        dns rfc2136 {\n            server 127.0.0.1:00\n            key_name k.example\n            key_alg hmac-sha256\n            key YQ==\n        }\n    }\n}\n",
+                "port cannot be 0",
+            ),
+            (
+                "example.com {\n    tls {\n        dns rfc2136 {\n            server 127.0.0.1:53\n            key_name k.example\n            key_alg hmac-sha256\n            key !!!not-base64!!!\n        }\n    }\n}\n",
+                "Base64",
+            ),
+            (
+                "example.com {\n    tls {\n        dns rfc2136 {\n            server 127.0.0.1:53\n            key_name k.example\n            key_alg hmac-sha256\n            key YQ==\n            transport quic\n        }\n    }\n}\n",
+                "udp` or `tcp",
+            ),
+        ] {
+            let err = compile(source).expect_err(&format!("must refuse: {source}"));
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
+            assert!(
+                !msg.contains("!!!not-base64!!!"),
+                "leaked invalid key: {msg}"
+            );
+        }
+        // 🛡️ Admin JSON `/load` normalization + validation enforces the same
+        // IDN host normalization and `:00` port refusal on `rfc2136`.
+        let mut json_cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "global": {
+                "dns": {
+                    "name": "rfc2136",
+                    "settings": {
+                        "server": "例子.测试:5353",
+                        "key_name": "tsig.例子.测试",
+                        "key_alg": "hmac-sha256",
+                        "key": "c2VjcmV0LWtleS1mb3ItdGVzdGluZw=="
+                    }
+                }
+            },
+            "servers": [{ "name": "example.com", "listen": [":443"], "tls": { "auto": true } }]
+        }))
+        .expect("parse rfc2136 json");
+        crate::domains::normalize(&mut json_cfg);
+        validate_config(&json_cfg).expect("normalized rfc2136 json validates");
+        assert_eq!(
+            json_cfg
+                .global
+                .dns
+                .as_ref()
+                .unwrap()
+                .settings
+                .get("server")
+                .unwrap()
+                .expose(),
+            "xn--fsqu00a.xn--0zwm56d:5353"
+        );
     }
 }

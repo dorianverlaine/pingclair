@@ -7924,7 +7924,7 @@ fn test_cli_surface_commands() {
         .output()
         .unwrap();
     let plugin_listing = String::from_utf8_lossy(&plugins.stdout);
-    for provider in ["alidns", "cloudflare", "dnspod"] {
+    for provider in ["alidns", "cloudflare", "dnspod", "rfc2136"] {
         assert!(
             plugin_listing.contains(&format!("dns.providers.{provider}")),
             "--skip-standard must keep `dns.providers.{provider}`: {plugin_listing}"

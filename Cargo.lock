@@ -1724,6 +1724,7 @@ version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
 dependencies = [
+ "bitflags 2.13.2",
  "data-encoding",
  "idna",
  "ipnet",
@@ -1732,7 +1733,9 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.3",
  "ring",
+ "rustls-pki-types",
  "thiserror 2.0.21",
+ "time",
  "tinyvec",
  "tracing",
  "url",
@@ -2960,6 +2963,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dirs",
+ "hickory-proto",
  "hickory-resolver",
  "http-body-util",
  "hyper",

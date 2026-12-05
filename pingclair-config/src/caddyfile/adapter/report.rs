@@ -553,6 +553,7 @@ fn dns_sub_option_key(provider: Option<&str>) -> Option<&'static str> {
         Some("alidns") => Some("dns alidns"),
         Some("cloudflare") => Some("dns cloudflare"),
         Some("dnspod") => Some("dns dnspod"),
+        Some("rfc2136") => Some("dns rfc2136"),
         Some("exec") => None,
         Some(_) => Some("dns <provider>"),
         None => None,

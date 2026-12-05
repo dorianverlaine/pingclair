@@ -619,6 +619,18 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
         },
     },
     PluginDiagnosticEntry {
+        name: "dns rfc2136",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/rfc2136",
+            status: ModuleStatus::Native {
+                directive: "dns rfc2136",
+                reason: "Pingclair implements RFC 2136 dynamic DNS-01 updates natively via `dns rfc2136 { server …; key_name …; key_alg …; key … }`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
         name: "format transform",
         scope: DirectiveScope::SubOption,
         support: Support::Plugin,
