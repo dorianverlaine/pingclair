@@ -9,9 +9,10 @@
 //! shape, in two families:
 //!
 //! - Every field the typed configuration holds as a `SecretString`: the admin
-//!   `api_key` and each DNS provider's `arguments`. A test below builds a
-//!   typed configuration with all of them set, and another counts the
-//!   `SecretString` fields so a new one cannot be added without being listed.
+//!   `api_key` and each DNS provider's `arguments`, `settings`, and `env` maps.
+//!   A test below builds a typed configuration with all of them set, and another
+//!   counts the `SecretString` fields so a new one cannot be added without being
+//!   listed.
 //! - Credentials an operator writes as ordinary strings: a header such as
 //!   `header_up Authorization …` or `X-API-Key`, a FastCGI `env` entry named
 //!   like a password, a basic-auth hash. These are recognised by the name
@@ -113,6 +114,9 @@ pub(crate) fn restore_placeholders(incoming: &Value, running: &Value) -> Value {
     restored
 }
 
+/// 🏷️ Map fields on a DNS provider object whose values can carry credentials.
+const DNS_PROVIDER_MAP_KEYS: [&str; 2] = ["settings", "env"];
+
 /// 🧭 Mirrors [`each_secret`], walking both documents together so every
 /// placeholder can be answered by the running value at the same position.
 fn restore_each_secret(node: &mut Value, running: &Value) {
@@ -123,15 +127,32 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
                     restore_strings(value, running.get(key));
                     continue;
                 }
-                if DNS_PROVIDER_KEYS.contains(&key.as_str())
-                    && let Some(arguments) = value.get_mut("arguments")
-                {
-                    restore_strings(
-                        arguments,
-                        running
-                            .get(key)
-                            .and_then(|provider| provider.get("arguments")),
-                    );
+                if DNS_PROVIDER_KEYS.contains(&key.as_str()) {
+                    let running_provider = running.get(key);
+                    let same_provider = value.get("name").is_some()
+                        && value.get("name") == running_provider.and_then(|p| p.get("name"));
+                    // 🔐 Only restore placeholders when keeping the same DNS
+                    // provider; switching `name` must not transplant secrets
+                    // across providers.
+                    if same_provider {
+                        if let Some(arguments) = value.get_mut("arguments") {
+                            restore_strings(
+                                arguments,
+                                running_provider.and_then(|provider| provider.get("arguments")),
+                            );
+                        }
+                        // 🔐 Restore placeholders in DNS provider `settings` and
+                        // `env` maps even when a key name omits `secret`/`token`.
+                        for map_key in DNS_PROVIDER_MAP_KEYS {
+                            if let Some(entry_map) = value.get_mut(map_key) {
+                                restore_map_strings(
+                                    entry_map,
+                                    running_provider.and_then(|provider| provider.get(map_key)),
+                                );
+                            }
+                        }
+                    }
+                    continue;
                 }
                 restore_each_secret(value, running.get(key).unwrap_or(&Value::Null));
             }
@@ -148,6 +169,20 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// 🔎 Replaces placeholders inside a JSON string map using `running`.
+fn restore_map_strings(value: &mut Value, running: Option<&Value>) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    let running_map = running.and_then(Value::as_object);
+    for (entry_key, entry_val) in map.iter_mut() {
+        restore_strings(
+            entry_val,
+            running_map.and_then(|existing| existing.get(entry_key)),
+        );
     }
 }
 
@@ -193,10 +228,18 @@ fn each_secret(node: &mut Value, visit: &mut impl FnMut(&mut Value)) {
                     each_string(value, visit);
                     continue;
                 }
-                if DNS_PROVIDER_KEYS.contains(&key.as_str())
-                    && let Some(arguments) = value.get_mut("arguments")
-                {
-                    each_string(arguments, visit);
+                if DNS_PROVIDER_KEYS.contains(&key.as_str()) {
+                    if let Some(arguments) = value.get_mut("arguments") {
+                        each_string(arguments, visit);
+                    }
+                    // 🔐 Mask every entry in DNS provider `settings` and `env`
+                    // maps unconditionally so vendor-specific variable names
+                    // cannot bypass credential heuristics.
+                    for map_key in DNS_PROVIDER_MAP_KEYS {
+                        if let Some(entry_map) = value.get_mut(map_key) {
+                            each_map_string(entry_map, visit);
+                        }
+                    }
                 }
                 each_secret(value, visit);
             }
@@ -207,6 +250,15 @@ fn each_secret(node: &mut Value, visit: &mut impl FnMut(&mut Value)) {
             }
         }
         _ => {}
+    }
+}
+
+/// 🧭 Calls `visit` on every non-empty string value in a JSON object map.
+fn each_map_string(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    if let Some(map) = value.as_object_mut() {
+        for entry_val in map.values_mut() {
+            each_string(entry_val, visit);
+        }
     }
 }
 
@@ -243,6 +295,8 @@ mod tests {
         let provider = || DnsProviderConfig {
             name: "cloudflare".into(),
             arguments: vec![SENTINEL.into(), SENTINEL.into()],
+            settings: std::collections::BTreeMap::from([("zone_hint".into(), SENTINEL.into())]),
+            env: std::collections::BTreeMap::from([("OVH_AK".into(), SENTINEL.into())]),
         };
         let mut config: PingclairConfig =
             serde_json::from_value(serde_json::json!({ "servers": [] })).unwrap();
@@ -263,7 +317,7 @@ mod tests {
         let document = serde_json::to_value(&config).unwrap();
         assert_eq!(
             document.to_string().matches(SENTINEL).count(),
-            7,
+            13,
             "the fixture really carries every secret"
         );
         let masked = redacted(&document);
@@ -288,7 +342,7 @@ mod tests {
         let types = include_str!("../../pingclair-core/src/config/types.rs");
         assert_eq!(
             types.matches("config::SecretString>").count(),
-            2,
+            4,
             "a SecretString field was added or removed; update redaction.rs"
         );
     }
@@ -335,10 +389,21 @@ mod tests {
     fn test_a_masked_export_round_trips_with_its_secrets() {
         let running = serde_json::json!({
             "admin": { "api_key": "real-admin-key" },
-            "global": { "dns": { "name": "cloudflare", "arguments": ["real-token"] } },
+            "global": {
+                "dns": {
+                    "name": "exec",
+                    "arguments": ["/usr/local/bin/hook"],
+                    "settings": { "cleanup": "/usr/local/bin/hook-clean" },
+                    "env": { "OVH_AK": "real-ovh-ak" }
+                }
+            },
             "servers": [{
                 "tls": { "dns_challenge": {
-                    "provider": { "name": "cloudflare", "arguments": ["site-token"] }
+                    "provider": {
+                        "name": "cloudflare",
+                        "arguments": ["site-token"],
+                        "settings": { "zone_hint": "example.com" }
+                    }
                 } }
             }],
             "headers_up": {
@@ -358,7 +423,11 @@ mod tests {
             (
                 restored["admin"]["api_key"].clone(),
                 restored["global"]["dns"]["arguments"].clone(),
+                restored["global"]["dns"]["settings"]["cleanup"].clone(),
+                restored["global"]["dns"]["env"]["OVH_AK"].clone(),
                 restored["servers"][0]["tls"]["dns_challenge"]["provider"]["arguments"].clone(),
+                restored["servers"][0]["tls"]["dns_challenge"]["provider"]["settings"]["zone_hint"]
+                    .clone(),
                 restored["headers_up"]["Authorization"].clone(),
                 restored["headers_up"]["X-Auth-Token"].clone(),
                 restored["headers_up"]["X-Plain"].clone(),
@@ -366,8 +435,11 @@ mod tests {
             ),
             (
                 serde_json::json!("real-admin-key"),
-                serde_json::json!(["real-token"]),
+                serde_json::json!(["/usr/local/bin/hook"]),
+                serde_json::json!("/usr/local/bin/hook-clean"),
+                serde_json::json!("real-ovh-ak"),
                 serde_json::json!(["site-token"]),
+                serde_json::json!("example.com"),
                 serde_json::json!("Bearer real"),
                 serde_json::json!(["first", "second"]),
                 serde_json::json!("kept"),
@@ -394,6 +466,35 @@ mod tests {
         assert!(
             carries_placeholder(&restored),
             "nothing to restore means the refusal stands: {restored}"
+        );
+    }
+
+    /// 🚫 Switching the DNS provider `name` refuses `[redacted]` placeholders
+    /// so a running secret cannot be transplanted across providers.
+    #[test]
+    fn switching_dns_provider_name_does_not_restore_placeholders() {
+        let running = serde_json::json!({
+            "global": {
+                "dns": {
+                    "name": "cloudflare",
+                    "arguments": ["cf-real-token"],
+                    "settings": { "api_token": "cf-real-token" }
+                }
+            }
+        });
+        let incoming = serde_json::json!({
+            "global": {
+                "dns": {
+                    "name": "hetzner",
+                    "arguments": ["[redacted]"],
+                    "settings": { "api_token": "[redacted]" }
+                }
+            }
+        });
+        let restored = restore_placeholders(&incoming, &running);
+        assert!(
+            carries_placeholder(&restored),
+            "switching provider name must leave placeholders un-restored: {restored}"
         );
     }
 }
