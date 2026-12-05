@@ -51,11 +51,18 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
             {
                 *default_sni = normalized;
             }
-            if let Some(challenge) = tls.dns_challenge.as_mut()
-                && let Some(override_domain) = challenge.challenge_override_domain.as_mut()
-                && let Ok(normalized) = normalize_domain_host(override_domain)
-            {
-                *override_domain = normalized;
+            if let Some(challenge) = tls.dns_challenge.as_mut() {
+                if let Some(override_domain) = challenge.challenge_override_domain.as_mut()
+                    && let Ok(normalized) = normalize_domain_host(override_domain)
+                {
+                    *override_domain = normalized;
+                }
+                if let Some(zone) = challenge.zone.as_mut()
+                    && !zone.trim().is_empty()
+                    && let Ok(normalized) = normalize_domain_host(zone)
+                {
+                    *zone = normalized;
+                }
             }
         }
 
@@ -363,15 +370,24 @@ pub(crate) fn validate(config: &PingclairConfig) -> CompileResult<()> {
                     message: format!("site `{site_label}` `default_sni` has {error}"),
                 });
             }
-            if let Some(challenge) = &tls.dns_challenge
-                && let Some(override_domain) = &challenge.challenge_override_domain
-                && let Err(error) = normalize_domain_host(override_domain)
-            {
-                return Err(CompileError::InvalidServer {
-                    message: format!(
-                        "site `{site_label}` `dns_challenge_override_domain` has {error}"
-                    ),
-                });
+            if let Some(challenge) = &tls.dns_challenge {
+                if let Some(override_domain) = &challenge.challenge_override_domain
+                    && let Err(error) = normalize_domain_host(override_domain)
+                {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "site `{site_label}` `dns_challenge_override_domain` has {error}"
+                        ),
+                    });
+                }
+                if let Some(zone) = &challenge.zone
+                    && !zone.trim().is_empty()
+                    && let Err(error) = normalize_domain_host(zone)
+                {
+                    return Err(CompileError::InvalidServer {
+                        message: format!("site `{site_label}` `dns_zone` has {error}"),
+                    });
+                }
             }
         }
 
@@ -604,6 +620,7 @@ mod tests {
             tls {
                 dns cloudflare dummy-token
                 dns_challenge_override_domain _acme-challenge.例子.测试
+                dns_zone 例子.测试
             }
             log {
                 hostnames 例子.测试 *.例え.テスト
@@ -638,6 +655,10 @@ mod tests {
                 .as_ref()
                 .and_then(|c| c.challenge_override_domain.as_deref()),
             Some("_acme-challenge.xn--fsqu00a.xn--0zwm56d")
+        );
+        assert_eq!(
+            tls.dns_challenge.as_ref().and_then(|c| c.zone.as_deref()),
+            Some("xn--fsqu00a.xn--0zwm56d")
         );
         assert_eq!(
             server.log.as_ref().unwrap().hostnames,
@@ -736,6 +757,7 @@ mod tests {
             "example.test {\n @h host 例子..测试\n respond @h \"ok\"\n}\n",
             "example.test {\n tls {\n internal\n default_sni *.例子.测试\n }\n respond \"ok\"\n}\n",
             "example.test {\n tls {\n dns cloudflare tok\n dns_challenge_override_domain 例子..测试\n }\n respond \"ok\"\n}\n",
+            "example.test {\n tls {\n dns cloudflare tok\n dns_zone 例子..测试\n }\n respond \"ok\"\n}\n",
             "example.test {\n log {\n hostnames 例子..测试\n }\n respond \"ok\"\n}\n",
             "example.test {\n reverse_proxy https://backend.test:8443 {\n transport http {\n tls_server_name *.例子.测试\n }\n }\n}\n",
         ] {

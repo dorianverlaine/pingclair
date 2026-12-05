@@ -489,10 +489,13 @@
   provider remembers the handle it created and returns it; the memory is per
   process, and a duplicate created across a restart is harmless for validation
   (RFC 8555 §8.4) and is removed by the handle that owns it.
-- 🔤 **Internationalised names are matched in A-label form only.** ACME sends
-  `xn--…` identifiers, so a configured zone or challenge name that is not
-  ASCII is refused with a message that names the reason instead of being
-  punycoded on one side only.
+- 🔤 **Internationalised names match in A-label form in `pingclair-tls`.** ACME
+  sends `xn--…` identifiers; configuration loading (`pingclair-config`)
+  normalizes valid Unicode U-labels in site names,
+  `dns_challenge_override_domain`, and `dns_zone` into lowercase ASCII A-labels
+  before handoff, while `pingclair-tls`'s `canonical_name` still requires ASCII
+  A-labels at the crate boundary so provider matching never compares
+  un-normalized strings.
 
 ---
 

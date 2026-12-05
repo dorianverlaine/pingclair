@@ -31,10 +31,18 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected layer4 package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains("dns.providers.alidns pingclair caddy_module=github.com/caddy-dns/alidns"),
+        "expected alidns DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains(
             "dns.providers.cloudflare pingclair caddy_module=github.com/caddy-dns/cloudflare"
         ),
         "expected cloudflare DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("dns.providers.dnspod pingclair caddy_module=github.com/caddy-dns/dnspod"),
+        "expected dnspod DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
         text.contains(
@@ -93,10 +101,12 @@ fn cli_list_modules_packages_reads_registry_packages() {
             "github.com/mholt/caddy-ratelimit",
         ),
         ("pingclair.layer4", "github.com/mholt/caddy-l4"),
+        ("dns.providers.alidns", "github.com/caddy-dns/alidns"),
         (
             "dns.providers.cloudflare",
             "github.com/caddy-dns/cloudflare",
         ),
+        ("dns.providers.dnspod", "github.com/caddy-dns/dnspod"),
         (
             "pingclair.ip_sources.cloudflare",
             "github.com/WeidiDeng/caddy-cloudflare-ip",

@@ -764,7 +764,7 @@ mod dns_challenge_tests {
     fn a_zone_and_a_request_deadline_reach_the_challenge() {
         let challenge = challenge_of(
             r#"
-            localhost {
+            app.example.test {
                 tls {
                     dns alidns access-key-id access-key-secret
                     dns_zone example.com
@@ -779,15 +779,16 @@ mod dns_challenge_tests {
         // 🚫 An empty zone is not "discover it"; it is a misspelling.
         let empty = crate::compile(
             r#"
-            localhost {
+            app.example.test {
                 tls {
                     dns alidns id secret
                     dns_zone ""
                 }
             }
             "#,
-        );
-        assert!(empty.is_err(), "{empty:?}");
+        )
+        .expect_err("an empty dns_zone must be refused");
+        assert!(empty.to_string().contains("dns_zone"), "{empty}");
     }
 
     /// 📡 The global `dns` provider and `tls_resolvers` fill in what a site

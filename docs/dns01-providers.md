@@ -313,9 +313,13 @@ again.
   not reuse it and will not delete it. Remove such a record by hand.
 - **A process restart inside DNSPod's index window can create a duplicate.**
   It expires at the next cleanup, and it does not affect validation.
-- **Internationalised names must be A-labels.** ACME sends `xn--…` names, and
-  the zone list is matched in the same form. A zone configured with a native
-  (non-ASCII) spelling is refused with a message that says so.
+- **Internationalised names normalize at load time and match in A-label form.**
+  ACME sends `xn--…` names, and each provider extracts the account's A-label
+  (`PunyCode`/`Punycode`) field alongside ASCII `DomainName`/`Name`. Valid
+  Unicode domain spellings in site addresses, `dns_challenge_override_domain`,
+  and `dns_zone` normalize to lowercase ASCII A-labels during config loading;
+  direct non-ASCII strings passed straight to the `pingclair-tls` Rust API
+  without prior normalization are still refused with an A-label error.
 - **The TTL floor is 600s**. Both providers publish 600 when a smaller value is
   configured, which is the free-tier minimum on both clouds, and log the value
   they used.

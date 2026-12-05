@@ -282,7 +282,7 @@ fn module_version() -> String {
 ///
 /// Every module compiled into this binary belongs to `"pingclair"`. Native
 /// capabilities that answer a third-party Caddy module (`rate_limit`, `layer4`,
-/// `dns cloudflare`) read their corresponding Caddy package path from
+/// `dns cloudflare`, `dns alidns`, `dns dnspod`) read their corresponding Caddy package path from
 /// [`pingclair_config::caddyfile::native_module_package`] for the separate
 /// `caddy_module` field so provenance and compatibility are never conflated.
 const MODULE_PACKAGE: &str = "pingclair";
@@ -293,7 +293,9 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
         "pingclair.layer4" => Some("layer4"),
+        "dns.providers.alidns" => Some("dns alidns"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
+        "dns.providers.dnspod" => Some("dns dnspod"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
         "pingclair.matchers.maxmind_geolocation" => Some("maxmind_geolocation"),
         _ => None,
@@ -1489,8 +1491,16 @@ mod tests {
             Some("github.com/mholt/caddy-l4")
         );
         assert_eq!(
+            super::caddy_module("dns.providers.alidns"),
+            Some("github.com/caddy-dns/alidns")
+        );
+        assert_eq!(
             super::caddy_module("dns.providers.cloudflare"),
             Some("github.com/caddy-dns/cloudflare")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.dnspod"),
+            Some("github.com/caddy-dns/dnspod")
         );
         assert_eq!(
             super::caddy_module("pingclair.ip_sources.cloudflare"),
