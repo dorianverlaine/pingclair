@@ -32,6 +32,8 @@ when a smaller one is configured, because that is the free-tier minimum on both
 clouds, and log the value they used. The full guide, including the smallest RAM
 and CAM policies that work, is in `docs/dns01-providers.md`.
 
+🤝 Thanks to @gclm for contributing both providers.
+
 ### 🌍 Native `geoip2` database configuration and `geoip2_vars` `{geoip2.*}` placeholders
 
 Added native support for the `zhangjiayin/caddy-geoip2` configuration surface:
