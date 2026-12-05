@@ -17,7 +17,7 @@ and the renewal daemon are the ones Pingclair already runs.
 
 ## 🧭 Configuration surface
 
-Every provider shares the same four settings. They belong to the challenge
+Every provider shares the same seven settings. They belong to the challenge
 rather than to one vendor, so they are spelled the same way on all three
 providers (Cloudflare included).
 
@@ -38,11 +38,13 @@ the Admin `/load` endpoint, and at startup — rather than at the first
 certificate order, minutes into a process that has already restarted. A blank
 `dns_zone` and a zero `dns_request_timeout` are refused at the same point.
 
-The provider can be named once globally and reused by every automatic site:
+The provider can be named once globally alongside `acme_dns` and reused by
+every automatic site:
 
 ```pingclair
 {
     dns alidns AKIDEXAMPLE your-access-key-secret
+    acme_dns
     tls_resolvers 1.1.1.1 8.8.8.8
 }
 
@@ -267,7 +269,7 @@ seconds. Two behaviours follow, and both are handled:
 - The provider remembers the record it created, so a redeployed challenge
   returns the same handle instead of creating a duplicate while the index
   catches up. That memory is per process: a restart inside the window can
-  create a second record, which is harmless for validation (RFC 8555 `8.4
+  create a second record, which is harmless for validation (RFC 8555 §8.4
   accepts any matching TXT value) and is removed by the handle that owns it.
 - Propagation is checked by `resolvers` and `propagation_timeout`, not by the
   create call. An empty `resolvers` list means the flat `propagation_delay` is

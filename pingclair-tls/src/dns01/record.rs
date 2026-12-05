@@ -51,8 +51,11 @@ pub(super) fn canonical_name(name: &str) -> Result<String, DnsError> {
 /// `example.com`: the suffix must start one label to the right of a dot.
 /// A single label is skipped because a top-level domain is never a hosted zone.
 pub(super) fn candidate_zones(name: &str) -> Vec<&str> {
-    name.match_indices('.')
-        .map(|(index, _)| &name[index + 1..])
+    // 🏠 Start with `name` itself so a challenge written straight at a
+    // delegated zone apex (for example `dns_challenge_override_domain`) can
+    // still discover that zone and write `@`.
+    std::iter::once(name)
+        .chain(name.match_indices('.').map(|(index, _)| &name[index + 1..]))
         .filter(|candidate| candidate.contains('.'))
         .collect()
 }
@@ -133,19 +136,34 @@ mod tests {
     fn candidate_zones_split_on_labels_not_characters() {
         assert_eq!(
             candidate_zones("_acme-challenge.api.example.co.uk"),
-            vec!["api.example.co.uk", "example.co.uk", "co.uk"]
+            vec![
+                "_acme-challenge.api.example.co.uk",
+                "api.example.co.uk",
+                "example.co.uk",
+                "co.uk",
+            ]
         );
     }
 
     #[test]
     fn the_longest_zone_wins_on_a_label_boundary() {
-        let zones: HashSet<String> = ["example.com", "api.example.com", "co.uk"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let zones: HashSet<String> = [
+            "example.com",
+            "api.example.com",
+            "example.net",
+            "acme.example.net",
+            "co.uk",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         assert_eq!(
             longest_zone_for("_acme-challenge.api.example.com", &zones).as_deref(),
             Some("api.example.com")
+        );
+        assert_eq!(
+            longest_zone_for("acme.example.net", &zones).as_deref(),
+            Some("acme.example.net")
         );
         assert_eq!(
             longest_zone_for("_acme-challenge.example.com", &zones).as_deref(),

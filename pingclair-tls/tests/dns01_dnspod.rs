@@ -29,7 +29,7 @@ struct MockRecord {
 /// 🎛️ What the mock does with the next request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behavior {
-    /// ✅ Answers normally from the record table.
+    /// 📡 Answers normally from the record table.
     Normal,
     /// 🚨 Answers every request with a throttling error.
     Throttle,

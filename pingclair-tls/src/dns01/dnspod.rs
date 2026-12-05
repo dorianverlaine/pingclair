@@ -335,7 +335,7 @@ impl DnspodProvider {
         let mut records = Vec::new();
         let mut offset = 0u64;
         for _ in 0..MAX_PAGES {
-            let body = self
+            let body = match self
                 .call(
                     "DescribeRecordList",
                     json!({
@@ -351,7 +351,12 @@ impl DnspodProvider {
                         "ErrorOnEmpty": "no",
                     }),
                 )
-                .await?;
+                .await
+            {
+                Ok(body) => body,
+                Err(DnsError::NotFound(_)) => return Ok(records),
+                Err(other) => return Err(other),
+            };
             let listed = body
                 .pointer("/Response/RecordList")
                 .and_then(Value::as_array);
@@ -514,7 +519,7 @@ impl DnsProvider for DnspodProvider {
             // remark confirms the record is ours; the value confirms it is
             // this challenge's. A record someone else created with the same
             // TXT value fails the remark test and is never adopted.
-            record.name == rr
+            record.name.eq_ignore_ascii_case(&rr)
                 && record.remark.as_deref() == Some(owner.as_str())
                 && content_matches(&record.value, value)
         });
