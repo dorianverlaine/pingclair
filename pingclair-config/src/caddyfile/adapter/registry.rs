@@ -631,6 +631,18 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
         },
     },
     PluginDiagnosticEntry {
+        name: "dns route53",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/route53",
+            status: ModuleStatus::Native {
+                directive: "dns route53",
+                reason: "Pingclair implements Amazon Route 53 DNS-01 natively via `dns route53 <access-key-id> <secret-access-key>` or block settings.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
         name: "format transform",
         scope: DirectiveScope::SubOption,
         support: Support::Plugin,

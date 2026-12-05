@@ -554,6 +554,7 @@ fn dns_sub_option_key(provider: Option<&str>) -> Option<&'static str> {
         Some("cloudflare") => Some("dns cloudflare"),
         Some("dnspod") => Some("dns dnspod"),
         Some("rfc2136") => Some("dns rfc2136"),
+        Some("route53") => Some("dns route53"),
         Some("exec") => None,
         Some(_) => Some("dns <provider>"),
         None => None,
@@ -727,7 +728,7 @@ example.com {
         let source = r#"
 {
     storage s3 certs
-    dns route53 token
+    dns ovh token
     servers :443 {
         trusted_proxies cloudflare
     }

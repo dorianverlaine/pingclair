@@ -49,6 +49,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected rfc2136 DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains("dns.providers.route53 pingclair caddy_module=github.com/caddy-dns/route53"),
+        "expected route53 DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains(
             "pingclair.ip_sources.cloudflare pingclair caddy_module=github.com/WeidiDeng/caddy-cloudflare-ip"
         ),
@@ -112,6 +116,7 @@ fn cli_list_modules_packages_reads_registry_packages() {
         ),
         ("dns.providers.dnspod", "github.com/caddy-dns/dnspod"),
         ("dns.providers.rfc2136", "github.com/caddy-dns/rfc2136"),
+        ("dns.providers.route53", "github.com/caddy-dns/route53"),
         (
             "pingclair.ip_sources.cloudflare",
             "github.com/WeidiDeng/caddy-cloudflare-ip",

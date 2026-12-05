@@ -61,6 +61,9 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
     if provider.name.as_str() == "rfc2136" {
         return validate_rfc2136_provider(provider);
     }
+    if provider.name.as_str() == "route53" {
+        return validate_route53_provider(provider);
+    }
 
     let Some(spec) = POSITIONAL_PROVIDERS
         .iter()
@@ -69,7 +72,7 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
         let other = &provider.name;
         return Err(CompileError::InvalidServer {
             message: format!(
-                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns`, `dnspod`, `rfc2136` and `exec`"
+                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns`, `dnspod`, `route53`, `rfc2136` and `exec`"
             ),
         });
     };
@@ -343,6 +346,123 @@ fn validate_rfc2136_provider(provider: &DnsProviderConfig) -> CompileResult<()> 
                     "DNS provider `rfc2136` `transport` `{}` must be `udp` or `tcp`",
                     transport.expose()
                 ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_route53_provider(provider: &DnsProviderConfig) -> CompileResult<()> {
+    if provider.settings.is_empty() {
+        validate_positional_credentials(
+            "route53",
+            "the AWS AccessKey ID and Secret Access Key",
+            2,
+            &provider.arguments,
+        )?;
+        for (idx, label) in ["access_key_id", "secret_access_key"].iter().enumerate() {
+            if provider.arguments[idx]
+                .expose()
+                .chars()
+                .any(char::is_control)
+            {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "DNS provider `route53` `{label}` cannot contain control or newline \
+                         characters"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    if !provider.arguments.is_empty() {
+        return Err(CompileError::InvalidServer {
+            message: "DNS provider `route53` cannot mix positional arguments with block \
+                      settings; pass either the AWS AccessKey ID and Secret Access Key \
+                      positionally or inside `{ ... }`"
+                .into(),
+        });
+    }
+
+    for key in provider.settings.keys() {
+        if !matches!(
+            key.as_str(),
+            "access_key_id" | "secret_access_key" | "region" | "session_token" | "hosted_zone_id"
+        ) {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS provider `route53` does not recognise setting `{key}`; supported \
+                     settings are `access_key_id`, `secret_access_key`, `region`, \
+                     `session_token`, and `hosted_zone_id`"
+                ),
+            });
+        }
+    }
+
+    for key in ["access_key_id", "secret_access_key"] {
+        let Some(value) = provider.settings.get(key) else {
+            return Err(CompileError::InvalidServer {
+                message: format!("DNS provider `route53` is missing required setting `{key}`"),
+            });
+        };
+        let raw = value.expose();
+        if raw.trim().is_empty() {
+            return Err(CompileError::InvalidServer {
+                message: format!("DNS provider `route53` setting `{key}` cannot be blank"),
+            });
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS provider `route53` setting `{key}` cannot contain control or newline \
+                     characters"
+                ),
+            });
+        }
+    }
+
+    if let Some(token) = provider.settings.get("session_token") {
+        let raw = token.expose();
+        if raw.trim().is_empty() {
+            return Err(CompileError::InvalidServer {
+                message: "DNS provider `route53` setting `session_token` cannot be blank".into(),
+            });
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(CompileError::InvalidServer {
+                message: "DNS provider `route53` setting `session_token` cannot contain control \
+                          or newline characters"
+                    .into(),
+            });
+        }
+    }
+
+    if let Some(region) = provider.settings.get("region") {
+        let trimmed = region.expose().trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(CompileError::InvalidServer {
+                message: "DNS provider `route53` `region` must contain only ASCII letters, \
+                          digits, and hyphens"
+                    .into(),
+            });
+        }
+    }
+
+    if let Some(zone_id) = provider.settings.get("hosted_zone_id") {
+        let trimmed = zone_id.expose().trim();
+        let id = trimmed.strip_prefix("/hostedzone/").unwrap_or(trimmed);
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(CompileError::InvalidServer {
+                message: "DNS provider `route53` `hosted_zone_id` must be ASCII alphanumeric \
+                          (for example `Z123456ABCDEF`)"
+                    .into(),
             });
         }
     }
@@ -666,5 +786,90 @@ mod tests {
                 .expose(),
             "xn--fsqu00a.xn--0zwm56d:5353"
         );
+    }
+
+    #[test]
+    fn dns_route53_validates_positional_and_block_forms_across_scopes() {
+        for source in [
+            "example.com {\n    tls {\n        dns route53 AKIAIOSFODNN7EXAMPLE secret-key-value\n    }\n    respond \"ok\"\n}\n",
+            "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIAIOSFODNN7EXAMPLE\n            secret_access_key secret-key-value\n            region us-west-2\n            session_token sts-token-value\n            hosted_zone_id /hostedzone/Z123456ABCDEF\n        }\n    }\n    respond \"ok\"\n}\n",
+            "{\n    dns route53 {\n        access_key_id AKIAIOSFODNN7EXAMPLE\n        secret_access_key secret-key-value\n    }\n    acme_dns\n}\nexample.com {\n    respond \"ok\"\n}\n",
+            "{\n    acme_dns route53 AKIAIOSFODNN7EXAMPLE secret-key-value\n}\nexample.com {\n    respond \"ok\"\n}\n",
+        ] {
+            let compiled = compile(source).unwrap_or_else(|e| panic!("failed `{source}`: {e}"));
+            let serialized = serde_json::to_string(&compiled).expect("serialize");
+            assert!(serialized.contains("route53"), "{serialized}");
+
+            let report = report_source(source, None).expect("report succeeds");
+            assert_eq!(report.findings.len(), 1, "{source}");
+            assert_eq!(report.native_count(), 1, "{source}");
+            assert_eq!(report.blocking_count(), 0, "{source}");
+            assert!(
+                report.render().contains("github.com/caddy-dns/route53"),
+                "{}",
+                report.render()
+            );
+        }
+
+        for (source, needle) in [
+            (
+                "example.com {\n    tls {\n        dns route53 only-one-arg\n    }\n}\n",
+                "is missing a credential",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 AKIA123 SECRET456 {\n            region us-east-1\n        }\n    }\n}\n",
+                "cannot mix positional arguments",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIA123\n            secret_access_key SECRET456\n            bogus nope\n        }\n    }\n}\n",
+                "does not recognise setting `bogus`",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIA123\n            secret_access_key SECRET456\n            session_token \"   \"\n        }\n    }\n}\n",
+                "session_token` cannot be blank",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIA123\n            secret_access_key SECRET456\n            hosted_zone_id ../bad\n        }\n    }\n}\n",
+                "hosted_zone_id` must be ASCII alphanumeric",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIA123\n            secret_access_key SECRET456\n            hosted_zone_id /hostedzone//hostedzone/Z123\n        }\n    }\n}\n",
+                "hosted_zone_id` must be ASCII alphanumeric",
+            ),
+            (
+                "example.com {\n    tls {\n        dns route53 {\n            access_key_id AKIA123\n            secret_access_key SECRET456\n            region us/evil\n        }\n    }\n}\n",
+                "region` must contain only ASCII letters",
+            ),
+        ] {
+            let err = compile(source).expect_err(&format!("must fail: {source}"));
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "expected `{needle}` in `{msg}`");
+            assert!(!msg.contains("SECRET456"), "secret leaked: {msg}");
+        }
+
+        // 🛡️ Admin JSON `/load` must refuse `[redacted]` placeholders in `route53`
+        // credentials and optional block secrets before startup.
+        let masked_json: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{
+                "name": "example.com",
+                "listen": [":443"],
+                "tls": {
+                    "auto": true,
+                    "dns_challenge": {
+                        "provider": {
+                            "name": "route53",
+                            "settings": {
+                                "access_key_id": "AKIA123",
+                                "secret_access_key": "REAL_SECRET",
+                                "session_token": "[redacted]"
+                            }
+                        }
+                    }
+                }
+            }]
+        }))
+        .expect("parse json");
+        let err = validate_config(&masked_json).expect_err("masked session_token must fail");
+        assert!(err.to_string().contains("[redacted]"), "{err}");
     }
 }

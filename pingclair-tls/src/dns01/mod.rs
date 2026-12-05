@@ -28,6 +28,7 @@ pub mod cloudflare;
 pub mod dnspod;
 pub mod exec;
 pub mod rfc2136;
+pub mod route53;
 
 mod clock;
 mod credentials;

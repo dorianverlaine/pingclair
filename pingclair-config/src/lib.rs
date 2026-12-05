@@ -636,8 +636,8 @@ mod tests {
     #[test]
     fn unimplemented_provisioning_fails_validation_not_adaptation() {
         for source in [
-            // 📡 One DNS provider is implemented.
-            "example.com {\n\ttls {\n\t\tauto\n\t\tdns route53 token\n\t}\n}",
+            // 📡 Unimplemented DNS providers fail validation until added or delegated to `dns exec`.
+            "example.com {\n\ttls {\n\t\tauto\n\t\tdns ovh token\n\t}\n}",
             // 📊 And there is no OTLP exporter behind the switch.
             "{\n\tmetrics {\n\t\totlp\n\t}\n}\nexample.com {\n\trespond \"ok\"\n}",
         ] {
