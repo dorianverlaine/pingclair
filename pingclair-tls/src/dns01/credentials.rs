@@ -35,6 +35,17 @@ impl Credential {
         Ok(Self(value))
     }
 
+    /// 🔐 Stores an explicit environment variable value that may be empty, while
+    /// still refusing NUL bytes that cannot cross `execve`.
+    pub(super) fn allow_empty(value: String, name: &str) -> Result<Self, DnsError> {
+        if value.contains('\0') {
+            return Err(DnsError::Config(format!(
+                "the credential `{name}` cannot contain a NUL byte"
+            )));
+        }
+        Ok(Self(value))
+    }
+
     /// 🔓 The value itself, for the code that has to sign with it.
     ///
     /// 🔎 Named for grepping: every place a credential leaves this process is a

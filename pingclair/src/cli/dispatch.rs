@@ -221,6 +221,9 @@ const NATIVE_PLUGIN_CAPABILITIES: [&str; 4] = [
     "pingclair.matchers.maxmind_geolocation",
 ];
 
+/// 🛠️ Native Pingclair capabilities with no Caddy plugin counterpart.
+const PINGCLAIR_EXTRA_MODULES: [&str; 1] = ["pingclair.dns.providers.exec"];
+
 /// 🧩 Every name `list-modules` prints, in the sorted order it prints them.
 ///
 /// Built rather than written out so the three sources cannot disagree with each
@@ -245,6 +248,7 @@ fn module_ids() -> Vec<String> {
                 .iter()
                 .map(|name| format!("pingclair.features.{name}")),
         )
+        .chain(PINGCLAIR_EXTRA_MODULES.iter().map(|name| name.to_string()))
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -1444,6 +1448,12 @@ mod tests {
                 .iter()
                 .all(|name| ids.contains(&format!("pingclair.features.{name}"))),
             "the feature tags are missing from the listing"
+        );
+        assert!(
+            super::PINGCLAIR_EXTRA_MODULES
+                .iter()
+                .all(|name| ids.contains(&name.to_string())),
+            "the native Pingclair extra modules are missing from the listing"
         );
         assert!(
             NON_HANDLER_MODULES

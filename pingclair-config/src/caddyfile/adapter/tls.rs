@@ -37,6 +37,71 @@ pub(super) fn parse_default_sni(d: &Directive) -> Result<String, AdapterError> {
 /// this mirrors the bound matchers already carry for the same reason.
 const MAX_TRUST_POOL_DEPTH: usize = 8;
 
+/// 📡 Reads `dns <provider> [args…] [ { <setting> <value>; env <K> <V> } ]`
+/// across `tls { dns … }`, global `{ dns … }`, and global `{ acme_dns … }`.
+pub(super) fn parse_dns_provider(
+    d: &Directive,
+    context: &str,
+) -> Result<DnsProviderConfig, AdapterError> {
+    let name = d
+        .args
+        .first()
+        .ok_or_else(|| AdapterError::ArgumentCount(context.into(), 1, 0))?;
+    let arguments = d.args[1..].iter().map(|arg| arg.as_str().into()).collect();
+    let mut settings = std::collections::BTreeMap::new();
+    let mut env = std::collections::BTreeMap::new();
+
+    if let Some(block) = &d.block {
+        for sub in &block.directives {
+            if sub.block.is_some() {
+                return Err(AdapterError::BlockNotAllowed(format!(
+                    "{context} {}",
+                    sub.name
+                )));
+            }
+            if sub.name == "env" {
+                let [key, value] = sub.args.as_slice() else {
+                    return Err(AdapterError::ArgumentCount(
+                        format!("{context} env"),
+                        2,
+                        sub.args.len(),
+                    ));
+                };
+                if env.insert(key.clone(), value.as_str().into()).is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        format!("{context} env"),
+                        format!("duplicate environment variable `{key}`"),
+                    ));
+                }
+                continue;
+            }
+            let [value] = sub.args.as_slice() else {
+                return Err(AdapterError::ArgumentCount(
+                    format!("{context} {}", sub.name),
+                    1,
+                    sub.args.len(),
+                ));
+            };
+            if settings
+                .insert(sub.name.clone(), value.as_str().into())
+                .is_some()
+            {
+                return Err(AdapterError::InvalidArgument(
+                    format!("{context} {}", sub.name),
+                    format!("duplicate setting `{}`", sub.name),
+                ));
+            }
+        }
+    }
+
+    Ok(DnsProviderConfig {
+        name: name.clone(),
+        arguments,
+        settings,
+        env,
+    })
+}
+
 /// 🪪 Reads `client_auth { … }` into a typed configuration.
 ///
 /// ⚠️ Parsing it is not enforcing it. Nothing in the acceptor checks a client
@@ -303,17 +368,8 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
                 // setting an independent field that could be written without
                 // the challenge ever being switched on.
                 "dns" => {
-                    let name = sub
-                        .args
-                        .first()
-                        .ok_or_else(|| AdapterError::ArgumentCount("tls dns".into(), 1, 0))?;
-                    tls.dns_challenge.get_or_insert_default().provider = Some(DnsProviderConfig {
-                        name: name.clone(),
-                        arguments: sub.args[1..]
-                            .iter()
-                            .map(|arg| arg.as_str().into())
-                            .collect(),
-                    });
+                    tls.dns_challenge.get_or_insert_default().provider =
+                        Some(parse_dns_provider(sub, "tls dns")?);
                 }
                 "resolvers" => {
                     if sub.args.is_empty() {

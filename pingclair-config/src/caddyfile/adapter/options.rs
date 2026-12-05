@@ -8,7 +8,6 @@ use super::args::{
 use super::logs::adapt_log_block;
 use crate::caddyfile::parser::ast::*;
 use crate::caddyfile::parser::caddy_ast::{Block, Directive};
-use pingclair_core::config::DnsProviderConfig;
 
 // MARK: - Global Block
 
@@ -402,17 +401,7 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                     global.skip_install_trust = true;
                 }
                 "dns" => {
-                    let name = sub
-                        .args
-                        .first()
-                        .ok_or_else(|| AdapterError::ArgumentCount("dns".into(), 1, 0))?;
-                    global.dns = Some(DnsProviderConfig {
-                        name: name.clone(),
-                        arguments: sub.args[1..]
-                            .iter()
-                            .map(|arg| arg.as_str().into())
-                            .collect(),
-                    });
+                    global.dns = Some(super::tls::parse_dns_provider(&sub, "dns")?);
                 }
                 // 📡 `acme_dns [<provider> [args…]]` moves automatic issuance
                 // onto DNS-01 for every site that has not said otherwise. The
@@ -422,15 +411,11 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                 // answers, and only the second one is an error when no `dns`
                 // option exists.
                 "acme_dns" => {
-                    global.acme_dns = Some(sub.args.first().map(|name| {
-                        DnsProviderConfig {
-                            name: name.clone(),
-                            arguments: sub.args[1..]
-                                .iter()
-                                .map(|arg| arg.as_str().into())
-                                .collect(),
-                        }
-                    }));
+                    global.acme_dns = Some(if sub.args.is_empty() && sub.block.is_none() {
+                        None
+                    } else {
+                        Some(super::tls::parse_dns_provider(&sub, "acme_dns")?)
+                    });
                 }
                 // 🔎 `tls_resolvers <ip…>` — which resolvers a propagation
                 // check asks. Not the system resolvers on purpose: a recursive

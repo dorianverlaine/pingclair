@@ -466,14 +466,9 @@ fn walk_global_block(directives: &[Directive], collector: &mut FindingCollector)
                 _ => {}
             },
             "dns" | "acme_dns" => {
-                let key = match sub.args.first().map(String::as_str) {
-                    Some("alidns") => Some("dns alidns"),
-                    Some("cloudflare") => Some("dns cloudflare"),
-                    Some("dnspod") => Some("dns dnspod"),
-                    Some(_) => Some("dns <provider>"),
-                    None => None,
-                };
-                if let Some(entry) = key.and_then(registry::sub_option) {
+                if let Some(entry) = dns_sub_option_key(sub.args.first().map(String::as_str))
+                    .and_then(registry::sub_option)
+                {
                     collector.record(*entry);
                 }
             }
@@ -530,17 +525,12 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
             "tls" => {
                 if let Some(block) = &sub.block {
                     for inner in &block.directives {
-                        if inner.name == "dns" {
-                            let key = match inner.args.first().map(String::as_str) {
-                                Some("alidns") => Some("dns alidns"),
-                                Some("cloudflare") => Some("dns cloudflare"),
-                                Some("dnspod") => Some("dns dnspod"),
-                                Some(_) => Some("dns <provider>"),
-                                None => None,
-                            };
-                            if let Some(entry) = key.and_then(registry::sub_option) {
-                                collector.record(*entry);
-                            }
+                        if inner.name == "dns"
+                            && let Some(entry) =
+                                dns_sub_option_key(inner.args.first().map(String::as_str))
+                                    .and_then(registry::sub_option)
+                        {
+                            collector.record(*entry);
                         }
                     }
                 }
@@ -552,6 +542,20 @@ fn walk_site_block(directives: &[Directive], collector: &mut FindingCollector) {
             }
             _ => {}
         }
+    }
+}
+
+/// 📡 Maps a configured DNS provider name onto its third-party Caddy registry
+/// diagnostic key, returning `None` for Pingclair-native drivers with no Caddy
+/// plugin counterpart (such as `dns exec`).
+fn dns_sub_option_key(provider: Option<&str>) -> Option<&'static str> {
+    match provider {
+        Some("alidns") => Some("dns alidns"),
+        Some("cloudflare") => Some("dns cloudflare"),
+        Some("dnspod") => Some("dns dnspod"),
+        Some("exec") => None,
+        Some(_) => Some("dns <provider>"),
+        None => None,
     }
 }
 

@@ -1178,6 +1178,19 @@ pub struct DnsProviderConfig {
     /// treated as one. Guessing would mean guessing wrong for the next provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<crate::config::SecretString>,
+
+    /// ⚙️ Named key-value settings inside a block-form DNS provider, such as
+    /// `dns rfc2136 { server …; key_name …; key … }` or `dns exec { cleanup … }`.
+    ///
+    /// 🙈 Masked by default because several providers keep tokens or TSIG
+    /// secrets in named keys rather than positional arguments.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, crate::config::SecretString>,
+
+    /// 🔐 Environment variables passed to external hook drivers such as
+    /// `dns exec`, redacted so arbitrary provider credential names never leak.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, crate::config::SecretString>,
 }
 
 /// 📡 The DNS-01 challenge settings for one site, or for the whole server.
@@ -4765,6 +4778,8 @@ mod tests {
                 provider: Some(DnsProviderConfig {
                     name: "cloudflare".into(),
                     arguments: vec!["{env.CF_API_TOKEN}".into()],
+                    settings: BTreeMap::from([("region".into(), "us-east-1".into())]),
+                    env: BTreeMap::from([("HOOK_TOKEN".into(), "secret".into())]),
                 }),
                 resolvers: vec!["1.1.1.1".into()],
                 ttl_secs: Some(60),
