@@ -37,7 +37,7 @@ use parking_lot::RwLock;
 use serde_json::Value;
 
 #[path = "alidns_signature.rs"]
-mod signature;
+pub(super) mod signature;
 
 use super::clock::{iso8601, now_unix_seconds};
 use signature::{canonical_query, nonce, percent_encode, sign_string, string_to_sign};

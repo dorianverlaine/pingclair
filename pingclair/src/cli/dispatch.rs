@@ -196,13 +196,14 @@ const ADMIN_API_MODULES: [&str; 3] = [
 /// DNS-01 challenge needs a public zone and an API token, and neither was
 /// available. What is claimed is narrower and checked — the providers are
 /// implemented (`pingclair-tls/src/dns01/cloudflare.rs`, `alidns.rs`,
-/// `dnspod.rs`, `rfc2136.rs`), the adapter accepts `dns <provider> …`,
+/// `dnspod.rs`, `rfc2136.rs`, `route53.rs`), the adapter accepts `dns <provider> …`,
 /// and any other provider name is refused by name at startup.
-const PLUGIN_MODULES: [&str; 4] = [
+const PLUGIN_MODULES: [&str; 5] = [
     "dns.providers.alidns",
     "dns.providers.cloudflare",
     "dns.providers.dnspod",
     "dns.providers.rfc2136",
+    "dns.providers.route53",
 ];
 
 /// 🚩 Facts about this build that are not modules and have no Caddy module ID.
@@ -287,7 +288,7 @@ fn module_version() -> String {
 ///
 /// Every module compiled into this binary belongs to `"pingclair"`. Native
 /// capabilities that answer a third-party Caddy module (`rate_limit`, `layer4`,
-/// `dns cloudflare`, `dns alidns`, `dns dnspod`, `dns rfc2136`) read their
+/// `dns cloudflare`, `dns alidns`, `dns dnspod`, `dns rfc2136`, `dns route53`) read their
 /// corresponding Caddy package path from
 /// [`pingclair_config::caddyfile::native_module_package`] for the separate
 /// `caddy_module` field so provenance and compatibility are never conflated.
@@ -303,6 +304,7 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "dns.providers.cloudflare" => Some("dns cloudflare"),
         "dns.providers.dnspod" => Some("dns dnspod"),
         "dns.providers.rfc2136" => Some("dns rfc2136"),
+        "dns.providers.route53" => Some("dns route53"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
         "pingclair.matchers.maxmind_geolocation" => Some("maxmind_geolocation"),
         _ => None,
@@ -1518,6 +1520,10 @@ mod tests {
         assert_eq!(
             super::caddy_module("dns.providers.rfc2136"),
             Some("github.com/caddy-dns/rfc2136")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.route53"),
+            Some("github.com/caddy-dns/route53")
         );
         assert_eq!(
             super::caddy_module("pingclair.ip_sources.cloudflare"),

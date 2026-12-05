@@ -526,8 +526,43 @@ fn build_dns_provider(
             )?;
             Ok(Arc::new(provider))
         }
+        "route53" => {
+            let mut creds = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["access_key_id"], &["secret_access_key"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter();
+            let id = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the route53 provider needs AWS AccessKey credentials")
+            })?;
+            let secret = creds.next().ok_or_else(|| {
+                anyhow::anyhow!("the route53 provider needs AWS AccessKey credentials")
+            })?;
+            let region = config
+                .settings
+                .get("region")
+                .map(|v| v.expose().to_string());
+            let session_token = config
+                .settings
+                .get("session_token")
+                .map(|v| v.expose().to_string());
+            let hosted_zone_id = config
+                .settings
+                .get("hosted_zone_id")
+                .map(|v| v.expose().to_string());
+            let options = pingclair_tls::dns01::route53::Route53Options::default()
+                .with_region(region)
+                .with_session_token(session_token)?
+                .with_hosted_zone_id(hosted_zone_id)
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::route53::Route53Provider::with_options(id, secret, options)?;
+            Ok(Arc::new(provider))
+        }
         other => anyhow::bail!(
-            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns`, `dnspod`, `rfc2136` and `exec`"
+            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns`, `dnspod`, `route53`, `rfc2136` and `exec`"
         ),
     }
 }

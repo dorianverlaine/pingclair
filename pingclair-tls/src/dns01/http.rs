@@ -58,6 +58,13 @@ pub(super) struct ApiResponse {
     pub(super) body: serde_json::Value,
 }
 
+/// 📦 A bounded HTTP response whose media type is interpreted by the caller
+/// (XML for Route 53, plain text for DuckDNS, or JSON via [`ApiResponse`]).
+pub(super) struct RawApiResponse {
+    pub(super) status: StatusCode,
+    pub(super) bytes: Vec<u8>,
+}
+
 impl ApiClient {
     /// 🔐 Builds a client, naming the rustls crypto provider explicitly.
     ///
@@ -90,7 +97,7 @@ impl ApiClient {
         })
     }
 
-    /// 📥 A GET whose result the caller interprets.
+    /// 📥 A GET whose result parses as JSON.
     pub(super) async fn get(
         &self,
         url: &str,
@@ -99,7 +106,7 @@ impl ApiClient {
         self.send(Method::GET, url, headers, Bytes::new()).await
     }
 
-    /// 📤 A POST whose result the caller interprets.
+    /// 📤 A POST whose result parses as JSON.
     pub(super) async fn post(
         &self,
         url: &str,
@@ -109,7 +116,54 @@ impl ApiClient {
         self.send(Method::POST, url, headers, body).await
     }
 
-    /// ⏱️ One round trip under the configured deadline.
+    /// 📥 A GET whose raw body bytes are returned to the caller.
+    pub(super) async fn get_raw(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        self.request_raw(Method::GET, url, headers, Bytes::new(), accept)
+            .await
+    }
+
+    /// 📤 A POST whose raw body bytes are returned to the caller.
+    pub(super) async fn post_raw(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        self.request_raw(Method::POST, url, headers, body, accept)
+            .await
+    }
+
+    /// ⏱️ One round trip returning a bounded raw body under `self.timeout`.
+    pub(super) async fn request_raw(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        let timeout = self.timeout;
+        tokio::time::timeout(
+            timeout,
+            self.round_trip_raw(method, url, headers, body, accept),
+        )
+        .await
+        .map_err(|_| {
+            DnsError::Transport(format!(
+                "{} did not answer within {}ms",
+                safe_url(url),
+                timeout.as_millis()
+            ))
+        })?
+    }
+
+    /// ⏱️ One JSON round trip under the configured deadline.
     async fn send(
         &self,
         method: Method,
@@ -117,29 +171,34 @@ impl ApiClient {
         headers: &[(&str, &str)],
         body: Bytes,
     ) -> Result<ApiResponse, DnsError> {
-        let timeout = self.timeout;
-        tokio::time::timeout(timeout, self.round_trip(method, url, headers, body))
-            .await
-            .map_err(|_| {
-                DnsError::Transport(format!(
-                    "{} did not answer within {}ms",
-                    safe_url(url),
-                    timeout.as_millis()
-                ))
-            })?
+        let raw = self
+            .request_raw(method, url, headers, body, Some("application/json"))
+            .await?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw.bytes).map_err(|error| {
+            DnsError::Api(format!(
+                "{} did not answer with JSON ({}): {error}",
+                safe_url(url),
+                raw.status
+            ))
+        })?;
+        Ok(ApiResponse {
+            status: raw.status,
+            body: parsed,
+        })
     }
 
-    async fn round_trip(
+    async fn round_trip_raw(
         &self,
         method: Method,
         url: &str,
         headers: &[(&str, &str)],
         body: Bytes,
-    ) -> Result<ApiResponse, DnsError> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(url)
-            .header("accept", "application/json");
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        let mut builder = Request::builder().method(method).uri(url);
+        if let Some(media) = accept {
+            builder = builder.header("accept", media);
+        }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
@@ -173,16 +232,9 @@ impl ApiClient {
             collected.extend_from_slice(chunk);
         }
 
-        let parsed: serde_json::Value = serde_json::from_slice(&collected).map_err(|error| {
-            DnsError::Api(format!(
-                "{} did not answer with JSON ({status}): {error}",
-                safe_url(url)
-            ))
-        })?;
-
-        Ok(ApiResponse {
+        Ok(RawApiResponse {
             status,
-            body: parsed,
+            bytes: collected,
         })
     }
 }

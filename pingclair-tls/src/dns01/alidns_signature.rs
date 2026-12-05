@@ -19,7 +19,7 @@ use base64::Engine as _;
 /// 📌 Unreserved characters are `A-Z a-z 0-9 - _ . ~`; a space is `%20`
 /// rather than `+`; every other byte of the UTF-8 encoding becomes `%XX`
 /// with upper-case hex. The rules are quoted from the official page.
-pub(super) fn percent_encode(input: &str) -> String {
+pub(in crate::dns01) fn percent_encode(input: &str) -> String {
     let mut encoded = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {

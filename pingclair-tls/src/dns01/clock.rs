@@ -32,6 +32,15 @@ pub(super) fn iso8601(unix_seconds: u64) -> String {
     )
 }
 
+/// 📅 `YYYYMMDDTHHMMSSZ`, the ISO 8601 basic format AWS SigV4 requires.
+pub(super) fn amz_date(unix_seconds: u64) -> String {
+    let parts = utc_parts(unix_seconds);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
+    )
+}
+
 /// 📅 `YYYY-MM-DD`, the UTC date Tencent Cloud's credential scope names.
 pub(super) fn date_utc(unix_seconds: u64) -> String {
     let parts = utc_parts(unix_seconds);
