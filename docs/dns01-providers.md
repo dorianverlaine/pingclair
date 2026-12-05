@@ -1,76 +1,162 @@
-# 📡 DNS-01 providers: AliDNS and DNSPod
+# 📡 DNS-01 providers
 
-This page documents the two Alibaba Cloud and Tencent Cloud providers that
-answer the ACME DNS-01 challenge. It covers the credentials, the smallest
-policy that works, the Pingclairfile syntax, wildcard certificates, renewal,
-and the failure modes each API produces.
+This page documents every DNS-01 driver built into Pingclair to prove control
+of domains and wildcard certificates (`*.example.com`) via ACME TXT records.
 
-The generic DNS-01 behaviour — when the challenge is used, how propagation is
-checked, and how certificates are stored and renewed — is unchanged. These
-providers only publish and remove the TXT record; the ACME order, the storage
-and the renewal daemon are the ones Pingclair already runs.
+The generic DNS-01 behaviour — when the challenge runs, how propagation is
+polled, and how certificates are stored and renewed — is identical across all
+drivers. Each provider only publishes and removes the challenge TXT record; the
+ACME order, certificate storage, and renewal loop stay the same.
 
-| Provider | Name in configuration | Credential pair |
-| --- | --- | --- |
-| Alibaba Cloud DNS | `alidns` | AccessKey ID and AccessKey secret |
-| Tencent Cloud DNSPod | `dnspod` | SecretId and SecretKey |
+## 🧩 Built-in drivers
 
-## 🧭 Configuration surface
+| Provider / driver | Name in configuration | Auth / parameters | Notes |
+| --- | --- | --- | --- |
+| Cloudflare | `cloudflare` | `<token>` or `{ api_token … }` | Prefix-zone API v4 |
+| Alibaba Cloud DNS | `alidns` | `<access-key-id> <access-key-secret>` | RAM policy below; 600s min TTL |
+| Tencent Cloud DNSPod | `dnspod` | `<secret-id> <secret-key>` | CAM policy below; 600s min TTL |
+| Amazon Route 53 | `route53` | `<id> <secret>` or `{ access_key_id; secret_access_key; … }` | AWS SigV4; STS & `hosted_zone_id` |
+| DigitalOcean | `digitalocean` | `<api-token>` or `{ api_token … }` | API v2; 30s min TTL |
+| Hetzner Cloud DNS | `hetzner` | `<api-token>` or `{ api_token … }` | Cloud API `v1/zones`; 60s min TTL |
+| deSEC | `desec` | `<token>` or `{ token … }` | `Token` header; respects zone `minimum_ttl` |
+| DuckDNS | `duckdns` | `<api-token>` or `{ api_token … }` | Single TXT slot per `<subname>.duckdns.org` |
+| RFC 2136 + TSIG | `rfc2136` | `{ server; key_name; key_alg; key; [transport] }` | BIND, Knot, PowerDNS, CoreDNS |
+| External hook | `exec` | `<command>` + `{ cleanup …; env K V }` | Runs `acme.sh` / Certbot-style scripts |
 
-Every provider shares the same seven settings. They belong to the challenge
-rather than to one vendor, so they are spelled the same way on all three
-providers (Cloudflare included).
+## 🧭 Shared configuration surface
+
+Every provider shares the same challenge-level settings under `tls` (or globally
+with `dns` + `acme_dns`):
 
 | Directive | Meaning | Default |
 | --- | --- | --- |
-| `dns <provider> <id> <secret>` | The provider and its credential pair. | none |
-| `dns_zone <name>` | The zone to write into, instead of discovering it. | discover |
-| `dns_request_timeout <duration>` | Deadline for one provider API request. | 30s |
-| `dns_ttl <duration>` | TTL published on the TXT record. | 60s |
-| `resolvers <address>...` | Resolvers used to check propagation. | none (no check) |
-| `propagation_delay <duration>` | Flat wait before the first check. | 0s |
-| `propagation_timeout <duration>` | How long to keep checking. | 120s |
+| `dns <provider> …` | Provider name and positional or block settings. | none |
+| `dns_zone <name>` | Restrict/override the zone to update instead of discovering it. | discover |
+| `dns_request_timeout <duration>` | Deadline for one provider API or DNS UPDATE call. | 30s |
+| `dns_ttl <duration>` | Requested TTL for the TXT record. | 60s |
+| `resolvers <address>...` | Resolvers polled for propagation before asking the CA. | none (no poll) |
+| `propagation_delay <duration>` | Flat wait before polling begins. | 0s |
+| `propagation_timeout <duration>` | Maximum wait for TXT propagation. | 120s |
 
-📌 Each provider takes exactly the arguments in the table. A configuration that
-names one with a credential missing, an extra word after it, or a blank
-credential is refused when the document is loaded — by `pingclair validate`, by
-the Admin `/load` endpoint, and at startup — rather than at the first
-certificate order, minutes into a process that has already restarted. A blank
-`dns_zone` and a zero `dns_request_timeout` are refused at the same point.
+📌 Missing credentials, blank secrets, unknown block keys, control characters in
+credentials, blank `dns_zone`, and zero `dns_request_timeout` are refused when
+the configuration is loaded — by `pingclair validate`, by Admin `/load`, and at
+startup — rather than at renewal time.
 
-The provider can be named once globally alongside `acme_dns` and reused by
-every automatic site:
+Any global `dns` + `acme_dns` block sets a default provider across automatic
+HTTPS sites, while a per-site `tls { dns … }` block overrides it:
 
 ```pingclair
 {
-    dns alidns AKIDEXAMPLE your-access-key-secret
+    dns route53 {
+        access_key_id AKIAIOSFODNN7EXAMPLE
+        secret_access_key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        region us-east-1
+        hosted_zone_id Z123456ABCDEF
+    }
     acme_dns
     tls_resolvers 1.1.1.1 8.8.8.8
 }
 
-example.com {
+example.com, *.example.com {
     respond "hello"
 }
 ```
 
-A site that needs a different provider or zone spells its own block, and the
-site's settings win over the global ones:
+📌 Without `dns_zone`, API providers discover the account's zones and pick the
+longest suffix ending on a label boundary (so a delegated `api.example.com` wins
+over `example.com`), while `rfc2136` queries `SOA` labels longest-first.
+
+## ☁️ Amazon Route 53 (`route53`)
+
+Positional (`dns route53 <access-key-id> <secret-access-key>`) or block form:
 
 ```pingclair
-example.com {
+example.com, *.example.com {
     tls {
-        dns dnspod your-secret-id your-secret-key
-        dns_zone example.com
-        dns_request_timeout 20s
+        dns route53 {
+            access_key_id AKIAIOSFODNN7EXAMPLE
+            secret_access_key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+            region us-east-1
+            session_token your-optional-sts-token
+            hosted_zone_id /hostedzone/Z123456ABCDEF
+        }
     }
     respond "hello"
 }
 ```
 
-📌 `dns_zone` is not required. Without it the provider asks the account which
-zone holds the challenge name, and picks the longest suffix that ends on a
-label boundary — so a delegated `api.example.com` wins over `example.com`.
-Naming the zone skips that lookup.
+- `ListHostedZones` pagination skips `<PrivateZone>true</PrivateZone>` zones; set
+  `hosted_zone_id` when multiple public zones share a name or to skip zone listing.
+- Concurrent apex and wildcard challenges share a per-FQDN lock and perform
+  `ListResourceRecordSets` + `ChangeResourceRecordSets` (`UPSERT` / `DELETE`),
+  keeping sibling proofs and pre-existing foreign TXT records intact.
+
+## 🌊 DigitalOcean, Hetzner, deSEC, and DuckDNS
+
+- **DigitalOcean (`digitalocean`)**: `dns digitalocean <api-token>` (or block
+  `{ api_token … }`, aliases `auth_token`, `token`). Creates individual TXT
+  records (`30s` minimum TTL) under `/v2/domains/{zone}/records` and deletes each
+  record by numeric id.
+- **Hetzner Cloud DNS (`hetzner`)**: `dns hetzner <api-token>` (or block
+  `{ api_token … }`). Uses Hetzner Cloud DNS `v1` RRset actions
+  (`add_records` / `remove_records`, `60s` minimum TTL) and deletes the whole
+  TXT RRset when cleaning the sole remaining record.
+- **deSEC (`desec`)**: `dns desec <token>` (or block `{ token … }`, alias
+  `api_token`). Uses `Authorization: Token` against `https://desec.io/api/v1/`,
+  enforces each zone's `minimum_ttl` (default `3600s`), and manages TXT RRsets
+  atomically.
+- **DuckDNS (`duckdns`)**: `dns duckdns <api-token>` (or block `{ api_token … }`).
+  Resolves `<subname>.duckdns.org` and updates `txt=<value>` / `&clear=true`
+  with token redaction on every error path. Because DuckDNS hosts one TXT slot
+  per subdomain, overlapping distinct challenges on the same `<subname>` fail
+  explicitly; issue apex or single-name challenges sequentially when using DuckDNS.
+
+## 🔁 Self-hosted RFC 2136 + TSIG (`rfc2136`)
+
+```pingclair
+example.com, *.example.com {
+    tls {
+        dns rfc2136 {
+            server 192.0.2.10:53
+            key_name pingclair-acme.example.com.
+            key_alg hmac-sha256
+            key c2VjcmV0LWtleS1mb3ItdGVzdGluZw==
+            transport udp
+        }
+    }
+    respond "hello"
+}
+```
+
+- Supports `hmac-sha256`, `hmac-sha384`, and `hmac-sha512` (RFC 8945 TSIG) with
+  fail-closed server TSIG verification (`QR=1` check, `TSigVerifier`, TSIG error
+  inspection) and automatic TCP fallback when a UDP response sets `TC=1`
+  (`transport tcp` skips UDP).
+- Deletes exact RDATA (`DNSClass::NONE`, RFC 2136 §2.5.4) so concurrent apex,
+  wildcard, and foreign TXT records are unaffected.
+
+## 🛠️ External hook driver (`exec`)
+
+```pingclair
+example.com {
+    tls {
+        dns exec /usr/local/bin/dns-hook.sh {
+            cleanup /usr/local/bin/dns-cleanup.sh
+            env MY_API_TOKEN secret-token-value
+        }
+    }
+    respond "hello"
+}
+```
+
+- Runs directly via `execve` without a shell, using a cleared environment (12
+  essential POSIX locale/path/TLS variables plus explicit `env` entries) so
+  credentials never appear in process arguments (`ps`).
+- Sets `PINGCLAIR_DNS01_ACTION` (`present` / `cleanup`), `PINGCLAIR_DNS01_FQDN`,
+  `PINGCLAIR_DNS01_DOMAIN`, `PINGCLAIR_DNS01_VALUE`, `PINGCLAIR_DNS01_TTL`,
+  `PINGCLAIR_DNS01_ZONE`, `CERTBOT_DOMAIN`, `CERTBOT_VALIDATION`, and
+  `CERTBOT_AUTH_OUTPUT` (first non-empty stdout line captured during `present`).
 
 ## 🟠 AliDNS (Alibaba Cloud DNS)
 
@@ -170,7 +256,7 @@ remark of the form `pingclair-acme:<digest>`, which is how the provider
 recognises a record it may reuse or delete. A record with the same TXT value but
 no remark was written by somebody else and is never touched.
 
-### Troubleshooting
+### AliDNS troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
@@ -226,7 +312,7 @@ written by `CreateRecord` itself, in the same call that creates the record, so
 there is no second call to authorise and no window in which a record exists
 without its marker.
 
-### Configuration
+### DNSPod configuration
 
 ```pingclair
 example.com {
@@ -239,7 +325,7 @@ example.com {
 }
 ```
 
-### Wildcard certificates
+### DNSPod wildcard certificates
 
 ```pingclair
 example.com, *.example.com {
@@ -275,7 +361,7 @@ seconds. Two behaviours follow, and both are handled:
   create call. An empty `resolvers` list means the flat `propagation_delay` is
   the whole guarantee.
 
-### Troubleshooting
+### DNSPod troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
@@ -295,33 +381,25 @@ again.
 
 ## 🔐 Security notes
 
-- The credentials belong in `dns <provider> <id> <secret>`, which Pingclair
-  stores as a secret: it is redacted in the Admin API, in diagnostics, and in
-  every log line. Do not put them in a file that is committed to version
-  control.
-- Both providers wrap each credential in a type whose `Debug` prints
-  `<redacted>`, so a later `#[derive(Debug)]` on a containing struct cannot
-  leak it into a panic message.
-- An empty or whitespace-only credential is refused when the configuration is
-  loaded, not when the first certificate is ordered.
-- The provider creates only TXT records, deletes only records carrying its own
-  `pingclair-acme:<digest>` remark, and reuses a record only when the remark and
-  the value both match.
+- Credentials in `dns <provider> …` (positional arguments, block `settings`, and
+  `env` entries) are stored as redacted secrets across Admin `/config`,
+  diagnostics, and logs, and are masked from `Debug` output with `<redacted>`.
+- Empty, whitespace-only, or control-character credentials and `[redacted]`
+  Admin placeholders are refused when the configuration is loaded.
+- Providers fail closed on API or update errors rather than silently falling back
+  to HTTP-01.
 
 ## ⚠️ Known limitations
 
-- **The ownership marker is a remark, not a separate object.** Somebody who
-  edits the remark in the console makes the record unmanaged: the provider will
-  not reuse it and will not delete it. Remove such a record by hand.
-- **A process restart inside DNSPod's index window can create a duplicate.**
-  It expires at the next cleanup, and it does not affect validation.
+- **DuckDNS allows one TXT string per subdomain.** Do not run concurrent
+  distinct challenge orders for the same `<subname>.duckdns.org` root.
+- **AliDNS/DNSPod remark ownership.** Editing the `pingclair-acme:<digest>`
+  remark in the provider console leaves the TXT record unmanaged so Pingclair
+  will never delete someone else's record.
 - **Internationalised names normalize at load time and match in A-label form.**
-  ACME sends `xn--…` names, and each provider extracts the account's A-label
-  (`PunyCode`/`Punycode`) field alongside ASCII `DomainName`/`Name`. Valid
-  Unicode domain spellings in site addresses, `dns_challenge_override_domain`,
-  and `dns_zone` normalize to lowercase ASCII A-labels during config loading;
-  direct non-ASCII strings passed straight to the `pingclair-tls` Rust API
-  without prior normalization are still refused with an A-label error.
-- **The TTL floor is 600s**. Both providers publish 600 when a smaller value is
-  configured, which is the free-tier minimum on both clouds, and log the value
-  they used.
+  ACME sends `xn--…` names; valid Unicode spellings in Pingclairfile or Admin
+  JSON normalize to lowercase ASCII A-labels during config loading, while raw
+  non-ASCII strings passed straight to the `pingclair-tls` Rust API are refused.
+- **Provider TTL floors.** AliDNS/DNSPod clamp TTL below `600s` to `600s`,
+  DigitalOcean clamps below `30s` to `30s`, Hetzner clamps below `60s` to `60s`,
+  and deSEC honours each domain's `minimum_ttl` (default `3600s`).

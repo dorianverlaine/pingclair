@@ -14,6 +14,15 @@ fact.
 
 ## [Unreleased]
 
+### 📡 Complete DNS-01 driver family: Route 53, DigitalOcean, Hetzner, deSEC, DuckDNS, RFC 2136, and `exec`
+
+Completed the DNS-01 provider family so automated HTTPS and wildcard issuance work across hosted DNS APIs, self-hosted authoritative servers, and external ACME shell hooks (#357):
+
+- **Hosted DNS REST drivers:** added native implementations over the existing HTTP/`ring` stack (`cloudflare`, `alidns`, `dnspod`, `route53` with AWS SigV4 + STS session tokens + `hosted_zone_id`, `digitalocean`, `hetzner` Cloud `v1/zones` RRset actions, `desec` with per-domain `minimum_ttl`, and `duckdns` with single-slot protection and query-redacted errors).
+- **Self-hosted RFC 2136 + TSIG (`dns rfc2136`):** added TSIG-signed DNS `UPDATE` (`hmac-sha256`, `hmac-sha384`, `hmac-sha512`) with longest-first `SOA` zone discovery, fail-closed response TSIG verification, `TC=1` TCP fallback, and exact RDATA removal (`DNSClass::NONE`).
+- **External shell/binary hooks (`dns exec`):** executes hooks directly without shell interpolation under a cleared environment plus allowlisted POSIX variables and explicit `env` secrets, populating `PINGCLAIR_DNS01_*` and `CERTBOT_*` (including `CERTBOT_AUTH_OUTPUT`), draining bounded output, and scrubbing secrets from stderr.
+- **Load-time validation & diagnostics parity:** unified positional and block `dns <provider> { ... }` validation across Pingclairfile and Admin `/load` JSON (refusing blank/control-char credentials, invalid `hosted_zone_id`/regions, and `[redacted]` placeholders), registered all 9 Caddy-mapped `dns.providers.*` modules + `pingclair.dns.providers.exec`, classified unknown `dns <provider>` entries in `adapt --report` as out-of-process hooks via `dns exec`, and documented the full driver family in `docs/dns01-providers.md`.
+
 ### 📡 DNS-01 providers for Alibaba Cloud DNS and Tencent Cloud DNSPod
 
 `tls { dns alidns <access-key-id> <access-key-secret> }` and

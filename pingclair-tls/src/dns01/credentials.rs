@@ -32,6 +32,11 @@ impl Credential {
                 "the {label} is required and was empty: {syntax}"
             )));
         }
+        if value.chars().any(char::is_control) {
+            return Err(DnsError::Config(format!(
+                "the {label} cannot contain control or newline characters"
+            )));
+        }
         Ok(Self(value))
     }
 

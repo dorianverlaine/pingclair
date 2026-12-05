@@ -23,7 +23,7 @@ struct PositionalProviderSpec {
     keys: &'static [&'static [&'static str]],
 }
 
-const POSITIONAL_PROVIDERS: [PositionalProviderSpec; 3] = [
+const POSITIONAL_PROVIDERS: [PositionalProviderSpec; 7] = [
     PositionalProviderSpec {
         name: "alidns",
         credential_summary: "the AccessKey ID and the AccessKey secret",
@@ -35,9 +35,29 @@ const POSITIONAL_PROVIDERS: [PositionalProviderSpec; 3] = [
         keys: &[&["api_token", "token"]],
     },
     PositionalProviderSpec {
+        name: "desec",
+        credential_summary: "the API token",
+        keys: &[&["token", "api_token"]],
+    },
+    PositionalProviderSpec {
+        name: "digitalocean",
+        credential_summary: "the API token",
+        keys: &[&["api_token", "auth_token", "token"]],
+    },
+    PositionalProviderSpec {
         name: "dnspod",
         credential_summary: "the SecretId and the SecretKey",
         keys: &[&["secret_id"], &["secret_key"]],
+    },
+    PositionalProviderSpec {
+        name: "duckdns",
+        credential_summary: "the API token",
+        keys: &[&["api_token", "token"]],
+    },
+    PositionalProviderSpec {
+        name: "hetzner",
+        credential_summary: "the API token",
+        keys: &[&["api_token", "token"]],
     },
 ];
 
@@ -72,7 +92,10 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
         let other = &provider.name;
         return Err(CompileError::InvalidServer {
             message: format!(
-                "DNS provider `{other}` is not implemented yet (tracked in #357); this build ships `cloudflare`, `alidns`, `dnspod`, `route53`, `rfc2136` and `exec`"
+                "DNS provider `{other}` is not built into Pingclair; built-in providers are \
+                 `cloudflare`, `alidns`, `dnspod`, `route53`, `digitalocean`, `hetzner`, \
+                 `desec`, `duckdns`, `rfc2136`, and `exec` (use `dns exec <command>` for \
+                 external ACME DNS hooks)"
             ),
         });
     };
@@ -127,10 +150,20 @@ pub(crate) fn validate_dns_provider(provider: &DnsProviderConfig) -> CompileResu
                 });
             }
             [(_, value)] => {
-                if value.expose().trim().is_empty() {
+                let raw = value.expose();
+                if raw.trim().is_empty() {
                     return Err(CompileError::InvalidServer {
                         message: format!(
                             "DNS provider `{}` has an empty credential for `{}`; none may be blank",
+                            spec.name, aliases[0]
+                        ),
+                    });
+                }
+                if raw.chars().any(char::is_control) {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "DNS provider `{}` credential `{}` cannot contain control or newline \
+                             characters",
                             spec.name, aliases[0]
                         ),
                     });
@@ -218,6 +251,16 @@ fn validate_positional_credentials(
             message: format!(
                 "DNS provider `{name}` has an empty credential; it takes {what}, and none \
                  may be blank (see `docs/dns01-providers.md`)"
+            ),
+        });
+    }
+    if arguments
+        .iter()
+        .any(|argument| argument.expose().chars().any(char::is_control))
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "DNS provider `{name}` credential cannot contain control or newline characters"
             ),
         });
     }
@@ -871,5 +914,86 @@ mod tests {
         .expect("parse json");
         let err = validate_config(&masked_json).expect_err("masked session_token must fail");
         assert!(err.to_string().contains("[redacted]"), "{err}");
+    }
+
+    #[test]
+    fn dns_table_providers_validate_and_unknown_providers_report_out_of_process() {
+        for (source, provider_name, caddy_pkg) in [
+            (
+                "example.com {\n    tls {\n        dns digitalocean do-tok\n    }\n    respond \"ok\"\n}\n",
+                "digitalocean",
+                "github.com/caddy-dns/digitalocean",
+            ),
+            (
+                "example.com {\n    tls {\n        dns hetzner {\n            api_token hcloud-tok\n        }\n    }\n    respond \"ok\"\n}\n",
+                "hetzner",
+                "github.com/caddy-dns/hetzner",
+            ),
+            (
+                "example.com {\n    tls {\n        dns desec {\n            token desec-tok\n        }\n    }\n    respond \"ok\"\n}\n",
+                "desec",
+                "github.com/caddy-dns/desec",
+            ),
+            (
+                "example.com {\n    tls {\n        dns duckdns duck-tok\n    }\n    respond \"ok\"\n}\n",
+                "duckdns",
+                "github.com/caddy-dns/duckdns",
+            ),
+        ] {
+            let compiled = compile(source).unwrap_or_else(|e| panic!("failed `{source}`: {e}"));
+            let serialized = serde_json::to_string(&compiled).expect("serialize");
+            assert!(serialized.contains(provider_name), "{serialized}");
+
+            let report = report_source(source, None).expect("report succeeds");
+            assert_eq!(report.findings.len(), 1, "{source}");
+            assert_eq!(report.native_count(), 1, "{source}");
+            assert_eq!(report.blocking_count(), 0, "{source}");
+            assert!(report.render().contains(caddy_pkg), "{}", report.render());
+        }
+
+        // 🚫 Unsupported providers refuse load while advertising all 10 built-in
+        // drivers and classify as OutOfProcess in `adapt --report`.
+        let unknown = "example.com {\n    tls {\n        dns ovh secret-token\n    }\n    respond \"ok\"\n}\n";
+        let err = compile(unknown).expect_err("unknown provider must fail");
+        let msg = err.to_string();
+        for expected in [
+            "is not built into Pingclair",
+            "cloudflare",
+            "alidns",
+            "dnspod",
+            "route53",
+            "digitalocean",
+            "hetzner",
+            "desec",
+            "duckdns",
+            "rfc2136",
+            "exec",
+        ] {
+            assert!(msg.contains(expected), "missing `{expected}` in `{msg}`");
+        }
+        let report = report_source(unknown, None).expect("report parses");
+        assert_eq!(report.out_of_process_count(), 1);
+        assert_eq!(report.tracked_count(), 0);
+        assert!(report.render().contains("dns exec <command>"));
+
+        // 🛡️ Control characters in positional credentials fail at validate_config.
+        let ctrl_json: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{
+                "name": "example.com",
+                "listen": [":443"],
+                "tls": {
+                    "auto": true,
+                    "dns_challenge": {
+                        "provider": {
+                            "name": "hetzner",
+                            "arguments": ["bad\rtoken"]
+                        }
+                    }
+                }
+            }]
+        }))
+        .expect("parse json");
+        let err = validate_config(&ctrl_json).expect_err("control char must fail");
+        assert!(err.to_string().contains("control"), "{err}");
     }
 }

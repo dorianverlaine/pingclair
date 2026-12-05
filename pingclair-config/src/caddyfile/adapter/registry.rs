@@ -579,7 +579,9 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
         support: Support::Plugin,
         module: PluginModule {
             package: "github.com/caddy-dns",
-            status: ModuleStatus::Tracked(357),
+            status: ModuleStatus::OutOfProcess(
+                "Pingclair ships built-in DNS-01 providers for `cloudflare`, `alidns`, `dnspod`, `route53`, `digitalocean`, `hetzner`, `desec`, `duckdns`, and `rfc2136`; invoke any other DNS provider hook out of process with `dns exec <command>`.",
+            ),
         },
     },
     PluginDiagnosticEntry {
@@ -607,6 +609,30 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
         },
     },
     PluginDiagnosticEntry {
+        name: "dns desec",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/desec",
+            status: ModuleStatus::Native {
+                directive: "dns desec",
+                reason: "Pingclair implements deSEC DNS-01 natively via `dns desec <token>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
+        name: "dns digitalocean",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/digitalocean",
+            status: ModuleStatus::Native {
+                directive: "dns digitalocean",
+                reason: "Pingclair implements DigitalOcean DNS-01 natively via `dns digitalocean <api-token>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
         name: "dns dnspod",
         scope: DirectiveScope::SubOption,
         support: Support::Implemented,
@@ -615,6 +641,30 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
             status: ModuleStatus::Native {
                 directive: "dns dnspod",
                 reason: "Pingclair implements Tencent Cloud DNSPod DNS-01 natively via `dns dnspod <secret-id> <secret-key>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
+        name: "dns duckdns",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/duckdns",
+            status: ModuleStatus::Native {
+                directive: "dns duckdns",
+                reason: "Pingclair implements DuckDNS DNS-01 natively via `dns duckdns <api-token>`.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
+        name: "dns hetzner",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/caddy-dns/hetzner",
+            status: ModuleStatus::Native {
+                directive: "dns hetzner",
+                reason: "Pingclair implements Hetzner Cloud DNS-01 natively via `dns hetzner <api-token>`.",
             },
         },
     },

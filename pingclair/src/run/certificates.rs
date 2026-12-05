@@ -561,8 +561,85 @@ fn build_dns_provider(
                 pingclair_tls::dns01::route53::Route53Provider::with_options(id, secret, options)?;
             Ok(Arc::new(provider))
         }
+        "digitalocean" => {
+            let token = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["api_token", "auth_token", "token"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the digitalocean provider needs an API token: `dns digitalocean <token>`"
+                )
+            })?;
+            let options = pingclair_tls::dns01::digitalocean::DigitalOceanOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider = pingclair_tls::dns01::digitalocean::DigitalOceanProvider::with_options(
+                token, options,
+            )?;
+            Ok(Arc::new(provider))
+        }
+        "hetzner" => {
+            let token = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["api_token", "token"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!("the hetzner provider needs an API token: `dns hetzner <token>`")
+            })?;
+            let options = pingclair_tls::dns01::hetzner::HetznerOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::hetzner::HetznerProvider::with_options(token, options)?;
+            Ok(Arc::new(provider))
+        }
+        "desec" => {
+            let token = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["token", "api_token"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!("the desec provider needs an API token: `dns desec <token>`")
+            })?;
+            let options = pingclair_tls::dns01::desec::DesecOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::desec::DesecProvider::with_options(token, options)?;
+            Ok(Arc::new(provider))
+        }
+        "duckdns" => {
+            let token = pingclair_config::dns_providers::resolve_provider_credentials(
+                config,
+                &[&["api_token", "token"]],
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!("the duckdns provider needs an API token: `dns duckdns <token>`")
+            })?;
+            let options = pingclair_tls::dns01::duckdns::DuckDnsOptions::default()
+                .with_zone(zone)
+                .with_request_timeout(timeout);
+            let provider =
+                pingclair_tls::dns01::duckdns::DuckDnsProvider::with_options(token, options)?;
+            Ok(Arc::new(provider))
+        }
         other => anyhow::bail!(
-            "DNS provider `{other}` is not implemented; this build ships `cloudflare`, `alidns`, `dnspod`, `route53`, `rfc2136` and `exec`"
+            "DNS provider `{other}` is not built into Pingclair; built-in providers are \
+             `cloudflare`, `alidns`, `dnspod`, `route53`, `digitalocean`, `hetzner`, \
+             `desec`, `duckdns`, `rfc2136`, and `exec`"
         ),
     }
 }

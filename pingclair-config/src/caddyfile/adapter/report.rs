@@ -324,7 +324,8 @@ fn is_covered_sub_option_error(error: &FullCompileError, collector: &FindingColl
             collector.has_finding(key)
         }
         FullCompileError::Compile(crate::CompileError::InvalidServer { message }) => {
-            collector.has_finding("dns <provider>") && message.contains("tracked in #357")
+            collector.has_finding("dns <provider>")
+                && message.contains("is not built into Pingclair")
         }
         FullCompileError::InFile { source, .. } => is_covered_sub_option_error(source, collector),
         _ => false,
@@ -552,7 +553,11 @@ fn dns_sub_option_key(provider: Option<&str>) -> Option<&'static str> {
     match provider {
         Some("alidns") => Some("dns alidns"),
         Some("cloudflare") => Some("dns cloudflare"),
+        Some("desec") => Some("dns desec"),
+        Some("digitalocean") => Some("dns digitalocean"),
         Some("dnspod") => Some("dns dnspod"),
+        Some("duckdns") => Some("dns duckdns"),
+        Some("hetzner") => Some("dns hetzner"),
         Some("rfc2136") => Some("dns rfc2136"),
         Some("route53") => Some("dns route53"),
         Some("exec") => None,
@@ -782,7 +787,7 @@ example.com {
         for expected in [
             "github.com/ss098/certmagic-s3",
             "github.com/caddy-dns",
-            "Tracked in #357",
+            "dns exec <command>",
             "github.com/WeidiDeng/caddy-cloudflare-ip",
             "github.com/caddyserver/transform-encoder",
             "github.com/caddy-dns/cloudflare",

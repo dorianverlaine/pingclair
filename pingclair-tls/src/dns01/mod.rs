@@ -25,8 +25,12 @@
 
 pub mod alidns;
 pub mod cloudflare;
+pub mod desec;
+pub mod digitalocean;
 pub mod dnspod;
+pub mod duckdns;
 pub mod exec;
+pub mod hetzner;
 pub mod rfc2136;
 pub mod route53;
 
@@ -35,6 +39,7 @@ mod credentials;
 mod http;
 mod locks;
 mod record;
+mod table;
 
 use crate::acme::{AcmeError, ChallengeHandler, ChallengeResponse, ChallengeType};
 use async_trait::async_trait;
