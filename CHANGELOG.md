@@ -16,6 +16,31 @@ fact.
 
 ### 🛡️ Security
 
+- **The 0.2.5 backport closes the request-path findings that apply to the 0.2
+  line.** Each item has a regression test:
+  - a forwarded IPv4-mapped address is canonicalized at the identity boundary,
+    so a `client_ip` rule cannot be bypassed by spelling `10.1.2.3` as
+    `::ffff:10.1.2.3`;
+  - `CF-Connecting-IP` is rebuilt from the verified client on the proxy and
+    `forward_auth` paths, as `X-Real-IP` and `Forwarded` already were;
+  - the `method` metric label is a fixed set — the nine standard methods and
+    `other` — so an extension method cannot grow Prometheus series;
+  - `cache` refuses a request-dependent `header_up` value, because the key is
+    the client URL and one tenant's response would answer another's request;
+  - FastCGI refuses an encoded separator before splitting the script path, so
+    `/admin.php/..%2fnope.php` cannot execute a script the guard never saw;
+  - a `101 Switching Protocols` response drops the standard hop-by-hop set
+    (`Alt-Svc`, `Keep-Alive`, `Proxy-Authenticate`, …) while keeping the
+    upgrade fields the tunnel needs;
+  - a directory-shaped `try_files` candidate cannot resolve a regular file, so
+    `/.env/./` cannot reach `.env` past a suffix guard;
+  - `file_server { hide … }` folds ASCII case, so a case-insensitive
+    filesystem cannot serve `.GIT`/`.ENV` for `hide .git .env`.
+
+## [0.2.4] - 2026-12-06
+
+### 🛡️ Security
+
 - **A client can no longer delete headers this server injects by naming them in
   `Connection`.** `request_header`, `forward_auth copy_headers`, and
   `php_fastcgi header_up` wrote their values in `request_filter`, but the
