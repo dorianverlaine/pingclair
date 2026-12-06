@@ -294,6 +294,9 @@ fn install_forwarded_identity(
             .insert_header("X-Real-IP", text.as_str())
             .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
         outbound
+            .insert_header("CF-Connecting-IP", text.as_str())
+            .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
+        outbound
             .insert_header("Forwarded", crate::server::forwarded_header_value(ip))
             .map_err(|_| (500, "Invalid Subrequest Request Header"))?;
     }
@@ -368,6 +371,10 @@ mod tests {
             "203.0.113.9"
         );
         assert_eq!(outbound.headers.get("x-real-ip").unwrap(), "203.0.113.9");
+        assert_eq!(
+            outbound.headers.get("cf-connecting-ip").unwrap(),
+            "203.0.113.9"
+        );
         assert_eq!(outbound.headers.get("x-forwarded-proto").unwrap(), "https");
         assert_eq!(
             outbound.headers.get("x-forwarded-host").unwrap(),

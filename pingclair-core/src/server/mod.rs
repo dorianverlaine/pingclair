@@ -6,6 +6,7 @@
 mod file_glob;
 mod handlers;
 mod matcher_tree;
+mod metrics;
 mod path_pattern;
 mod redirect;
 mod route_candidates;
@@ -16,6 +17,7 @@ pub use self::handlers::{
     HandlerError, HandlerResponse, MAX_BCRYPT_COST, argon2id_hash_valid, basic_auth_challenge,
     bcrypt_hash_cost, execute_handler, verify_basic_auth, verify_basic_auth_async,
 };
+pub use self::metrics::{metric_method, metric_method_str};
 pub use self::redirect::{HttpRedirectServer, RedirectConfig};
 pub use self::router::{
     CompiledMatcher, CompiledRoute, MATCHER_PLACEHOLDER_PREFIXES, MATCHER_PLACEHOLDERS,

@@ -813,6 +813,11 @@ fn file_candidates(
 ) -> FileCandidates {
     let expanded = expand_file_pattern(pattern, request, path);
     let wants_directory = pattern.ends_with('/');
+    // 🛡️ A trailing slash in the *expanded candidate* means the request names
+    // a directory, even when the configured pattern (`{path}`) does not end in
+    // one. A regular file must not answer that request: the path guard saw the
+    // slash, so `.env/` and `.env/./` must not resolve `.env`.
+    let request_directory = expanded.ends_with('/');
     let mut cleaned = clean_file_path(&expanded);
     if wants_directory && !cleaned.ends_with('/') {
         cleaned.push('/');
@@ -839,6 +844,11 @@ fn file_candidates(
             return FileCandidates::Single(None);
         };
         let relative = format!("/{}", split_path_part.trim_start_matches('/'));
+        if request_directory && !wants_directory && full_path.is_file() {
+            // A real directory keeps the existing fall-through: `{path}` is
+            // not a directory matcher. Only a regular file is refused here.
+            return FileCandidates::Single(None);
+        }
         return FileCandidates::Single(Some(FileCandidate {
             full_path,
             relative,
@@ -868,6 +878,9 @@ fn file_candidates(
         let mut relative = String::with_capacity(below_root.len() + 1);
         relative.push('/');
         crate::percent::push_encoded_path(&mut relative, below_root);
+        if request_directory && !wants_directory && entry.is_file() {
+            continue;
+        }
         expanded.push(FileCandidate {
             full_path: entry,
             relative,
@@ -2196,6 +2209,27 @@ mod tests {
             try_files_target(&["{path}", "/index.html"], root.path().to_str(), "/assets/"),
             Some("/index.html".to_string()),
             "a directory must fall through to the shell, not be rewritten to"
+        );
+    }
+
+    /// 🛡️ A directory-shaped request must not resolve a regular file. The
+    /// path guard saw the trailing slash; the file matcher has to agree, or
+    /// `try_files {path}` serves `.env` for `/.env/./`.
+    #[test]
+    fn a_directory_shaped_request_does_not_match_a_regular_file() {
+        let root = spa_root();
+        std::fs::write(root.path().join(".env"), "SECRET").unwrap();
+        for request in ["/.env/./", "/.env/"] {
+            assert_eq!(
+                try_files_target(&["{path}"], root.path().to_str(), request),
+                None,
+                "{request} must not resolve a regular file as a directory"
+            );
+        }
+        assert_eq!(
+            try_files_target(&["{path}"], root.path().to_str(), "/.env"),
+            Some("/.env".to_string()),
+            "the plain path still names the file; the path guard is what blocks it"
         );
     }
 

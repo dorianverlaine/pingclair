@@ -61,6 +61,26 @@ fn trusted_rfc_forwarded_chain_supports_quoted_ipv6_and_ports() {
     );
 }
 
+/// 🛡️ An IPv4-mapped forwarded address is the IPv4 address it names, so a
+/// `client_ip 10.0.0.0/8` rule cannot be bypassed by spelling it as `::ffff:`.
+#[test]
+fn a_mapped_forwarded_address_reduces_to_ipv4() {
+    let proxy = PingclairProxy::with_trusted_proxies(&["10.0.0.0/8".to_string()]);
+    let peer: IpAddr = "10.0.0.5".parse().unwrap();
+    for (name, value) in [
+        ("x-forwarded-for", "::ffff:203.0.113.7"),
+        ("forwarded", "for=\"[::ffff:203.0.113.7]:4444\""),
+    ] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(name, value.parse().unwrap());
+        assert_eq!(
+            proxy.verified_client_ip(peer, &headers),
+            "203.0.113.7".parse::<IpAddr>().unwrap(),
+            "{name}: {value}"
+        );
+    }
+}
+
 /// 🧹 RFC 9110 §5.6.1.2: a recipient must ignore empty list elements, so
 /// a merge mistake in either header does not cost the client identity.
 #[test]

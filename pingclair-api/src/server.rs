@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use pingclair_core::config::{AdminConfig, PingclairConfig};
+use pingclair_core::server::metric_method;
 
 use crate::auth::{
     ApiKeyAuth, AuthDecision, OriginPolicy, authorize, host_allowed, origin_allowed,
@@ -291,26 +292,6 @@ fn metric_endpoint(path: &str) -> &'static str {
         _ if path.starts_with("/config") => "config_path",
         _ if path.starts_with("/id/") => "id_path",
         _ => "unknown",
-    }
-}
-
-/// 📊 The method label, bounded to what this API routes on.
-///
-/// 🛡️ Also a fix, and one the review did not name: an HTTP method is a token,
-/// not an enumeration. `hyper` accepts an extension method, so `WIBBLE7 /config`
-/// arrived with `method = "WIBBLE7"` and made a series of its own — the same
-/// unbounded-label defect as the path, through a header nobody thinks of as
-/// free-form.
-fn metric_method(method: &Method) -> &'static str {
-    match *method {
-        Method::GET => "GET",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::PATCH => "PATCH",
-        Method::DELETE => "DELETE",
-        Method::HEAD => "HEAD",
-        Method::OPTIONS => "OPTIONS",
-        _ => "other",
     }
 }
 
@@ -1354,7 +1335,7 @@ mod metric_label_tests {
     ];
 
     const METHOD_CLASSES: &[&str] = &[
-        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "other",
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE", "other",
     ];
 
     /// 🛡️ No path, however chosen, produces a label outside the fixed set.

@@ -314,7 +314,21 @@ pub(crate) fn build_environment(
         root = std::fs::canonicalize(&root)?;
     }
 
-    let split_position = split_position(path, &config.split_path);
+    // 🛡️ An encoded separator must not choose the script prefix. The path
+    // matcher decodes it, so splitting the raw path here would execute a
+    // script the guard never saw (`/admin.php/..%2fnope.php` is `/nope.php`
+    // to the guard but `/admin.php` to a raw split). Refusing the split makes
+    // `join_root` resolve the whole path under the root, which can only yield
+    // a path the matcher also sees.
+    let encoded_separator = path
+        .as_bytes()
+        .windows(3)
+        .any(|window| window.eq_ignore_ascii_case(b"%2f") || window.eq_ignore_ascii_case(b"%5c"));
+    let split_position = if encoded_separator {
+        None
+    } else {
+        split_position(path, &config.split_path)
+    };
     let (document_uri, mut path_info) = match split_position {
         Some(position) => (&path[..position], path[position..].to_string()),
         None => (path, String::new()),
@@ -680,6 +694,50 @@ mod tests {
         assert_eq!(environment["REQUEST_URI"], b"/original.php?x=1");
         assert_eq!(environment["REMOTE_PORT"], b"44321");
         assert_eq!(environment["HTTP_X_ROLE"], b"admin");
+    }
+
+    /// 🛡️ An encoded separator must not let the raw split pick a protected
+    /// prefix script; the whole path resolves under the root instead.
+    #[test]
+    fn an_encoded_separator_never_selects_a_script_prefix() {
+        let config = FastCgiTransportConfig {
+            root: Some("/srv/www".to_string()),
+            split_path: vec![".php".to_string()],
+            ..Default::default()
+        };
+        for path in [
+            b"/admin.php/..%2fnope.php".as_slice(),
+            b"/admin.php/..%5Cnope.php".as_slice(),
+        ] {
+            let mut request = RequestHeader::build(http::Method::GET, path, None).unwrap();
+            request.insert_header("host", "example.test").unwrap();
+            let environment = build_environment(
+                EnvironmentInput {
+                    request: &request,
+                    remote_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)),
+                    remote_port: Some(44321),
+                    verified_client_ip: None,
+                    scheme: "http",
+                    original_uri: "",
+                    request_vars: &RequestVars::default(),
+                },
+                &config,
+            )
+            .unwrap();
+            let script = &environment["SCRIPT_FILENAME"];
+            assert_ne!(
+                script,
+                b"/srv/www/admin.php",
+                "{:?} selected the protected script",
+                String::from_utf8_lossy(path)
+            );
+            assert!(
+                script.starts_with(b"/srv/www"),
+                "{:?} left the document root: {}",
+                String::from_utf8_lossy(path),
+                String::from_utf8_lossy(script)
+            );
+        }
     }
 
     /// 🛡️ No client field becomes an environment variable it should not.

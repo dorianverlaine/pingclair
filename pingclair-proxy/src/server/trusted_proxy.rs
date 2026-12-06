@@ -466,13 +466,18 @@ fn decode_forwarded_value(value: &str) -> Result<std::borrow::Cow<'_, str>, ()> 
 }
 
 /// 🌐 Parses a forwarded IP with optional quotes, brackets, or a port.
+///
+/// 🛡️ The result is canonicalized here, at the identity boundary, so the
+/// forwarded chain agrees with the transport peer: `::ffff:10.1.2.3` and
+/// `10.1.2.3` are one client, and `client_ip` rules cannot be bypassed by
+/// spelling an IPv4 address as an IPv4-mapped IPv6 one.
 fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
     let value = value.trim();
     let value = value
         .strip_prefix('"')
         .and_then(|unquoted| unquoted.strip_suffix('"'))
         .unwrap_or(value);
-    value
+    let parsed = value
         .parse::<IpAddr>()
         .ok()
         .or_else(|| {
@@ -486,5 +491,6 @@ fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
                 .strip_prefix('[')
                 .and_then(|bracketed| bracketed.strip_suffix(']'))
                 .and_then(|ip| ip.parse::<IpAddr>().ok())
-        })
+        });
+    parsed.map(super::canonical_client_ip)
 }

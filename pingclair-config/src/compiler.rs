@@ -9,12 +9,12 @@ use crate::caddyfile::parser::ast::*;
 use pingclair_core::config::Encoding as CoreEncoding;
 use pingclair_core::config::{
     AccessControlConfig as CoreAccessControlConfig, AdminConfig,
-    AutoHttpsMode as CoreAutoHttpsMode, BasicAuthAlgorithm as CoreBasicAuthAlgorithm,
+    AutoHttpsMode as CoreAutoHttpsMode, BasicAuthAlgorithm as CoreBasicAuthAlgorithm, ConfigText,
     DnsChallengeConfig, HandlerConfig, HandlerElement as CoreHandlerElement, LoadBalanceConfig,
     LogConfig, LogFormat as CoreLogFormat, LogOutput as CoreLogOutput, Matcher as CoreMatcher,
     MatcherCondition, NamedLogConfig, PingclairConfig, ProxyUpstream,
-    RateLimitKey as CoreRateLimitKey, ReverseProxyConfig, RouteConfig, ServerConfig, TlsConfig,
-    default_gzip_types,
+    RateLimitKey as CoreRateLimitKey, ReverseProxyConfig, RouteConfig, ServerConfig, TextSegment,
+    TlsConfig, default_gzip_types,
 };
 use pingclair_core::server::{
     MATCHER_PLACEHOLDER_PREFIXES, MATCHER_PLACEHOLDERS, MAX_BCRYPT_COST, argon2id_hash_valid,
@@ -2570,25 +2570,51 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 // clients asking for the same URL can receive each other's
                 // cached response — a tenant leak, not a cache miss. Refuse the
                 // combination until the key can express the resolved request.
-                // 📌 `header_up` is deliberately not refused here. A site
-                // variable such as `{http.vars.tenant}` is part of the site
-                // configuration the cache scope hashes, and the proxy test
-                // `cache_dynamic_upstream` depends on that remaining legal.
-                // The confirmed leak is the rewrite: it changes which upstream
-                // *path* is fetched while the key stays the client URL.
+                // 📌 Static `header_up` values and site variables such as
+                // `{http.vars.tenant}` stay legal: the cache scope hashes the
+                // site configuration, so those do not vary per client. A value
+                // that reads the request itself does — `{http.request.header.*}`
+                // and `{http.auth.*}` are the two a tenant could steer.
+                let request_derived_header = |value: &ConfigText| match value {
+                    ConfigText::Literal { .. } => false,
+                    ConfigText::Segments { segments } => segments
+                        .iter()
+                        .any(|segment| matches!(segment, TextSegment::Source(_))),
+                    ConfigText::Template(raw) => [
+                        "{http.request.",
+                        "{http.auth.",
+                        "{client_ip}",
+                        "{remote_host}",
+                        "{remote_port}",
+                        "{scheme}",
+                        "{host}",
+                        "{path}",
+                        "{method}",
+                        "{uri}",
+                        "{error.",
+                    ]
+                    .iter()
+                    .any(|prefix| raw.contains(prefix)),
+                };
                 let request_dependent = proxy
                     .rewrite_uri
                     .as_deref()
                     .is_some_and(|uri| uri.contains('{'))
                     || proxy.headers_up_replace.iter().any(|replacement| {
                         replacement.search_regexp.contains('{') || replacement.replace.contains('{')
-                    });
+                    })
+                    || proxy.headers_up.values().any(&request_derived_header)
+                    || proxy
+                        .headers_up_add
+                        .values()
+                        .flatten()
+                        .any(&request_derived_header);
                 if request_dependent {
                     return Err(CompileError::InvalidRoute {
                         message: "cache cannot be combined with a request-dependent \
-                                  `rewrite` on the same proxy: the cache key is the client \
-                                  URL and would conflate responses for different upstream \
-                                  resources"
+                                  `rewrite` or `header_up` on the same proxy: the cache \
+                                  key is the client URL and would conflate responses for \
+                                  different upstream resources"
                             .to_string(),
                     });
                 }

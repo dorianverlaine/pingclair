@@ -2879,6 +2879,34 @@ mod directory_merge_tests {
         );
     }
 
+    /// 🛡️ The other half of the cache/tenant check: a `header_up` that reads
+    /// the request changes what the origin returns while the key stays the
+    /// client's URL, so one tenant's response would answer another's request.
+    #[test]
+    fn a_request_dependent_header_up_cannot_be_cached() {
+        let error = compile(
+            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"{http.request.header.X-Tenant}\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        )
+        .expect_err("the combination must be refused");
+        assert!(
+            error.to_string().contains("cache cannot be combined"),
+            "{error}"
+        );
+    }
+
+    /// ✅ A literal header and a site variable do not vary per client, so they
+    /// keep sharing one cached entry; refusing them would break working sites.
+    #[test]
+    fn static_and_site_variable_header_up_values_may_be_cached() {
+        for value in ["\"fixed\"", "\"{http.vars.tenant}\""] {
+            let config = format!(
+                "http://127.0.0.1:8080 {{\n    reverse_proxy 127.0.0.1:9000 {{\n        header_up X-Tenant {value}\n        cache {{\n            ttl 60s\n        }}\n    }}\n}}"
+            );
+            let compiled = compile(&config);
+            assert!(compiled.is_ok(), "{value}: {:?}", compiled.err());
+        }
+    }
+
     /// 🚫 A plaintext listener cannot carry a mutual-TLS policy.
     ///
     /// The block used to load, start with TLS disabled, and serve the

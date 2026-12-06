@@ -4090,7 +4090,8 @@ fn record_h3_request_metrics(
     let (status, bytes, _) = sink.observed();
     let status = status.to_string();
     let capped_host = crate::metrics::host_label(authority_host(&req.authority));
-    let labels = [req.method.as_str(), status.as_str(), capped_host.as_ref()];
+    let method = pingclair_core::server::metric_method_str(&req.method);
+    let labels = [method, status.as_str(), capped_host.as_ref()];
     crate::metrics::REQUESTS_TOTAL
         .with_label_values(&labels)
         .inc();
@@ -4112,7 +4113,7 @@ fn record_h3_request_metrics(
         .observe(request_size);
     if errored {
         crate::metrics::REQUEST_ERRORS_TOTAL
-            .with_label_values(&[req.method.as_str(), capped_host.as_ref()])
+            .with_label_values(&[method, capped_host.as_ref()])
             .inc();
     }
 }

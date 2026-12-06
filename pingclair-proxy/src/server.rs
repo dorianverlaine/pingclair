@@ -9053,6 +9053,14 @@ impl ProxyHttp for PingclairProxy {
         if !has_header_up("X-Real-IP") {
             upstream_request.insert_header("X-Real-IP", client_ip_value.clone())?;
         }
+        // 🛡️ `CF-Connecting-IP` is an identity header for deployments whose
+        // origin or WAF reads it. It is end-to-end, so the generic proxy-header
+        // filter keeps it; rebuilding it here is what stops an untrusted client
+        // from choosing the address the origin trusts. A configured
+        // `header_up CF-Connecting-IP` still wins.
+        if !has_header_up("CF-Connecting-IP") {
+            upstream_request.insert_header("CF-Connecting-IP", client_ip_value.clone())?;
+        }
         if !has_header_up("Forwarded") {
             upstream_request.insert_header("Forwarded", forwarded_header_value(client_ip))?;
         }
@@ -10098,7 +10106,7 @@ impl ProxyHttp for PingclairProxy {
         }
 
         let req_header = session.req_header();
-        let method = req_header.method.as_str();
+        let method = pingclair_core::server::metric_method(&req_header.method);
         let host = match crate::http_policy::request_authority(req_header) {
             "" => "-",
             authority => authority,

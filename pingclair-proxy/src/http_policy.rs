@@ -2621,14 +2621,29 @@ pub(crate) fn contains_encoded_traversal(path: &str) -> bool {
     for window in bytes.windows(3) {
         if window.eq_ignore_ascii_case(b"%2e") {
             encoded_dot = true;
-        } else if window.eq_ignore_ascii_case(b"%2f") {
+        } else if window.eq_ignore_ascii_case(b"%2f") || window.eq_ignore_ascii_case(b"%5c") {
             encoded_separator = true;
         }
         if encoded_dot && encoded_separator {
             return true;
         }
     }
-    false
+    if !encoded_separator {
+        return false;
+    }
+    // 🛡️ A *literal* dot immediately before an encoded separator is the same
+    // traversal once a matcher decodes the separator: `/admin.php/..%2fnope.php`
+    // is `/nope.php` to the guard but `/admin.php` to the FastCGI split. The
+    // encoded-dot scan above misses it because the dots are literal.
+    //
+    // 📌 Only the adjacency matters. A literal `..` elsewhere in a path that
+    // happens to carry an encoded slash is not this shape — `/d/<x%2Fy>/..`
+    // normalises to `/d/`, and rejecting it would refuse ordinary requests.
+    bytes.windows(4).any(|window| {
+        window[0] == b'.'
+            && (window[1..].eq_ignore_ascii_case(b"%2f")
+                || window[1..].eq_ignore_ascii_case(b"%5c"))
+    })
 }
 
 pub(crate) fn normalize_request_path(path: &str) -> Option<String> {
@@ -3380,6 +3395,12 @@ mod tests {
         assert!(!contains_encoded_traversal("/%2fadmin/secret"));
         assert!(!contains_encoded_traversal("/file%2Etxt"));
         assert!(!contains_encoded_traversal("/ordinary/path"));
+        // 🛡️ A literal dot segment before an encoded separator is traversal
+        // once the matcher decodes the separator; the FastCGI split would
+        // otherwise pick the protected prefix.
+        assert!(contains_encoded_traversal("/admin.php/..%2fnope.php"));
+        assert!(contains_encoded_traversal("/admin.php/..%5Cnope.php"));
+        assert!(contains_encoded_traversal("/admin.php/.%2fnope.php"));
     }
 
     #[test]
