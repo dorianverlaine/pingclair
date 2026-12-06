@@ -127,6 +127,28 @@ impl StreamPacer {
     }
 }
 
+/// 📥 Pulls the next H3 request body chunk under an optional per-chunk deadline
+/// and records an opt-in trace prefix when armed.
+async fn recv_h3_body_chunk(
+    body_rx: &mut mpsc::Receiver<Bytes>,
+    body_notify: &Arc<Notify>,
+    body_timeout_ms: Option<u64>,
+    resp_tx: &ResponseSink,
+) -> Result<Option<Bytes>, HandlerError> {
+    let next = match body_timeout_ms {
+        Some(timeout_ms) => tokio::time::timeout(Duration::from_millis(timeout_ms), body_rx.recv())
+            .await
+            .map_err(|_| (408, "Request Body Timeout"))?,
+        None => body_rx.recv().await,
+    };
+    if let Some(chunk) = next.as_ref() {
+        // 🔔 Releasing one bounded channel slot lets the QUIC reader resume.
+        body_notify.notify_one();
+        resp_tx.observe_request_body_chunk(chunk);
+    }
+    Ok(next)
+}
+
 /// 📥 Drains one local H3 request through bounded streaming policy.
 async fn drain_local_h3_body(
     body_rx: &mut mpsc::Receiver<Bytes>,
@@ -135,20 +157,16 @@ async fn drain_local_h3_body(
     body_timeout_ms: Option<u64>,
     upload_rate: Option<u64>,
     request_deadline: Option<Instant>,
+    resp_tx: &ResponseSink,
 ) -> Result<(), HandlerError> {
     let mut counted = 0u64;
     let mut pacer = upload_rate.map(StreamPacer::new);
     loop {
-        let next = match body_timeout_ms {
-            Some(timeout_ms) => {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), body_rx.recv())
-                    .await
-                    .map_err(|_| (408, "Request Body Timeout"))?
-            }
-            None => body_rx.recv().await,
+        let Some(chunk) =
+            recv_h3_body_chunk(body_rx, body_notify, body_timeout_ms, resp_tx).await?
+        else {
+            break;
         };
-        let Some(chunk) = next else { break };
-        body_notify.notify_one();
         counted = counted.saturating_add(chunk.len() as u64);
         if body_limit > 0 && counted > body_limit {
             return Err((413, "Request Entity Too Large"));
@@ -995,6 +1013,22 @@ pub(crate) struct ResponseSink {
     /// response, so a `Proxy-Status` field is tied to the failure that caused
     /// it rather than to every error this stream could produce.
     proxy_error: std::sync::atomic::AtomicU8,
+    /// 🔬 Lazily armed response header and bounded body-prefix collector for `trace` (#363).
+    trace_sink: std::sync::OnceLock<std::sync::Mutex<H3TraceSink>>,
+}
+
+struct H3TraceSink {
+    capture_headers: bool,
+    resp_headers: http::HeaderMap,
+    max_body_bytes: usize,
+    req_body: Option<crate::trace_inspector::BoundedBodyPrefix>,
+    resp_body: Option<crate::trace_inspector::BoundedBodyPrefix>,
+}
+
+struct H3TraceSnapshot {
+    resp_headers: Option<http::HeaderMap>,
+    req_body: Option<crate::trace_inspector::BoundedBodyPrefix>,
+    resp_body: Option<crate::trace_inspector::BoundedBodyPrefix>,
 }
 
 impl ResponseSink {
@@ -1006,7 +1040,66 @@ impl ResponseSink {
             body_bytes: std::sync::atomic::AtomicU64::new(0),
             first_byte_us: std::sync::atomic::AtomicU64::new(0),
             proxy_error: std::sync::atomic::AtomicU8::new(0),
+            trace_sink: std::sync::OnceLock::new(),
         }
+    }
+
+    /// 🔬 Enables lazy response-header and optional bounded body-prefix capture on this H3 stream.
+    fn enable_trace(&self, capture_headers: bool, max_body_bytes: usize) {
+        let sink = self.trace_sink.get_or_init(|| {
+            std::sync::Mutex::new(H3TraceSink {
+                capture_headers,
+                resp_headers: http::HeaderMap::new(),
+                max_body_bytes,
+                req_body: (max_body_bytes > 0)
+                    .then(|| crate::trace_inspector::BoundedBodyPrefix::new(max_body_bytes)),
+                resp_body: (max_body_bytes > 0)
+                    .then(|| crate::trace_inspector::BoundedBodyPrefix::new(max_body_bytes)),
+            })
+        });
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        guard.capture_headers |= capture_headers;
+        if max_body_bytes > guard.max_body_bytes {
+            guard.max_body_bytes = max_body_bytes;
+            match &mut guard.req_body {
+                Some(buf) => buf.raise_limit(max_body_bytes),
+                None => {
+                    guard.req_body = Some(crate::trace_inspector::BoundedBodyPrefix::new(
+                        max_body_bytes,
+                    ))
+                }
+            }
+            match &mut guard.resp_body {
+                Some(buf) => buf.raise_limit(max_body_bytes),
+                None => {
+                    guard.resp_body = Some(crate::trace_inspector::BoundedBodyPrefix::new(
+                        max_body_bytes,
+                    ))
+                }
+            }
+        }
+    }
+
+    /// 📥 Records an incoming request body chunk up to the configured trace prefix cap.
+    fn observe_request_body_chunk(&self, chunk: &[u8]) {
+        let Some(lock) = self.trace_sink.get() else {
+            return;
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(req_body) = &mut guard.req_body {
+            req_body.record_chunk(chunk);
+        }
+    }
+
+    /// 🔬 Reads captured response headers and bounded body prefixes once the H3 exchange finishes.
+    fn trace_snapshot(&self) -> Option<H3TraceSnapshot> {
+        let lock = self.trace_sink.get()?;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        Some(H3TraceSnapshot {
+            resp_headers: guard.capture_headers.then(|| guard.resp_headers.clone()),
+            req_body: guard.req_body.clone(),
+            resp_body: guard.resp_body.clone(),
+        })
     }
 
     /// 🏷️ Records why an upstream exchange failed, for `Proxy-Status`.
@@ -1055,7 +1148,7 @@ impl ResponseSink {
         }
     }
 
-    /// 📟 Records the status carried by an outgoing header block.
+    /// 📟 Records the status and optional response headers carried by an outgoing header block.
     fn observe_headers(&self, headers: &[quiche::h3::Header]) {
         use std::sync::atomic::Ordering::Relaxed;
         self.mark_first_byte();
@@ -1070,6 +1163,23 @@ impl ResponseSink {
         {
             self.status.store(status, Relaxed);
         }
+        if let Some(lock) = self.trace_sink.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.capture_headers {
+                for header in headers {
+                    let raw_name = header.name();
+                    if raw_name.starts_with(b":") {
+                        continue;
+                    }
+                    if let (Ok(name), Ok(value)) = (
+                        http::header::HeaderName::from_bytes(raw_name),
+                        http::header::HeaderValue::from_bytes(header.value()),
+                    ) {
+                        guard.resp_headers.append(name, value);
+                    }
+                }
+            }
+        }
     }
 
     /// 📟 Whether a response header block has already been sent, after which
@@ -1078,11 +1188,17 @@ impl ResponseSink {
         self.status.load(std::sync::atomic::Ordering::Relaxed) != 0
     }
 
-    /// 📏 Adds one body chunk to the byte count.
-    fn observe_body(&self, len: usize) {
+    /// 📏 Adds one body chunk to the byte count and trace prefix capture when armed.
+    fn observe_body_bytes(&self, bytes: &[u8]) {
         use std::sync::atomic::Ordering::Relaxed;
         self.mark_first_byte();
-        self.body_bytes.fetch_add(len as u64, Relaxed);
+        self.body_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        if let Some(lock) = self.trace_sink.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(resp_body) = &mut guard.resp_body {
+                resp_body.record_chunk(bytes);
+            }
+        }
     }
 
     /// 📊 What actually went out: status, body bytes, and time to first byte.
@@ -3600,6 +3716,10 @@ async fn plan_h3_handler_with_connector(
                 }
             }
         }
+        HandlerConfig::Trace(trace) => {
+            request_vars.arm_trace(trace);
+            Ok(H3Plan::Continue)
+        }
         HandlerConfig::AccessControl(_) | HandlerConfig::RateLimit { .. } => {
             // 🛡️🚦 Hoisted into `ProxyState` and enforced in `handle_request_inner`
             // via `allows_access` / `charge_rate_limits` before handler dispatch,
@@ -4053,10 +4173,50 @@ async fn handle_request(
         matches!(&result, Some(Err(_))),
     );
 
-    if let Some(state) = error_state.as_ref() {
-        let log_header = http::Method::from_bytes(req.method.as_bytes())
+    let needs_log_header = !request_vars.traces().is_empty()
+        || error_state
+            .as_ref()
+            .is_some_and(|state| !state.log_targets().is_empty());
+    let log_header = if needs_log_header {
+        http::Method::from_bytes(req.method.as_bytes())
             .ok()
-            .and_then(|method| h3_request_header(&req, method).ok());
+            .and_then(|method| h3_request_header(&req, method).ok())
+    } else {
+        None
+    };
+    let trace_snapshot = resp_tx.trace_snapshot();
+    if !request_vars.traces().is_empty() {
+        let (status, response_bytes, _) = resp_tx.observed();
+        let host = authority_host(&req.authority);
+        let fallback_headers = http::HeaderMap::new();
+        let req_headers = log_header
+            .as_ref()
+            .map(|hdr| &hdr.headers)
+            .unwrap_or(&fallback_headers);
+        crate::trace_inspector::emit_trace_records(
+            request_vars.traces(),
+            &request_id,
+            "HTTP/3",
+            verified_client_ip,
+            &req.method,
+            host,
+            &req.path,
+            req_headers,
+            trace_snapshot
+                .as_ref()
+                .and_then(|snap| snap.resp_headers.as_ref()),
+            status,
+            response_bytes,
+            request_started.elapsed().as_secs_f64() * 1000.0,
+            trace_snapshot
+                .as_ref()
+                .and_then(|snap| snap.req_body.as_ref()),
+            trace_snapshot
+                .as_ref()
+                .and_then(|snap| snap.resp_body.as_ref()),
+        );
+    }
+    if let Some(state) = error_state.as_ref() {
         write_h3_access_log(
             state,
             &req,
@@ -4068,6 +4228,9 @@ async fn handle_request(
             error_text,
             &request_vars,
             log_header.as_ref(),
+            trace_snapshot
+                .as_ref()
+                .and_then(|snap| snap.resp_headers.as_ref()),
         );
     }
 }
@@ -4137,6 +4300,7 @@ fn write_h3_access_log(
     error: Option<&str>,
     request_vars: &crate::http_policy::RequestVars,
     request_header: Option<&RequestHeader>,
+    captured_response_headers: Option<&http::HeaderMap>,
 ) {
     let host = authority_host(&req.authority);
     let log_names = request_vars.log_names();
@@ -4219,10 +4383,10 @@ fn write_h3_access_log(
         protocol: "HTTP/3",
         error,
         extra: &extra,
-        // 🏷️ Header capture and TLS details are H1/H2-only for now; naming them
-        // here with empty values would claim a parity this does not have.
-        request_headers: None,
-        response_headers: None,
+        request_headers: request_header
+            .map(|hdr| pingclair_runtime::access_log::LogHeaders::new(&hdr.headers)),
+        response_headers: captured_response_headers
+            .map(pingclair_runtime::access_log::LogHeaders::new),
         tls_version: None,
         tls_cipher: None,
     };
@@ -4626,6 +4790,20 @@ async fn handle_request_inner(
     // draining quiche, and the peer is pushed back on.
     let mut replacement_rx = None;
     let mut replacement_len = None;
+    let route_trace_max = request_vars
+        .traces()
+        .iter()
+        .map(|spec| spec.body_bytes)
+        .max()
+        .unwrap_or(0);
+    let err_trace_max =
+        crate::trace_inspector::max_trace_body_in_error_routes(&state.config.error_routes);
+    let trace_max_body = route_trace_max.max(err_trace_max);
+    let capture_response_headers =
+        !request_vars.traces().is_empty() || state.log_targets().wants_response_headers();
+    if capture_response_headers || trace_max_body > 0 {
+        resp_tx.enable_trace(capture_response_headers, trace_max_body);
+    }
     if let Some(template) = body_plan.set_template.as_deref() {
         let resolved = resolve_caddy_placeholders(
             template,
@@ -4659,6 +4837,12 @@ async fn handle_request_inner(
     let handler = match plan {
         H3Plan::Terminal(handler) => handler,
         H3Plan::Respond(response) => {
+            if trace_max_body > 0 {
+                while let Ok(chunk) = body_rx.try_recv() {
+                    body_notify.notify_one();
+                    resp_tx.observe_request_body_chunk(&chunk);
+                }
+            }
             send_immediate_response(
                 resp_tx,
                 stream_id,
@@ -4703,6 +4887,7 @@ async fn handle_request_inner(
             body_timeout_ms,
             state.config.limits.upload_bytes_per_sec,
             request_deadline,
+            resp_tx,
         )
         .await
     } else {
@@ -5277,6 +5462,15 @@ async fn handle_request_inner(
             &mut response_handlers,
         )
         .await?;
+        let active_trace_max = request_vars
+            .traces()
+            .iter()
+            .map(|spec| spec.body_bytes)
+            .max()
+            .unwrap_or(0);
+        if !request_vars.traces().is_empty() || active_trace_max > 0 {
+            resp_tx.enable_trace(!request_vars.traces().is_empty(), active_trace_max);
+        }
         next = match plan {
             H3Plan::Terminal(handler) => Ok(handler),
             H3Plan::Respond(response) => {
@@ -5590,22 +5784,17 @@ async fn read_lengthless_h3_fastcgi_body(
     ceiling: usize,
     body_rx: &mut mpsc::Receiver<Bytes>,
     body_notify: &Arc<Notify>,
+    resp_tx: &ResponseSink,
 ) -> Result<Bytes, HandlerError> {
     let mut upload_pacer = upload_bytes_per_sec.map(StreamPacer::new);
     let mut counted = 0u64;
     let mut held = BytesMut::new();
     loop {
-        let next = match body_timeout_ms {
-            Some(timeout_ms) => {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), body_rx.recv())
-                    .await
-                    .map_err(|_| (408, "Request Body Timeout"))?
-            }
-            None => body_rx.recv().await,
+        let Some(chunk) =
+            recv_h3_body_chunk(body_rx, body_notify, body_timeout_ms, resp_tx).await?
+        else {
+            break;
         };
-        let Some(chunk) = next else { break };
-        // 🔔 Releasing one bounded channel slot lets the QUIC reader resume.
-        body_notify.notify_one();
         counted = counted.saturating_add(chunk.len() as u64);
         if body_limit > 0 && counted > body_limit {
             return Err((413, "Request Entity Too Large"));
@@ -5688,6 +5877,7 @@ async fn fastcgi_upstream(
                 ceiling,
                 body_rx,
                 body_notify,
+                resp_tx,
             )
             .await?,
         )
@@ -5829,17 +6019,11 @@ async fn fastcgi_upstream(
         }
     } else if !bodyless {
         loop {
-            let next = match body_timeout_ms {
-                Some(timeout_ms) => {
-                    tokio::time::timeout(Duration::from_millis(timeout_ms), body_rx.recv())
-                        .await
-                        .map_err(|_| (408, "Request Body Timeout"))?
-                }
-                None => body_rx.recv().await,
+            let Some(chunk) =
+                recv_h3_body_chunk(body_rx, body_notify, body_timeout_ms, resp_tx).await?
+            else {
+                break;
             };
-            let Some(chunk) = next else { break };
-            // 🔔 Releasing one bounded channel slot lets the QUIC reader resume.
-            body_notify.notify_one();
             counted = counted.saturating_add(chunk.len() as u64);
             if body_limit > 0 && counted > body_limit {
                 exchange.abort().await;
@@ -6627,17 +6811,11 @@ async fn reverse_proxy_upstream(
             .request
             .map(crate::body_buffer::BufferedBody::new);
         loop {
-            let next = match body_timeout_ms {
-                Some(timeout_ms) => {
-                    tokio::time::timeout(Duration::from_millis(timeout_ms), body_rx.recv())
-                        .await
-                        .map_err(|_| (408, "Request Body Timeout"))?
-                }
-                None => body_rx.recv().await,
+            let Some(chunk) =
+                recv_h3_body_chunk(body_rx, body_notify, body_timeout_ms, resp_tx).await?
+            else {
+                break;
             };
-            let Some(chunk) = next else { break };
-            // 🔔 Wakes the event loop after freeing request-channel capacity.
-            body_notify.notify_one();
 
             counted += chunk.len() as u64;
             if body_limit > 0 && counted > body_limit {
@@ -7981,7 +8159,7 @@ async fn send_informational(
 }
 
 async fn send_body(resp_tx: &ResponseSink, stream_id: u64, bytes: Bytes, fin: bool) {
-    resp_tx.observe_body(bytes.len());
+    resp_tx.observe_body_bytes(&bytes);
     let _ = resp_tx
         .tx
         .send(RespEvent {

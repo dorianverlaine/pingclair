@@ -308,6 +308,12 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     implemented("route"),
     implemented("templates"),
     implemented("tls"),
+    native_plugin(
+        "trace",
+        "github.com/greenpau/caddy-trace",
+        "trace",
+        "Pingclair implements request and response inspection natively via `trace` with configurable `level`, `tag`, opt-in bounded `body` prefixes, and default redaction.",
+    ),
     implemented("try_files"),
     implemented("uri"),
     implemented("vars"),
@@ -442,7 +448,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "respond",
         "Static status responses require no plugin; return `respond 418` with the built-in `respond` directive.",
     ),
-    plugin_tracked("trace", "github.com/greenpau/caddy-trace", 363),
     plugin_out_of_process(
         "vulcain",
         "github.com/dunglas/vulcain/caddy",
@@ -700,10 +705,13 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "format transform",
         scope: DirectiveScope::SubOption,
-        support: Support::Plugin,
+        support: Support::Implemented,
         module: PluginModule {
             package: "github.com/caddyserver/transform-encoder",
-            status: ModuleStatus::Tracked(363),
+            status: ModuleStatus::Native {
+                directive: "format transform",
+                reason: "Pingclair implements templated access-log formatting natively via `log { format transform \"...\" }`.",
+            },
         },
     },
     PluginDiagnosticEntry {
@@ -981,6 +989,7 @@ mod tests {
             ("route", "route {\n respond \"x\"\n }"),
             ("templates", "templates"),
             ("tls", "tls internal"),
+            ("trace", "trace"),
             ("try_files", "try_files {path} /index.html"),
             ("uri", "uri strip_prefix /api"),
             ("vars", "vars foo bar"),
@@ -1259,14 +1268,10 @@ mod tests {
             );
         }
 
-        let transform_err = crate::compile(
-            "example.com {\n    log {\n        format transform \"{common_log}\"\n    }\n}",
+        crate::compile(
+            "example.com {\n    log {\n        format transform \"{common_log}\"\n    }\n    respond \"ok\"\n}",
         )
-        .expect_err("format transform must be refused")
-        .to_string();
-        assert!(!transform_err.contains("unknown format"));
-        assert!(transform_err.contains("github.com/caddyserver/transform-encoder"));
-        assert!(transform_err.contains("#363"));
+        .expect("format transform must compile");
     }
 
     /// 🧪 One verification per diagnostic status (`Native`, `Tracked`,

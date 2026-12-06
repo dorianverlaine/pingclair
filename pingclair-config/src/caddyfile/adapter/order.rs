@@ -121,6 +121,8 @@ impl DirectiveOrder {
             // 🔐 `jwt` is not in Caddy's 38-entry `DEFAULT_ORDER`; unless explicitly
             // reordered with `order jwt ...`, run it alongside `basic_auth`.
             .or_else(|| (directive == "jwt").then(|| self.rank("basic_auth")))
+            // 🔬 `trace` runs at the front of the pipeline unless `order` moves it.
+            .or_else(|| (directive == "trace").then(|| self.rank("tracing")))
             .unwrap_or(self.names.len())
     }
 
@@ -186,6 +188,11 @@ impl DirectiveOrder {
                     .or_else(|| {
                         (other == "jwt")
                             .then(|| self.names.iter().position(|name| name == "basic_auth"))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (other == "trace")
+                            .then(|| self.names.iter().position(|name| name == "tracing"))
                             .flatten()
                     })
                 else {

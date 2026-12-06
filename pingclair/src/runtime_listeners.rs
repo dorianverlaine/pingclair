@@ -575,7 +575,7 @@ impl ConfigPublisher for RuntimeListeners {
         // leave the file growing for a listener set that no longer mentions it.
         //
         // 🪵 Opening log files is separate from publishing the Admin generation.
-        crate::logging::apply_process_log(&config.logging);
+        crate::logging::apply_process_log_for_config(config);
 
         // 🚫 Claim the Admin-owned generation before releasing the same
         // publication mutex that a signal reload must acquire. Setting this in

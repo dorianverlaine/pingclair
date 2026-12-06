@@ -29,6 +29,10 @@ mod markdown_negotiation;
 #[path = "h3_end_to_end/jwt_auth.rs"]
 mod jwt_auth;
 
+// 🪵 `format transform` access logs and `trace` inspector over QUIC/H3 (#363).
+#[path = "h3_end_to_end/observability_363.rs"]
+mod observability_363;
+
 // 🔪 Responses that fail after they started. A sibling file rather than more
 // of this one, which is already a high-touch file.
 #[path = "h3_end_to_end/truncation.rs"]

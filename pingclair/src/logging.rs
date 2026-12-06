@@ -18,7 +18,7 @@
 //! for reload and limit diagnostics keep working.
 //!
 //! 🧭 Caddy's unnamed global `log` block configures the *default* logger — the
-//! sink its own lifecycle messages go to — and that is what [`apply_process_log`]
+//! sink its own lifecycle messages go to — and that is what [`apply_process_log_for_config`]
 //! honours: the destination, the format, and the level, applied when the
 //! configuration is read and again on every reload. The block used to compile
 //! and do nothing at all, which is the "silently ignored setting" this
@@ -320,7 +320,9 @@ pub(crate) fn remember_filter(
     });
 }
 
-/// ⚙️ Applies the process-logging half of a configuration.
+/// ⚙️ Applies the process-logging half of a configuration and dynamically
+/// opens `http.handlers.trace` to the lowest severity requested by any
+/// route's `trace` inspector (#363).
 ///
 /// Called with the configuration the server is about to run, and again on
 /// every reload, because Caddy re-provisions its loggers the same way: a
@@ -332,7 +334,63 @@ pub(crate) fn remember_filter(
 /// rather than leaving the previous configuration's sink in place. Otherwise a
 /// reload could not undo a `log { output file … }`, and the file would keep
 /// growing for a configuration that no longer mentions it.
-pub(crate) fn apply_process_log(logging: &LoggingConfig) {
+pub(crate) fn apply_process_log_for_config(config: &pingclair_core::config::PingclairConfig) {
+    let min_trace = collect_min_trace_level(config);
+    apply_process_log_inner(&config.logging, min_trace);
+}
+
+fn collect_min_trace_level(
+    config: &pingclair_core::config::PingclairConfig,
+) -> Option<pingclair_core::config::TraceLevel> {
+    fn walk_handler(
+        handler: &pingclair_core::config::HandlerConfig,
+        best: &mut Option<pingclair_core::config::TraceLevel>,
+    ) {
+        use pingclair_core::config::HandlerConfig;
+        match handler {
+            HandlerConfig::Trace(trace) => {
+                *best = Some(best.map_or(trace.level, |current| current.min(trace.level)));
+            }
+            HandlerConfig::Pipeline { handlers }
+            | HandlerConfig::FirstMatch { handlers }
+            | HandlerConfig::HandlePath { handlers, .. } => {
+                for element in handlers {
+                    walk_handler(&element.handler, best);
+                }
+            }
+            HandlerConfig::HandleErrors { errors } => {
+                for handlers in errors.values() {
+                    for inner in handlers {
+                        walk_handler(inner, best);
+                    }
+                }
+            }
+            HandlerConfig::TryFiles {
+                fallback: Some(fallback),
+                ..
+            } => walk_handler(fallback, best),
+            _ => {}
+        }
+    }
+
+    let mut best = None;
+    for server in &config.servers {
+        for route in &server.routes {
+            walk_handler(&route.handler, &mut best);
+        }
+        for error_route in &server.error_routes {
+            for element in &error_route.handlers {
+                walk_handler(&element.handler, &mut best);
+            }
+        }
+    }
+    best
+}
+
+fn apply_process_log_inner(
+    logging: &LoggingConfig,
+    min_trace_level: Option<pingclair_core::config::TraceLevel>,
+) {
     let (output, format, level) = match &logging.default {
         Some(default) => (
             Some(&default.output),
@@ -369,7 +427,7 @@ pub(crate) fn apply_process_log(logging: &LoggingConfig) {
         !matches!(output, Some(LogOutput::File(_))),
         Ordering::Relaxed,
     );
-    apply_level(level);
+    apply_level(level, min_trace_level);
     tracing::info!(sink = %target, "🔀 Process log destination");
 }
 
@@ -387,12 +445,12 @@ fn active_sink() -> String {
 }
 
 /// 🚦 Points the process filter at the configured level, or back at the default.
-fn apply_level(level: Option<&str>) {
+fn apply_level(level: Option<&str>, min_trace_level: Option<pingclair_core::config::TraceLevel>) {
     let guard = FILTER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(filter) = guard.as_ref() else {
         return;
     };
-    let (directives, source) = match level {
+    let (mut directives, source) = match level {
         Some(level) if filter.from_env => {
             // 🌍 `RUST_LOG` wins outright, which is what makes it usable to
             // quieten or widen one module without editing the configuration.
@@ -401,11 +459,24 @@ fn apply_level(level: Option<&str>) {
                 environment = %filter.base,
                 "⚠️ RUST_LOG is set and outranks the configured log level"
             );
-            return;
+            (filter.base.clone(), "the environment")
         }
         Some(level) => (level.to_string(), "the configuration"),
+        None if filter.from_env => (filter.base.clone(), "the environment"),
         None => (filter.base.clone(), "the process default"),
     };
+    if let Some(trace_level) = min_trace_level
+        && !filter.base.contains("http.handlers.trace")
+    {
+        directives.push_str(",http.handlers.trace=");
+        directives.push_str(trace_level.as_str());
+    } else if filter.from_env {
+        // 🔁 Restore the `RUST_LOG` baseline cleanly on reload when no route
+        // keeps `trace` active, while preserving an explicit `http.handlers.trace`
+        // directive from the environment.
+        let _ = (filter.apply)(&filter.base);
+        return;
+    }
     if (filter.apply)(&directives) {
         tracing::debug!(source, "🚦 Process log level applied");
     }

@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 🪵 Template-formatted access logs (`format transform`) and route-scoped `trace` inspector
+
+Added native support for custom template access logging (`caddy-transform-encoder`) and bounded route-level request/response inspection (`caddy-trace`) (#363):
+
+- **Load-time compiled `format transform` & `format filter { wrap transform ... }`:** compiles Caddy `{request>*}`, `{resp_headers>*}`, `{common_log}`/`COMMON_LOG`, `{combined_log}`/`COMBINED_LOG`, `{status}`, `{size}`, `{duration}`, `{ts}`, and `{extra.*}` tokens once into static field parts at load time, supports `time_format` and `time_local`, enforces sensitive header and query parameter redaction, and escapes control bytes to block log injection across both HTTP and L4 streams.
+- **Route-scoped `trace` handler with H1/H2/H3 parity:** captures request metadata and bounded streaming body prefixes (default `1024` bytes, ceiling `65536` bytes) without buffering streams, emits structured `http.handlers.trace` logs using type-level `Debug` masking on `RedactedTarget` and `LogHeaders`, and dynamically opens the matching `http.handlers.trace` filter severity for active routes across startups and reloads.
+- **CLI diagnostics parity:** registers `pingclair.logging.encoders.transform` and `pingclair.handlers.trace` in `pingclair list-modules` and `adapt --report` alongside `caddy-transform-encoder` and `caddy-trace`.
+
 ## [0.3.0-alpha.4] - 2026-12-07
 
 ### 🛡️ Security

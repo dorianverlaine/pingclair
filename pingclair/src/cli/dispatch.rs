@@ -63,7 +63,7 @@ struct HandlerModule {
 /// Pingclairfile containing `try_files` was refused. Someone checking what
 /// their binary supports would have been told yes by the tool and no by the
 /// parser, which is worse than either answer alone.
-const HANDLER_MODULES: [HandlerModule; 18] = [
+const HANDLER_MODULES: [HandlerModule; 19] = [
     HandlerModule {
         directive: "access_control",
         // 🧩 An extension: Caddy has no access-control handler module.
@@ -129,6 +129,10 @@ const HANDLER_MODULES: [HandlerModule; 18] = [
     HandlerModule {
         directive: "templates",
         caddy_module: Some("templates"),
+    },
+    HandlerModule {
+        directive: "trace",
+        caddy_module: None,
     },
     HandlerModule {
         directive: "try_files",
@@ -225,10 +229,11 @@ const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
 /// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
 /// to third-party Caddy modules in the adapter's diagnostic table.
-const NATIVE_PLUGIN_CAPABILITIES: [&str; 4] = [
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 5] = [
     "pingclair.geoip2",
     "pingclair.layer4",
     "pingclair.ip_sources.cloudflare",
+    "pingclair.logging.encoders.transform",
     "pingclair.matchers.maxmind_geolocation",
 ];
 
@@ -309,7 +314,9 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.jwt" => Some("jwt"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
+        "pingclair.handlers.trace" => Some("trace"),
         "pingclair.layer4" => Some("layer4"),
+        "pingclair.logging.encoders.transform" => Some("format transform"),
         "dns.providers.alidns" => Some("dns alidns"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
         "dns.providers.desec" => Some("dns desec"),
@@ -460,7 +467,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             // file, so it has to be applied here — where the configuration
             // first exists — and not where the subscriber was built, which is
             // before the file has been read. See `crate::logging`.
-            crate::logging::apply_process_log(&config.logging);
+            crate::logging::apply_process_log_for_config(&config);
 
             if watch && (config_path.is_empty() || config_path == "-") {
                 tracing::warn!("👀 No configuration file to watch; continuing without a watcher");
@@ -1514,6 +1521,14 @@ mod tests {
         assert_eq!(
             super::caddy_module("pingclair.handlers.jwt"),
             Some("github.com/ggicci/caddy-jwt")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.handlers.trace"),
+            Some("github.com/greenpau/caddy-trace")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.logging.encoders.transform"),
+            Some("github.com/caddyserver/transform-encoder")
         );
         assert_eq!(
             super::caddy_module("pingclair.handlers.rate_limit"),
