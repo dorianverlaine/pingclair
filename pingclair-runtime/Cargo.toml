@@ -10,6 +10,7 @@ description = "Runtime services every transport shares: access logging and log r
 
 [dependencies]
 pingclair-core = { path = "../pingclair-core" }
+arc-swap.workspace = true
 chrono = "0.4"
 crossbeam-queue = "0.3"
 flate2 = "1.0"

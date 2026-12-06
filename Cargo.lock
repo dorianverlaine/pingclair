@@ -2925,6 +2925,7 @@ dependencies = [
 name = "pingclair-runtime"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "chrono",
  "crossbeam-queue",
  "flate2",

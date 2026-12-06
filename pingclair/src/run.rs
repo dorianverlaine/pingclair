@@ -120,6 +120,13 @@ pub(crate) fn run_server_with_adapter(
     // second writer onto the same file.
     pingclair_runtime::access_log::register_channels(&config.logging.channels);
 
+    // 🔐 A `jwt { from_header … }` names a credential carrier, so the access
+    // logger must treat that header as sensitive even when its spelling does
+    // not look like one.
+    pingclair_runtime::redaction::set_extra_sensitive_headers(
+        pingclair_config::compiler::jwt_token_headers(&config),
+    );
+
     // 🔢 The startup configuration is version 1. The number itself is
     // meaningless; two instances behind one balancer reporting *different*
     // versions is the signal — it means a reload reached one and not the other,

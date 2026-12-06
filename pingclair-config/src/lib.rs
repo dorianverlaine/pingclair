@@ -2907,6 +2907,20 @@ mod directory_merge_tests {
         }
     }
 
+    /// 🔐 The access logger needs every header a JWT handler reads, including
+    /// one nested in a `handle_path` block.
+    #[test]
+    fn jwt_from_headers_are_collected_from_nested_handlers() {
+        let config = compile(
+            "http://127.0.0.1:8080 {\n    handle_path /api/* {\n        jwt {\n            from_header X-Assertion\n            secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        }\n        respond \"ok\"\n    }\n}",
+        )
+        .expect("the nested jwt configuration must compile");
+        assert_eq!(
+            crate::compiler::jwt_token_headers(&config),
+            vec!["X-Assertion".to_string()]
+        );
+    }
+
     /// 🚫 A plaintext listener cannot carry a mutual-TLS policy.
     ///
     /// The block used to load, start with TLS disabled, and serve the

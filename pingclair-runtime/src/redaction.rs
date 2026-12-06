@@ -17,6 +17,8 @@
 //!    still be logged through it.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 /// Query parameter names whose values are replaced with `REDACTED`.
 ///
@@ -71,6 +73,31 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "key",
 ];
 
+/// 🔐 Header names the configuration treats as credentials even though their
+/// spelling carries no credential word.
+///
+/// `jwt { from_header X-Assertion }` makes any header a token carrier, so the
+/// set of sensitive names is a property of the configuration rather than of
+/// the name. `pingclair` publishes it at startup and on reload; the logger
+/// reads it for every entry.
+static EXTRA_SENSITIVE_HEADERS: LazyLock<arc_swap::ArcSwap<HashSet<String>>> =
+    LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+
+/// 🔐 Replaces the configuration-provided sensitive header set.
+///
+/// Names are stored lowercased, the spelling an `http::HeaderMap` uses.
+pub fn set_extra_sensitive_headers<I, S>(names: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let set: HashSet<String> = names
+        .into_iter()
+        .map(|name| name.as_ref().to_ascii_lowercase())
+        .collect();
+    EXTRA_SENSITIVE_HEADERS.store(std::sync::Arc::new(set));
+}
+
 pub const REDACTED: &str = "REDACTED";
 
 fn is_sensitive_query_key(key: &str) -> bool {
@@ -84,6 +111,9 @@ fn is_sensitive_query_key(key: &str) -> bool {
 /// 🙈 Whether a header must be redacted before being logged.
 pub fn is_sensitive_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if EXTRA_SENSITIVE_HEADERS.load().contains(&lower) {
+        return true;
+    }
     if SENSITIVE_HEADERS.iter().any(|needle| lower == *needle) {
         return true;
     }
@@ -283,6 +313,16 @@ mod tests {
         for name in ["User-Agent", "Accept", "Content-Type", "X-Request-Id"] {
             assert!(!is_sensitive_header(name), "{name} should not be redacted");
         }
+    }
+
+    /// 🔐 A header named by `jwt { from_header … }` is a credential even when
+    /// its spelling carries no credential word.
+    #[test]
+    fn configuration_named_headers_are_sensitive() {
+        set_extra_sensitive_headers(["X-Assertion"]);
+        assert!(is_sensitive_header("x-assertion"));
+        assert!(is_sensitive_header("X-ASSERTION"));
+        set_extra_sensitive_headers(Vec::<String>::new());
     }
 
     /// A value that merely *contains* a sensitive word must not trigger

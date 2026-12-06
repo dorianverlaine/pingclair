@@ -1217,6 +1217,50 @@ pub fn refuse_unservable_handlers(config: &PingclairConfig) -> CompileResult<()>
     Ok(())
 }
 
+/// 🔐 Every request header a `jwt` handler reads its token from.
+///
+/// The access logger needs this set before the first request: `from_header`
+/// accepts any name, so `X-Assertion` carries a credential without looking
+/// like one to the suffix heuristic. The walk mirrors `refuse_unservable_handlers`
+/// because the handler tree is the same shape.
+pub fn jwt_token_headers(config: &PingclairConfig) -> Vec<String> {
+    fn walk(handler: &HandlerConfig, out: &mut Vec<String>) {
+        match handler {
+            HandlerConfig::Jwt(jwt) => out.push(jwt.from_header.clone()),
+            HandlerConfig::Pipeline { handlers }
+            | HandlerConfig::FirstMatch { handlers }
+            | HandlerConfig::HandlePath { handlers, .. } => {
+                for element in handlers {
+                    walk(&element.handler, out);
+                }
+            }
+            HandlerConfig::HandleErrors { errors } => {
+                for handler in errors.values().flatten() {
+                    walk(handler, out);
+                }
+            }
+            HandlerConfig::TryFiles { fallback, .. } => {
+                if let Some(fallback) = fallback.as_deref() {
+                    walk(fallback, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for server in &config.servers {
+        for route in &server.routes {
+            walk(&route.handler, &mut out);
+        }
+        for route in &server.error_routes {
+            for element in &route.handlers {
+                walk(&element.handler, &mut out);
+            }
+        }
+    }
+    out
+}
+
 // 📡 DNS-01 providers and challenge settings are validated in `crate::dns_providers`.
 
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {

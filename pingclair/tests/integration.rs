@@ -13648,6 +13648,98 @@ async fn test_php_fastcgi_canonical_directory_redirect() {
 
 /// 🏠 `hostnames` sends a host's access lines to its own destination and no other.
 ///
+/// 🔐 A `jwt { from_header X-Assertion }` makes that header a credential
+/// carrier even though its spelling carries no credential word. The JSON
+/// access log must redact it like `Authorization` and `Cookie`.
+#[tokio::test]
+async fn test_a_custom_jwt_header_is_redacted_in_the_json_access_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir
+        .path()
+        .join("access.log")
+        .to_str()
+        .unwrap()
+        .replace("\\", "/");
+
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            log {{
+                output file {log_path}
+                format json
+            }}
+
+            # 🛡️ Scope the handler to the route under test: a site-level `jwt`
+            # would also guard the readiness token and the server would never
+            # be considered up.
+            @private path /private
+            route @private {{
+                jwt {{
+                    from_header X-Assertion
+                    secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+                    algorithms HS256
+                }}
+                respond "ok" 200
+            }}
+        }}
+        "#
+    );
+
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+
+    let response = client
+        .get(server.url(0, "/private"))
+        .header("X-Assertion", "SENTINEL-ASSERTION-TOKEN")
+        .header("Authorization", "Bearer SENTINEL-AUTH-TOKEN")
+        .header("Cookie", "session=SENTINEL-COOKIE")
+        .send()
+        .await
+        .unwrap();
+    // The sentinel is not a valid JWT, so the handler fails closed; the access
+    // record is still written, which is exactly the path being tested.
+    assert_eq!(response.status(), 401);
+
+    // 🕰️ The writer thread owns the sink; poll rather than sleeping blind.
+    let mut body = String::new();
+    for _ in 0..50 {
+        body = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if body.contains("x-assertion") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        body.contains(r#""x-assertion":"REDACTED""#),
+        "the configured JWT header was not redacted:\n{body}"
+    );
+    for secret in [
+        "SENTINEL-ASSERTION-TOKEN",
+        "SENTINEL-AUTH-TOKEN",
+        "SENTINEL-COOKIE",
+    ] {
+        assert!(
+            !body.contains(secret),
+            "`{secret}` reached the access log:\n{body}"
+        );
+    }
+    for expected in [r#""authorization":"REDACTED""#, r#""cookie":"REDACTED""#] {
+        assert!(
+            body.contains(expected),
+            "`{expected}` must still be redacted:\n{body}"
+        );
+    }
+}
+
 /// Before this, every configured logger received every request: the field
 /// compiled, serialised, and decided nothing. The two files below are the
 /// difference — `a.example` must not appear in b's log, and vice versa.
