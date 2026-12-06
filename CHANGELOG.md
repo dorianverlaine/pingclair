@@ -14,6 +14,8 @@ fact.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-07
+
 ### 🛡️ Security
 
 - **The 0.2.5 backport closes the request-path findings that apply to the 0.2
