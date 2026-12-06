@@ -1,17 +1,3 @@
-# Changelog
-
-All notable changes to Pingclair are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-Pingclair is pre-1.0, so a **minor** bump is where breaking changes live; a
-patch bump promises nothing breaks.
-
-Releases before `0.2.0` predate this file. Their contents are recoverable from
-the tag history (`git log v0.1.6..v0.1.7`), but they were never written up, so
-nothing is claimed for them here rather than reconstructing them after the
-fact.
-
 ## [Unreleased]
 
 ## [0.3.0-alpha.4] - 2026-12-07
@@ -28,16 +14,6 @@ and [v0.3.0-alpha.3](https://github.com/dorianverlaine/pingclair/releases/tag/v0
 This section records the changes since `0.3.0-alpha.3`.
 
 ### 🛡️ Security
-
-- **A client can no longer delete headers this server injects by naming them in
-  `Connection`.** `request_header`, `forward_auth copy_headers`, and
-  `php_fastcgi header_up` wrote their values in `request_filter`, but the
-  hop-by-hop pass ran on a request cloned afterwards and removed every field the
-  client's `Connection` named — so `Connection: X-Auth-User` deleted the
-  authenticated value before the origin saw it. Client-nominated fields are now
-  removed at ingress, before any middleware, and `Connection` is reduced to
-  `close`, `keep-alive`, and `upgrade`; framing fields are never removed by that
-  pass. HTTP/2 and HTTP/3 were not affected. Reported as GHSA-689v-hjff-432m.
 
 - **The pre-release review and the Caddy-advisory comparison closed the rest
   of the request-path classes before 0.3.0.** Each item below has a regression
@@ -62,6 +38,20 @@ This section records the changes since `0.3.0-alpha.3`.
     `/.env/./` cannot reach `.env` past a suffix guard;
   - `file_server { hide … }` folds ASCII case, so a case-insensitive
     filesystem cannot serve `.GIT`/`.ENV` for `hide .git .env`.
+
+## [0.3.0-alpha.3] - 2026-12-06
+
+### 🛡️ Security
+
+- **A client can no longer delete headers this server injects by naming them in
+  `Connection`.** `request_header`, `forward_auth copy_headers`, and
+  `php_fastcgi header_up` wrote their values in `request_filter`, but the
+  hop-by-hop pass ran on a request cloned afterwards and removed every field the
+  client's `Connection` named — so `Connection: X-Auth-User` deleted the
+  authenticated value before the origin saw it. Client-nominated fields are now
+  removed at ingress, before any middleware, and `Connection` is reduced to
+  `close`, `keep-alive`, and `upgrade`; framing fields are never removed by that
+  pass. HTTP/2 and HTTP/3 were not affected. Reported as GHSA-689v-hjff-432m.
 
 ### 🔐 In-process `jwt` HTTP authentication handler
 
