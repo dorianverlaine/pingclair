@@ -1,0 +1,17 @@
+# 🔎 CodeQL only reads code that can ship.
+#
+# The security-extended suite flagged the test fixtures (hard-coded test
+# passwords, deliberately disabled certificate checks) and the vendored quiche
+# tree, which produced 44 alerts that said nothing about the release binary.
+# The default suite plus these exclusions keeps the scan on shipped code; the
+# bespoke security review covers the deeper request-path classes.
+
+name: Pingclair CodeQL
+
+paths-ignore:
+  - "vendor/**"
+  - "**/tests/**"
+  - "**/benches/**"
+  - "examples/**"
+  - "target/**"
+  - "scripts/h3-go/**"

@@ -289,6 +289,10 @@ def main() -> int:
     if secret_hits:
         print("❌ credential-shaped strings found inside cached artifacts:")
         for label, where in sorted(secret_hits.items()):
+            # CodeQL py/clear-text-logging-sensitive-data: `label` is a marker
+            # name ("credential value" or the canary variable), never the
+            # matched credential; `where[0]` is an object key and payload name.
+            # codeql[py/clear-text-logging-sensitive-data]
             print(f"   {label}: {len(where)} payload(s), first {where[0]}")
         verdict = 1
     if path_hits:
