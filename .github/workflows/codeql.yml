@@ -1,0 +1,87 @@
+# 🔎 Scheduled CodeQL analysis (advanced setup).
+#
+# 📌 This replaced GitHub's default setup on 2026-12-07. Default setup ran the
+# Rust database build on every push to `main`, and that build dominated the run
+# for a codebase whose security review already reads the Rust request path
+# closely. The weekly schedule keeps the scan — and the code-scanning alerts —
+# without putting a 30–60 minute job on every change.
+#
+# 🚫 Do not re-enable default setup: two scans of one commit produce duplicate
+# alerts, and the triggers would no longer be visible here.
+#
+# 🛡️ The workflow is deliberately not called by `blocking-ci.yml` or
+# `postmerge-ci.yml`; its result is advisory, not a merge gate. See
+# `.github/workflows/README.md`.
+
+name: CodeQL
+
+on:
+  schedule:
+    # 🗓️ Weekly, Monday 03:17 UTC. Off the hour so it does not compete with the
+    # nightly dependency audit.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            build: none
+          - language: actions
+            build: none
+          - language: go
+            build: autobuild
+          - language: rust
+            build: autobuild
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the Go toolchain this repository tests with
+        if: matrix.language == 'go'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # 🧰 v7.0.0
+        with:
+          go-version: "1.27.1"
+
+      - name: Use the pinned Rust toolchain
+        if: matrix.language == 'rust'
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (toolchain is an input; ignored on 1.99.x branch refs)
+        with:
+          toolchain: 1.99.0
+
+      - name: Install the BoringSSL build dependencies
+        if: matrix.language == 'rust'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libclang-dev ninja-build pkg-config
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+
+      - name: Autobuild
+        if: matrix.build == 'autobuild'
+        uses: github/codeql-action/autobuild@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5

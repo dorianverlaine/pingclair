@@ -32,8 +32,16 @@ workflow, so a red result never masks another.
 | `docs-lint.yml` | workflow_call | Markdown structure check via markdownlint-cli2 |
 | `blob-size-policy.yml` | workflow_call | 512 KB blob budget with an explicit allowlist |
 | `h3.yml` | workflow_call, dispatch | HTTP/3 curl interoperability and Go behavioral matrices |
+| `codeql.yml` | weekly schedule, dispatch | CodeQL analysis in advanced setup; deliberately outside both gates because the Rust database build is the slow part |
 | `freebsd.yml` | workflow_dispatch | Manual portability probe: builds the server and boots an example inside a real FreeBSD VM |
 | `release.yml` | push tag | Tag verification, native builds, checksums, multi-arch image |
+
+> 🔎 `codeql.yml` is the one analysis workflow not called by either gate. It
+> replaced GitHub's default setup on 2026-12-07: default setup ran the Rust
+> database build on every push to `main`, and that build dominated the run. The
+> weekly schedule keeps code-scanning alerts without putting that cost on every
+> change. Do not re-enable default setup; two scans of one commit produce
+> duplicate alerts.
 
 ## Rules for adding or changing checks
 
