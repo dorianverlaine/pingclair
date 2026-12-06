@@ -1526,6 +1526,7 @@ async fn test_the_origin_only_sees_headers_this_server_vouches_for() {
         .header("Proxy-Connection", "keep-alive")
         .header("Forwarded", "for=203.0.113.9;host=evil.test")
         .header("Proxy", "http://attacker.test:3128")
+        .header("CF-Connecting-IP", "203.0.113.9")
         .header("Connection", "X-Secret-Hop, X-Real-IP")
         .header("X-Secret-Hop", "gone")
         .header("Authorization", "Bearer real-token")
@@ -1573,6 +1574,16 @@ async fn test_the_origin_only_sees_headers_this_server_vouches_for() {
     assert!(
         echoed.contains("x-real-ip: 127.0.0.1"),
         "a client deleted one of our own headers by naming it in Connection:\n{echoed}"
+    );
+    // 🛡️ The client cannot choose the identity an origin or WAF reads from
+    // CF-Connecting-IP; the verified peer is what it sees.
+    assert!(
+        echoed.contains("cf-connecting-ip: 127.0.0.1"),
+        "CF-Connecting-IP was not rebuilt from the verified peer:\n{echoed}"
+    );
+    assert!(
+        !echoed.contains("203.0.113.9"),
+        "the client's forged CF-Connecting-IP reached the origin:\n{echoed}"
     );
 
     upstream_task.abort();
@@ -5690,6 +5701,58 @@ async fn test_pingclairfile_abort_answers_with_no_response() {
         aborted.is_err(),
         "`abort` must not produce a response of any kind; got {:?}",
         aborted.map(|response| response.status())
+    );
+}
+
+/// 🛡️ A method is a token, not a metric dimension. `WIBBLE7` must be counted
+/// under `other` rather than creating a series of its own.
+#[tokio::test]
+async fn test_an_extension_method_becomes_the_other_metric_label() {
+    let config = r#"
+        {
+            admin off
+            metrics {
+                per_host
+            }
+        }
+
+        http://__PINGCLAIR_TEST_LISTEN__ {
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            metrics /metrics
+            respond /hello "hello" 200
+        }
+    "#;
+    let mut server = TestServer::new_pingclairfile(config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+
+    let method = reqwest::Method::from_bytes(b"WIBBLE7").expect("a valid token");
+    let response = client
+        .request(method, server.url(0, "/hello"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let scrape = client
+        .get(server.url(0, "/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        scrape.contains("method=\"other\""),
+        "an extension method was not classified as other:\n{}",
+        &scrape[..scrape.len().min(600)]
+    );
+    assert!(
+        !scrape.contains("WIBBLE7"),
+        "the client's method spelling became a metric label:\n{}",
+        &scrape[..scrape.len().min(600)]
     );
 }
 

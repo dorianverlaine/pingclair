@@ -1841,12 +1841,62 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
             // ⏳ A zero TTL would admit entries that are stale on arrival, and an
             // unbounded one would pin a response past any plausible deployment.
             // Both are configuration mistakes rather than useful settings.
-            if let Some(cache) = &proxy.cache
-                && (cache.ttl_secs == 0 || cache.ttl_secs > 31_536_000)
-            {
-                return Err(CompileError::InvalidRoute {
-                    message: "cache ttl must be between 1 second and 365 days".to_string(),
-                });
+            if let Some(cache) = &proxy.cache {
+                if cache.ttl_secs == 0 || cache.ttl_secs > 31_536_000 {
+                    return Err(CompileError::InvalidRoute {
+                        message: "cache ttl must be between 1 second and 365 days".to_string(),
+                    });
+                }
+                // 🛡️ The cache key is the client's URL, computed before the
+                // proxy's request-dependent rewrite and `header_up` values are
+                // applied. If those can change the upstream resource, two
+                // clients asking for the same URL can receive each other's
+                // cached response — a tenant leak, not a cache miss. Refuse the
+                // combination until the key can express the resolved request.
+                // 📌 Static `header_up` values and site variables such as
+                // `{http.vars.tenant}` stay legal: the cache scope hashes the
+                // site configuration, so those do not vary per client. A value
+                // that reads the request itself does — `{http.request.header.*}`
+                // and `{http.auth.*}` are the two a tenant could steer.
+                let request_derived_header = |value: &str| {
+                    [
+                        "{http.request.",
+                        "{http.auth.",
+                        "{client_ip}",
+                        "{remote_host}",
+                        "{remote_port}",
+                        "{scheme}",
+                        "{host}",
+                        "{path}",
+                        "{method}",
+                        "{uri}",
+                        "{error.",
+                    ]
+                    .iter()
+                    .any(|prefix| value.contains(prefix))
+                };
+                let request_dependent = proxy
+                    .rewrite_uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.contains('{'))
+                    || proxy
+                        .headers_up
+                        .values()
+                        .any(|value| request_derived_header(value))
+                    || proxy
+                        .headers_up_add
+                        .values()
+                        .flatten()
+                        .any(|value| request_derived_header(value));
+                if request_dependent {
+                    return Err(CompileError::InvalidRoute {
+                        message: "cache cannot be combined with a request-dependent \
+                                  `rewrite` or `header_up` on the same proxy: the cache \
+                                  key is the client URL and would conflate responses for \
+                                  different upstream resources"
+                            .to_string(),
+                    });
+                }
             }
 
             let retry = &proxy.retry;
