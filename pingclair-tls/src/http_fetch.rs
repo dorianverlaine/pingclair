@@ -10,6 +10,7 @@
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
+use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -45,7 +46,8 @@ impl BoundedHttpClient {
         })
     }
 
-    /// 📥 Fetches a UTF-8 text resource within `timeout` and `max_bytes`.
+    /// 📥 Fetches a UTF-8 text resource within `timeout` and `max_bytes`,
+    /// sending `Accept: text/plain`.
     ///
     /// Rejects non-HTTPS URLs unless the authority is explicitly loopback
     /// (`127.0.0.1`, `[::1]`, or `localhost`), rejects non-2xx responses (with
@@ -57,69 +59,107 @@ impl BoundedHttpClient {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<String, String> {
+        self.fetch_text_with_accept(url, "text/plain", timeout, max_bytes)
+            .await
+    }
+
+    /// 📥 Fetches a UTF-8 text resource with an explicit `Accept` header value,
+    /// enforcing the same TLS, timeout, status, and byte-ceiling guardrails.
+    pub async fn fetch_text_with_accept(
+        &self,
+        url: &str,
+        accept: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        let accept_value = HeaderValue::from_str(accept)
+            .map_err(|error| format!("invalid Accept header value `{accept}`: {error}"))?;
         let uri: Uri = url
             .parse()
             .map_err(|error| format!("invalid URL `{url}`: {error}"))?;
         validate_fetch_uri(&uri, url)?;
 
-        tokio::time::timeout(timeout, self.fetch_text_inner(uri, max_bytes))
+        tokio::time::timeout(timeout, self.fetch_text_inner(uri, accept_value, max_bytes))
             .await
-            .map_err(|_| format!("request to {url} timed out after {}ms", timeout.as_millis()))?
+            .map_err(|_| {
+                format!(
+                    "request to {} timed out after {}ms",
+                    safe_url_str(url),
+                    timeout.as_millis()
+                )
+            })?
     }
 
-    async fn fetch_text_inner(&self, uri: Uri, max_bytes: usize) -> Result<String, String> {
+    async fn fetch_text_inner(
+        &self,
+        uri: Uri,
+        accept: HeaderValue,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        let display_url = safe_uri_display(&uri);
         let request = Request::builder()
             .method(Method::GET)
             .uri(&uri)
-            .header("accept", "text/plain")
+            .header(HeaderName::from_static("accept"), accept)
             .header(
                 "user-agent",
                 concat!("pingclair/", env!("CARGO_PKG_VERSION")),
             )
             .body(Full::new(Bytes::new()))
-            .map_err(|error| format!("failed to build GET request for {uri}: {error}"))?;
+            .map_err(|error| format!("failed to build GET request for {display_url}: {error}"))?;
 
         let response = self
             .client
             .request(request)
             .await
-            .map_err(|error| format!("request to {uri} failed: {error}"))?;
+            .map_err(|error| format!("request to {display_url} failed: {error}"))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("{uri} returned HTTP status {status}"));
+            return Err(format!("{display_url} returned HTTP status {status}"));
         }
 
         let mut body = response.into_body();
         let mut collected = Vec::new();
         while let Some(frame) = body.frame().await {
-            let frame =
-                frame.map_err(|error| format!("reading body from {uri} failed: {error}"))?;
+            let frame = frame
+                .map_err(|error| format!("reading body from {display_url} failed: {error}"))?;
             let Some(chunk) = frame.data_ref() else {
                 continue;
             };
             if collected.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(format!(
-                    "response from {uri} exceeded limit of {max_bytes} bytes"
+                    "response from {display_url} exceeded limit of {max_bytes} bytes"
                 ));
             }
             collected.extend_from_slice(chunk);
         }
 
         String::from_utf8(collected)
-            .map_err(|error| format!("response from {uri} was not valid UTF-8: {error}"))
+            .map_err(|error| format!("response from {display_url} was not valid UTF-8: {error}"))
     }
+}
+
+/// 🔐 Strips query strings and fragments before placing a URL in logs or errors.
+pub(crate) fn safe_url_str(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
+fn safe_uri_display(uri: &Uri) -> String {
+    let rendered = uri.to_string();
+    safe_url_str(&rendered).to_string()
 }
 
 /// 🔒 Allows `https://` everywhere and plain `http://` only for loopback test mocks.
 fn validate_fetch_uri(uri: &Uri, raw: &str) -> Result<(), String> {
+    let display = safe_url_str(raw);
     match uri.scheme_str() {
         Some("https") => Ok(()),
         Some("http") if is_loopback_uri(uri) => Ok(()),
         Some("http") => Err(format!(
-            "refusing insecure cleartext HTTP URL `{raw}` for non-loopback host"
+            "refusing insecure cleartext HTTP URL `{display}` for non-loopback host"
         )),
         other => Err(format!(
-            "unsupported URL scheme `{}` for `{raw}`",
+            "unsupported URL scheme `{}` for `{display}`",
             other.unwrap_or("")
         )),
     }
@@ -258,5 +298,42 @@ mod tests {
             .await
             .expect_err("slow peer must time out");
         assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sends_custom_accept_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&req[..n]).into_owned());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"keys\":[]}")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = BoundedHttpClient::new().expect("client");
+        let url = format!("http://{addr}/jwks.json");
+        let body = client
+            .fetch_text_with_accept(
+                &url,
+                "application/jwk-set+json, application/json",
+                Duration::from_secs(2),
+                1024,
+            )
+            .await
+            .expect("jwks fetch must succeed");
+        assert_eq!(body, "{\"keys\":[]}");
+
+        let raw_request = rx.await.expect("captured request").to_ascii_lowercase();
+        assert!(
+            raw_request.contains("accept: application/jwk-set+json, application/json\r\n"),
+            "missing custom Accept header in:\n{raw_request}"
+        );
     }
 }
