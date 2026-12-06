@@ -7778,6 +7778,13 @@ impl ProxyHttp for PingclairProxy {
             session.req_header_mut().remove_header(name.as_str());
         }
 
+        // 🧹 Client `Connection` tokens stop here, before any handler can write
+        // a header this server owns. The outbound strip reads that same list, so
+        // a client naming `X-Auth-User` must lose its own field before
+        // `forward_auth copy_headers` or `request_header` supplies the real one;
+        // otherwise the upstream pass would delete both.
+        crate::http_policy::strip_connection_nominated_fields(session.req_header_mut());
+
         // 🧭 Resolve `.` and `..` before anything routes on the path, so this
         // proxy and the origin agree on which resource was asked for. nginx and
         // Caddy both do this — and both leave interior empty segments alone,
