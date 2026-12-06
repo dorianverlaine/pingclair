@@ -76,7 +76,10 @@ example.com:8080 {
     # keeps SSE / LLM-style endpoints responsive through the proxy.
     handle /api/* {
         reverse_proxy localhost:3000 localhost:3001 {
-            header_up X-Forwarded-Host {host}
+            # 🛡️ Static only: the cache key is the client URL, so a
+            # request-derived value could serve one client's response to
+            # another. The automatic X-Forwarded-Host is still set.
+            header_up X-Api-Version "2026-01"
             flush_interval -1
             transport http {
                 read_timeout 300s

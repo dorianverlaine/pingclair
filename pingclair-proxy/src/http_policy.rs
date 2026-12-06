@@ -1704,6 +1704,29 @@ impl<'a> OutboundRequestFilter<'a> {
     }
 }
 
+/// 🧹 Response fields that never cross a hop when the upstream answered with
+/// `101 Switching Protocols`.
+///
+/// `Upgrade`, `Connection: Upgrade`, and `Sec-WebSocket-*` are deliberately
+/// absent: the tunnel needs them. `Set-Cookie` is end-to-end and stays.
+pub(crate) const HOP_BY_HOP_RESPONSE: &[&str] = &[
+    "alt-svc",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+];
+
+/// 🧹 Removes the standard hop-by-hop response set from a 101.
+pub(crate) fn strip_hop_by_hop_response_headers(response: &mut pingora_http::ResponseHeader) {
+    for name in HOP_BY_HOP_RESPONSE {
+        response.remove_header(*name);
+    }
+}
+
 /// 🔎 The fields a message's own `Connection` named.
 ///
 /// RFC 9110 §7.6.1 requires an intermediary to remove every field listed in

@@ -6577,17 +6577,19 @@ async fn reverse_proxy_upstream(
             ));
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
-                if matches!(
-                    lower,
-                    "connection"
-                        | "keep-alive"
-                        | "transfer-encoding"
-                        | "te"
-                        | "trailer"
-                        | "upgrade"
-                ) || intercept_remove
-                    .iter()
-                    .any(|removed| removed.eq_ignore_ascii_case(lower))
+                if crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
+                    || matches!(
+                        lower,
+                        "connection"
+                            | "keep-alive"
+                            | "transfer-encoding"
+                            | "te"
+                            | "trailer"
+                            | "upgrade"
+                    )
+                    || intercept_remove
+                        .iter()
+                        .any(|removed| removed.eq_ignore_ascii_case(lower))
                 {
                     continue;
                 }
