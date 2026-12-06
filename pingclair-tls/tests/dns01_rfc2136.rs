@@ -61,13 +61,24 @@ impl Drop for MockDnsServer {
 
 impl MockDnsServer {
     async fn start(zones: &[&str], alg: TsigAlgorithm, key: &[u8], key_name: &str) -> Self {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind loopback UDP");
-        let addr = udp.local_addr().expect("UDP local addr");
-        let tcp = TcpListener::bind(addr)
-            .await
-            .expect("bind matching loopback TCP port");
+        let (udp, tcp, addr) = {
+            // 🔁 Linux's TCP and UDP ephemeral port tables are independent, so a
+            // free UDP port may already be held in TCP by a concurrent test or
+            // TIME_WAIT socket. Bind TCP first and retry until UDP matches,
+            // mirroring `reserve_loopback_listener` in `pingclair/tests/integration.rs`.
+            let mut bound = None;
+            for _ in 0..64 {
+                let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind loopback TCP");
+                let addr = tcp.local_addr().expect("TCP local addr");
+                if let Ok(udp) = UdpSocket::bind(addr).await {
+                    bound = Some((udp, tcp, addr));
+                    break;
+                }
+            }
+            bound.expect("no loopback port was free on both TCP and UDP after 64 attempts")
+        };
 
         let signer = TSigner::new(
             key.to_vec(),

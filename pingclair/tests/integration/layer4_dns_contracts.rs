@@ -161,7 +161,7 @@ async fn dns_timeout_and_shutdown_release_tcp_workers_while_existing_tunnels_sur
     timeout(Duration::from_secs(40), async {
         let mode = Arc::new(AtomicU8::new(0));
         let control = mode.clone();
-        let dns = dns::Dns::new(move |query| {
+        let (dns, tcp) = dns::Dns::with_tcp(move |query| {
             let mut reply = dns::response(query);
             if control.load(Ordering::Acquire) == 1 {
                 reply.metadata.truncation = true;
@@ -175,7 +175,6 @@ async fn dns_timeout_and_shutdown_release_tcp_workers_while_existing_tunnels_sur
             reply
         })
         .await;
-        let tcp = AsyncListener::bind(dns.address).await.unwrap();
         enum Event {
             Accepted(Instant),
             Closed(Instant),
