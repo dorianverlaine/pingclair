@@ -2841,6 +2841,7 @@ fn h3_element_matcher_verdict(
         .and_then(|v| v.to_str().ok())
         .map(authority_host)
         .unwrap_or("");
+    let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
@@ -2848,7 +2849,8 @@ fn h3_element_matcher_verdict(
         host,
         addresses,
         protocol: "https",
-        vars: Some(request_vars.values_mut()),
+        vars: Some(vars),
+        auth_claims,
     };
     evaluate_verdict(compiled, &mut request)
 }
@@ -2873,6 +2875,7 @@ fn h3_resolve_try_files(
         .and_then(|value| value.to_str().ok())
         .map(authority_host)
         .unwrap_or("");
+    let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
@@ -2880,7 +2883,8 @@ fn h3_resolve_try_files(
         host,
         addresses,
         protocol: "https",
-        vars: Some(request_vars.values_mut()),
+        vars: Some(vars),
+        auth_claims,
     };
     match pingclair_core::server::evaluate_file_matcher(&mut request, files, root, None, &[]) {
         MatcherVerdict::Match => request_vars
@@ -3209,14 +3213,22 @@ async fn plan_h3_handler_with_connector(
             // would end up gating everything the route sets.
             let mut block = ResponseHeaderPolicy::default();
             for entry in replace {
-                match state.route_regex_arc(route_index, &entry.search_regexp) {
-                    Some(pattern) => {
-                        block.replace(entry.field.clone(), pattern, entry.replace.clone())
-                    }
-                    None => tracing::warn!(
-                        pattern = %entry.search_regexp,
-                        "🚫 header replace pattern missing from the active configuration"
-                    ),
+                if let Some((pattern, replacement)) = crate::server::compiled_header_replacement(
+                    state,
+                    route_index,
+                    error_scope.map(|scope| scope.route),
+                    entry,
+                    request_header,
+                    Some(verified_client_ip),
+                    "https",
+                    request_vars,
+                ) {
+                    block.replace_template(
+                        entry.field.clone(),
+                        pattern,
+                        pingclair_core::config::ConfigText::Template(entry.replace.clone()),
+                        replacement,
+                    );
                 }
             }
             // 📝 Use the same literal/template gate as the H1/H2 response path.
@@ -3231,16 +3243,16 @@ async fn plan_h3_handler_with_connector(
                 .into_owned()
             };
             for (name, value) in set {
-                block.set(name, resolve(value));
+                block.set_template(name, value, resolve(value));
             }
             // 📋 Every value of every `+Name` line, in order (#276).
             for (name, values) in add {
                 for value in values {
-                    block.add(name, resolve(value));
+                    block.add_template(name, value, resolve(value));
                 }
             }
             for (name, value) in default_set {
-                block.set_if_absent(name, resolve(value));
+                block.set_if_absent_template(name, value, resolve(value));
             }
             for name in remove {
                 block.remove(name);
@@ -3545,6 +3557,47 @@ async fn plan_h3_handler_with_connector(
                         pingclair_core::server::basic_auth_challenge(realm),
                     )],
                 }))
+            }
+        }
+        HandlerConfig::Jwt(jwt) => {
+            match state
+                .jwt_plan_for(jwt)
+                .map(|plan| plan.verify_request(&request_header.headers))
+            {
+                Some(Ok(claims)) => {
+                    request_vars.set_auth_claims(claims);
+                    if response_policy.has_deferred_auth() {
+                        response_policy.refresh_auth_placeholders(&|template| {
+                            resolve_caddy_placeholders(
+                                template,
+                                request_header,
+                                Some(verified_client_ip),
+                                "https",
+                                request_vars,
+                            )
+                            .into_owned()
+                        });
+                    }
+                    Ok(H3Plan::Continue)
+                }
+                Some(Err(rejection)) => Ok(H3Plan::Respond(H3ImmediateResponse {
+                    status: 401,
+                    body: "Unauthorized".to_string(),
+                    headers: vec![(
+                        "www-authenticate".to_string(),
+                        rejection.www_authenticate.to_string(),
+                    )],
+                })),
+                None => {
+                    tracing::error!(
+                        "🚫 jwt handler missing precompiled ProxyState plan on H3; failing closed with 401"
+                    );
+                    Ok(H3Plan::Respond(H3ImmediateResponse {
+                        status: 401,
+                        body: "Unauthorized".to_string(),
+                        headers: vec![("www-authenticate".to_string(), "Bearer".to_string())],
+                    }))
+                }
             }
         }
         HandlerConfig::AccessControl(_) | HandlerConfig::RateLimit { .. } => {
@@ -4333,6 +4386,7 @@ async fn handle_request_inner(
                         addresses,
                         protocol: "https",
                         vars: Some(request_vars.values_mut()),
+                        auth_claims: None,
                     };
                     evaluate(compiled, &mut request)
                 }
@@ -4446,6 +4500,7 @@ async fn handle_request_inner(
                 addresses,
                 protocol: "https",
                 vars: Some(request_vars.values_mut()),
+                auth_claims: None,
             };
             state.allows_access(route_index, &verified_client_ip_text, &mut guard_request)
         };
@@ -4470,6 +4525,7 @@ async fn handle_request_inner(
                 addresses,
                 protocol: "https",
                 vars: Some(request_vars.values_mut()),
+                auth_claims: None,
             };
             state.charge_rate_limits(route_index, &verified_client_ip_text, &mut guard_request)
         };

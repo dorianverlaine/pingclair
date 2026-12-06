@@ -7,6 +7,7 @@ mod address_policy;
 mod bind;
 mod domain;
 mod ip_ranges;
+mod jwt;
 mod layer4;
 mod layer4_dynamic;
 mod listener_tls;
@@ -28,6 +29,7 @@ pub use domain::{
     normalize_strict_domain_host,
 };
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
+pub use jwt::{CompiledJwtSpec, build_jwt_verifier_spec};
 pub use layer4::{Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher};
 pub use layer4_dynamic::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};
 pub use listener_tls::{
@@ -35,6 +37,7 @@ pub use listener_tls::{
     validate_public_issuance_names,
 };
 pub use loader::ConfigLoader;
+pub use pingclair_tls::jwt::JwtAlgorithm;
 pub use secret::SecretString;
 pub use shared_ports::{FoldedListener, SharedPortConflict, SharedPortFold, covering_wildcard};
 pub use text::{ConfigText, TextSegment, TextSource};

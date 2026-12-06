@@ -799,6 +799,7 @@ pub(super) fn handler_directive_name(handler: &Handler) -> &'static str {
         Handler::Rewrite(rewrite) => rewrite.directive,
         Handler::TryFiles(_) => "try_files",
         Handler::BasicAuth(_) => "basic_auth",
+        Handler::Jwt(_) => "jwt",
         Handler::Templates => "templates",
         Handler::Handle(_) | Handler::HandleGroup(_) => "handle",
         // 🛣️ `handle_path` is `handle` with the matched prefix stripped, and
@@ -879,6 +880,7 @@ pub(super) fn handler_has_terminal(handler: &Handler) -> bool {
         | Handler::RequestHeaders(_)
         | Handler::RequestBody(_)
         | Handler::BasicAuth(_)
+        | Handler::Jwt(_)
         | Handler::RateLimit(_)
         | Handler::Rewrite(_)
         | Handler::TryFiles(_)

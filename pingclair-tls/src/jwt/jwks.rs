@@ -162,6 +162,7 @@ pub struct JwksFeed {
     snapshot: ArcSwapOption<JwksSnapshot>,
     stale: AtomicBool,
     consecutive_failures: AtomicU64,
+    refresh_lock: tokio::sync::Mutex<()>,
     salt: u64,
 }
 
@@ -188,6 +189,7 @@ impl JwksFeed {
             snapshot: ArcSwapOption::empty(),
             stale: AtomicBool::new(false),
             consecutive_failures: AtomicU64::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
             salt: unix_now_nanos(),
         })
     }
@@ -212,6 +214,11 @@ impl JwksFeed {
         self.stale.load(Ordering::Acquire)
     }
 
+    /// 🔑 Reports whether at least one validated JWKS snapshot has loaded.
+    pub fn has_snapshot(&self) -> bool {
+        self.snapshot.load().is_some()
+    }
+
     /// 🔢 Returns the count of consecutive failed refresh attempts since the last success.
     pub fn consecutive_failures(&self) -> u64 {
         self.consecutive_failures.load(Ordering::Acquire)
@@ -233,6 +240,15 @@ impl JwksFeed {
         Ok(Arc::clone(&snap.keys))
     }
 
+    /// ☁️ Warms the snapshot once before listeners bind, skipping if another task already loaded keys.
+    pub async fn warm_once(&self) -> Result<usize, String> {
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(snap) = self.snapshot.load_full() {
+            return Ok(snap.keys.len());
+        }
+        self.refresh_locked_at(Instant::now()).await
+    }
+
     /// 🔄 Fetches, validates, and atomically publishes the remote JWKS, preserving previous keys
     /// on any network, HTTP status, size, or JSON/key error.
     pub async fn refresh_once(&self) -> Result<usize, String> {
@@ -241,6 +257,11 @@ impl JwksFeed {
 
     /// 🧪 Deterministic clock variant of [`Self::refresh_once`] for outage and recovery tests.
     pub async fn refresh_once_at(&self, now: Instant) -> Result<usize, String> {
+        let _guard = self.refresh_lock.lock().await;
+        self.refresh_locked_at(now).await
+    }
+
+    async fn refresh_locked_at(&self, now: Instant) -> Result<usize, String> {
         let result = self.fetch_and_parse().await;
         match result {
             Ok(key_set) => {

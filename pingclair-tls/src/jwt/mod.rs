@@ -29,7 +29,7 @@ pub use jwks::{
     DEFAULT_JWKS_MAX_STALENESS, DEFAULT_JWKS_REFRESH_INTERVAL, DEFAULT_JWKS_TIMEOUT, JwksFeed,
     JwksFeedConfig, JwksRefreshGuard, MAX_JWKS_BYTES,
 };
-pub use keys::{KeySet, VerificationKey, parse_jwks_json};
+pub use keys::{KeySet, VerificationKey, decode_hmac_secret_base64, parse_jwks_json};
 pub use pem::parse_pem_public_key;
 
 /// 📏 Maximum compact JWT length accepted for verification (16 KiB).
@@ -56,17 +56,29 @@ pub enum KeyFamily {
 /// 🔐 Supported JWS signing algorithms; `alg: none` is omitted by design so it cannot exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JwtAlgorithm {
+    #[serde(rename = "HS256")]
     Hs256,
+    #[serde(rename = "HS384")]
     Hs384,
+    #[serde(rename = "HS512")]
     Hs512,
+    #[serde(rename = "RS256")]
     Rs256,
+    #[serde(rename = "RS384")]
     Rs384,
+    #[serde(rename = "RS512")]
     Rs512,
+    #[serde(rename = "PS256")]
     Ps256,
+    #[serde(rename = "PS384")]
     Ps384,
+    #[serde(rename = "PS512")]
     Ps512,
+    #[serde(rename = "ES256")]
     Es256,
+    #[serde(rename = "ES384")]
     Es384,
+    #[serde(rename = "EdDSA")]
     EdDsa,
 }
 
@@ -198,6 +210,21 @@ impl AlgorithmAllowlist {
         )
     }
 
+    /// 🛡️ Complete asymmetric allowlist (`RS*`, `PS*`, `ES*`, `EdDSA`) for JWKS configs omitting `algorithms`.
+    pub const fn all_asymmetric() -> Self {
+        Self(
+            (1u16 << (JwtAlgorithm::Rs256 as u8))
+                | (1u16 << (JwtAlgorithm::Rs384 as u8))
+                | (1u16 << (JwtAlgorithm::Rs512 as u8))
+                | (1u16 << (JwtAlgorithm::Ps256 as u8))
+                | (1u16 << (JwtAlgorithm::Ps384 as u8))
+                | (1u16 << (JwtAlgorithm::Ps512 as u8))
+                | (1u16 << (JwtAlgorithm::Es256 as u8))
+                | (1u16 << (JwtAlgorithm::Es384 as u8))
+                | (1u16 << (JwtAlgorithm::EdDsa as u8)),
+        )
+    }
+
     /// 🛡️ Default symmetric allowlist (`HS256`) when an HMAC key omits `algorithms`.
     pub const fn default_symmetric() -> Self {
         Self(1u16 << (JwtAlgorithm::Hs256 as u8))
@@ -222,6 +249,38 @@ impl AlgorithmAllowlist {
         JwtAlgorithm::ALL
             .into_iter()
             .filter(move |&alg| self.contains(alg))
+    }
+
+    /// 🛡️ Infers the strictest allowlist matching the configured static verification keys.
+    ///
+    /// Rejects key sets that mix symmetric and asymmetric keys so a missing `algorithms`
+    /// option cannot quietly weaken symmetric/asymmetric isolation.
+    pub fn infer_from_key_set(key_set: &KeySet) -> Result<Self, String> {
+        let mut mask = 0u16;
+        let mut has_sym = false;
+        let mut has_asym = false;
+        for key in key_set.keys() {
+            for alg in JwtAlgorithm::ALL {
+                if key.supports_algorithm(alg) {
+                    mask |= alg.bit();
+                    if alg.is_symmetric() {
+                        has_sym = true;
+                    } else {
+                        has_asym = true;
+                    }
+                }
+            }
+        }
+        if mask == 0 {
+            return Err("configured JWT keys do not support any enabled algorithm".to_string());
+        }
+        if has_sym && has_asym {
+            return Err(
+                "configured static JWT keys mix symmetric and asymmetric key families; configure `algorithms` separately per route"
+                    .to_string(),
+            );
+        }
+        Ok(Self(mask))
     }
 }
 

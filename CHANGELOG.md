@@ -14,6 +14,14 @@ fact.
 
 ## [Unreleased]
 
+### 🔐 In-process `jwt` HTTP authentication handler
+
+Added the native `jwt { ... }` HTTP handler so bearer tokens are verified in-process without a `forward_auth` round trip (#359):
+
+- **Cryptographic JWS & claim validation:** supports `HS256`/`HS384`/`HS512` symmetric HMAC secrets (`secret`) and `RS256`/`RS384`/`RS512`/`PS256`/`PS384`/`PS512`/`ES256`/`ES384`/`EdDSA` asymmetric verification via static keys (`jwks_file`, `public_key`, `public_key_file`) or background-polled JWKS (`jwks_url`). Disallowed algorithms and `alg: none` are rejected before any key lookup, symmetric and asymmetric keys cannot mix in one allowlist, `exp`/`nbf`/`iss`/`aud` are enforced with configurable `clock_skew`, and verified claims populate `{http.auth.claims.*}` (and `{http.auth.user.id}` fallback) across `@vars`, `header`, `request_header`, `reverse_proxy { header_up ... }`, `respond`, and FastCGI `REMOTE_USER`.
+- **Bounded JWKS lifecycle & fail-closed H1/H2/H3 parity:** `jwks_url` is fetched off the request path on a jittered cadence, retains previously valid keys across upstream outages up to `jwks_max_staleness` (default 24h), and fails closed with `401 Unauthorized` and `WWW-Authenticate: Bearer` challenges on both HTTP/1/HTTP/2 and HTTP/3 without falling through to later handlers.
+- **Secret masking & `#356` diagnostics:** Admin `/config` redacts HMAC `secret_base64` fields while preserving safe read-modify-write reloads when `(alg, kid)` remain unchanged, `JwtClaims`/`VerificationKey`/`JwksFeed` mask secrets and PII in `Debug`, and `pingclair list-modules` / `adapt --report` register `pingclair.handlers.jwt` against `github.com/ggicci/caddy-jwt`.
+
 ### 📡 Complete DNS-01 driver family: Route 53, DigitalOcean, Hetzner, deSEC, DuckDNS, RFC 2136, and `exec`
 
 Completed the DNS-01 provider family so automated HTTPS and wildcard issuance work across hosted DNS APIs, self-hosted authoritative servers, and external ACME shell hooks (#357):

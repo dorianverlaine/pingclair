@@ -1052,3 +1052,27 @@ fn handles_key_selection_jwk_types_and_edge_rejections() {
     .to_string();
     assert_eq!(parse_jwks_json(&local_oct, true).unwrap().len(), 1);
 }
+
+#[test]
+fn jwt_algorithm_serde_uses_standard_jwa_names() {
+    let cases = [
+        (JwtAlgorithm::Hs256, "\"HS256\""),
+        (JwtAlgorithm::Hs384, "\"HS384\""),
+        (JwtAlgorithm::Hs512, "\"HS512\""),
+        (JwtAlgorithm::Rs256, "\"RS256\""),
+        (JwtAlgorithm::Rs384, "\"RS384\""),
+        (JwtAlgorithm::Rs512, "\"RS512\""),
+        (JwtAlgorithm::Ps256, "\"PS256\""),
+        (JwtAlgorithm::Ps384, "\"PS384\""),
+        (JwtAlgorithm::Ps512, "\"PS512\""),
+        (JwtAlgorithm::Es256, "\"ES256\""),
+        (JwtAlgorithm::Es384, "\"ES384\""),
+        (JwtAlgorithm::EdDsa, "\"EdDSA\""),
+    ];
+    for (alg, encoded) in cases {
+        assert_eq!(serde_json::to_string(&alg).unwrap(), encoded);
+        assert_eq!(serde_json::from_str::<JwtAlgorithm>(encoded).unwrap(), alg);
+    }
+    assert!(serde_json::from_str::<JwtAlgorithm>("\"none\"").is_err());
+    assert!(serde_json::from_str::<JwtAlgorithm>("\"Rs256\"").is_err());
+}

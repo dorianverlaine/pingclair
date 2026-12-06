@@ -21,6 +21,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     let text = String::from_utf8_lossy(&packages.stdout);
     assert!(
+        text.contains("pingclair.handlers.jwt pingclair caddy_module=github.com/ggicci/caddy-jwt"),
+        "expected jwt package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains(
             "pingclair.handlers.rate_limit pingclair caddy_module=github.com/mholt/caddy-ratelimit"
         ),
@@ -122,6 +126,7 @@ fn cli_list_modules_packages_reads_registry_packages() {
             .is_none()
     );
     for (name, caddy_pkg) in [
+        ("pingclair.handlers.jwt", "github.com/ggicci/caddy-jwt"),
         (
             "pingclair.handlers.rate_limit",
             "github.com/mholt/caddy-ratelimit",

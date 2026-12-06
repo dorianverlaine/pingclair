@@ -1386,6 +1386,18 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 || provider.settings.values().any(masked)
                 || provider.env.values().any(masked)
         })
+        || config.servers.iter().any(|server| {
+            server
+                .routes
+                .iter()
+                .any(|route| handler_carries_masked_jwt_secret(&route.handler, &masked))
+                || server.error_routes.iter().any(|error_route| {
+                    error_route
+                        .handlers
+                        .iter()
+                        .any(|el| handler_carries_masked_jwt_secret(&el.handler, &masked))
+                })
+        })
     {
         return Err(CompileError::InvalidServer {
             message: format!(
@@ -1683,6 +1695,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         for route in &server.routes {
             validate_proxy_protection_handler(&route.handler)?;
             validate_basic_auth_credentials(&route.handler)?;
+            validate_jwt_handler(&route.handler)?;
             validate_subrequest_handler(&route.handler)?;
             validate_map_handler(&route.handler)?;
             reject_unimplemented_handler(&route.handler)?;
@@ -1697,6 +1710,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
         for error_route in &server.error_routes {
             for element in &error_route.handlers {
                 validate_basic_auth_credentials(&element.handler)?;
+                validate_jwt_handler(&element.handler)?;
                 validate_subrequest_handler(&element.handler)?;
                 validate_map_handler(&element.handler)?;
                 reject_unimplemented_handler(&element.handler)?;
@@ -2154,6 +2168,7 @@ fn reject_unimplemented_handler(handler: &HandlerConfig) -> CompileResult<()> {
         | HandlerConfig::LogSkip
         | HandlerConfig::Vars { .. }
         | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::Jwt(_)
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AcmeServer(_)
@@ -2349,8 +2364,76 @@ fn validate_basic_auth_credentials(handler: &HandlerConfig) -> CompileResult<()>
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AccessControl(_)
+        | HandlerConfig::Jwt(_)
         | HandlerConfig::AcmeServer(_)
         | HandlerConfig::Templates { .. } => Ok(()),
+    }
+}
+
+/// 🔐 Returns true when a handler tree holds a `jwt` signer secret still set
+/// to the Admin API mask placeholder.
+fn handler_carries_masked_jwt_secret(
+    handler: &HandlerConfig,
+    masked: &impl Fn(&pingclair_core::config::SecretString) -> bool,
+) -> bool {
+    match handler {
+        HandlerConfig::Jwt(jwt) => {
+            jwt.jwks_url.as_deref().is_some_and(|url| {
+                url.split_once('?').is_some_and(|(_, query)| {
+                    query == pingclair_core::config::SecretString::REDACTED
+                })
+            }) || jwt
+                .signers
+                .iter()
+                .filter_map(|signer| signer.secret_base64.as_ref())
+                .any(masked)
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => handlers
+            .iter()
+            .any(|el| handler_carries_masked_jwt_secret(&el.handler, masked)),
+        HandlerConfig::HandleErrors { errors } => errors
+            .values()
+            .flatten()
+            .any(|inner| handler_carries_masked_jwt_secret(inner, masked)),
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => handler_carries_masked_jwt_secret(fallback, masked),
+        _ => false,
+    }
+}
+
+/// 🔐 Validates every `jwt` handler in a route tree using the shared core builder.
+fn validate_jwt_handler(handler: &HandlerConfig) -> CompileResult<()> {
+    match handler {
+        HandlerConfig::Jwt(jwt) => {
+            pingclair_core::config::build_jwt_verifier_spec(jwt)
+                .map_err(|message| CompileError::InvalidRoute { message })?;
+            Ok(())
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_jwt_handler(&element.handler)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_jwt_handler(inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => validate_jwt_handler(fallback),
+        _ => Ok(()),
     }
 }
 
@@ -4313,6 +4396,8 @@ fn compile_handler(
                 credentials,
             })
         }
+
+        Handler::Jwt(config) => Ok(HandlerConfig::Jwt(Box::new(config.clone()))),
 
         Handler::RateLimit(config) => Ok(HandlerConfig::RateLimit {
             requests: config.requests,

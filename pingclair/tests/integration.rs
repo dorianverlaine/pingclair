@@ -71,6 +71,10 @@ mod geoip;
 #[path = "integration/markdown_negotiation.rs"]
 mod markdown_negotiation;
 
+// 🔐 In-process JWT verification, JWKS lifecycle, and claim placeholders (#359).
+#[path = "integration/jwt_auth.rs"]
+mod jwt_auth;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

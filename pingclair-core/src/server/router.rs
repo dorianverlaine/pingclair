@@ -27,6 +27,8 @@ pub struct MatcherRequest<'a> {
     /// the `vars` and regexp matchers. `None` means nothing is visible,
     /// which matches nothing.
     pub vars: Option<&'a mut std::collections::BTreeMap<String, String>>,
+    /// 🔐 Verified JWT claims attached after a `jwt` handler accepted the request.
+    pub auth_claims: Option<&'a pingclair_tls::jwt::JwtClaims>,
 }
 
 /// 🌐 The two addresses a request is known by, which the `client_ip` and
@@ -336,6 +338,7 @@ impl Router {
             addresses,
             protocol,
             vars,
+            auth_claims: None,
         };
 
         // 🛡️ Route paths are compared with escapes decoded, like every
@@ -951,6 +954,7 @@ pub const MATCHER_PLACEHOLDERS: &[&str] = &[
     "http.request.method",
     "http.request.remote.host",
     "http.request.client_ip",
+    "http.auth.user.id",
 ];
 
 /// 🧭 The placeholder prefixes a matcher may resolve.
@@ -960,6 +964,7 @@ pub const MATCHER_PLACEHOLDERS: &[&str] = &[
 pub const MATCHER_PLACEHOLDER_PREFIXES: &[&str] = &[
     "http.request.header.",
     "http.vars.",
+    "http.auth.claims.",
     "http.request.orig_uri.",
     "re.",
     "labels.",
@@ -1025,6 +1030,23 @@ fn resolve_matcher_placeholder(name: &str, request: &MatcherRequest<'_>, path: &
             .and_then(|vars| vars.get(var))
             .cloned()
             .unwrap_or_default();
+    }
+    if let Some(claim) = name.strip_prefix("http.auth.claims.") {
+        return request
+            .auth_claims
+            .and_then(|claims| claims.get(claim))
+            .unwrap_or("")
+            .to_string();
+    }
+    if name == "http.auth.user.id" {
+        return request
+            .vars
+            .as_deref()
+            .and_then(|vars| vars.get("http.auth.user.id"))
+            .map(String::as_str)
+            .or_else(|| request.auth_claims.and_then(|claims| claims.get("sub")))
+            .unwrap_or("")
+            .to_string();
     }
     if name.starts_with("http.request.orig_uri.")
         || name == "re"
@@ -1515,6 +1537,7 @@ mod tests {
                 addresses: peer("10.0.0.1"),
                 protocol: "https",
                 vars: None,
+                auth_claims: None,
             }
         }
 
@@ -1910,6 +1933,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -1949,6 +1973,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -1980,6 +2005,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -2023,6 +2049,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "https",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         match evaluate_file_matcher(&mut request, &candidates, root, None, &[]) {
             MatcherVerdict::Match => vars.get("http.matchers.file.relative").cloned(),
@@ -2287,6 +2314,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         let candidates = ["{path}".to_string()];
         assert_eq!(
@@ -2373,6 +2401,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -2404,6 +2433,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -2420,6 +2450,7 @@ mod tests {
             addresses: peer("10.0.0.1"),
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         assert_eq!(
             evaluate_verdict(&compiled, &mut request),
@@ -2455,9 +2486,76 @@ mod tests {
                 addresses: peer("10.0.0.1"),
                 protocol: "https",
                 vars: None,
+                auth_claims: None,
             };
             let verdict = evaluate_verdict(matcher, &mut request);
             assert_eq!(verdict == MatcherVerdict::Match, expected, "host `{host}`");
         }
+    }
+
+    /// 🔐 Verified JWT claims resolve through `vars {http.auth.claims.*}` without
+    /// duplicating claim strings into `vars`.
+    #[test]
+    fn vars_matcher_reads_verified_jwt_claims() {
+        use pingclair_tls::jwt::{
+            AlgorithmAllowlist, JwtAlgorithm, JwtKeySource, JwtValidationPolicy, JwtVerifier,
+            KeySet, VerificationKey,
+        };
+
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let keys = KeySet::new(vec![
+            VerificationKey::from_hmac_secret(JwtAlgorithm::Hs256, secret, None).unwrap(),
+        ])
+        .unwrap();
+        let verifier = JwtVerifier::new(
+            JwtValidationPolicy {
+                allowlist: AlgorithmAllowlist::from_slice(&[JwtAlgorithm::Hs256]).unwrap(),
+                issuers: Vec::new(),
+                audiences: Vec::new(),
+                clock_skew: std::time::Duration::from_secs(30),
+            },
+            JwtKeySource::Static(Arc::new(keys)),
+        )
+        .unwrap();
+
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsInJvbGUiOiJhZG1pbiIsImV4cCI6NDEwMjQ0NDgwMH0.rvj2GHqCFmZD24j3id1SjtL9t8ubkZLHzc7Pvz3A4-8";
+        let claims = verifier
+            .verify_at(token, 1_700_000_000, std::time::Instant::now())
+            .unwrap();
+
+        let matcher = CompiledMatcher::compile(&Matcher::Vars {
+            name: "{http.auth.claims.role}".to_string(),
+            values: vec!["admin".to_string()],
+        });
+        let headers = HeaderMap::new();
+        let mut with_claims = MatcherRequest {
+            path: "/",
+            method: "GET",
+            headers: &headers,
+            host: "example.com",
+            addresses: peer("10.0.0.1"),
+            protocol: "https",
+            vars: None,
+            auth_claims: Some(&claims),
+        };
+        assert_eq!(
+            evaluate_verdict(&matcher, &mut with_claims),
+            MatcherVerdict::Match
+        );
+
+        let mut without_claims = MatcherRequest {
+            path: "/",
+            method: "GET",
+            headers: &headers,
+            host: "example.com",
+            addresses: peer("10.0.0.1"),
+            protocol: "https",
+            vars: None,
+            auth_claims: None,
+        };
+        assert_eq!(
+            evaluate_verdict(&matcher, &mut without_claims),
+            MatcherVerdict::NoMatch
+        );
     }
 }

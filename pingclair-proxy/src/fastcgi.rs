@@ -391,6 +391,7 @@ pub(crate) fn build_environment(
         input
             .request_vars
             .get("http.auth.user.id")
+            .or_else(|| input.request_vars.auth_claim("sub"))
             .unwrap_or("")
             .to_string()
             .into(),
