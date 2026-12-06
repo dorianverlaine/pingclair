@@ -14,6 +14,8 @@ fact.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.4] - 2026-12-07
+
 ### ⚠️ Before you upgrade
 
 0.3.0-alpha.4 is the next alpha of the 0.3 line and includes every change
