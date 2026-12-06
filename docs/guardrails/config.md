@@ -150,6 +150,46 @@ readings behind it are the whole argument — no other server's behaviour is.
 > that fails without it.
 
 
+### 🔐 Compatibility is not a defence for a Caddy bug (2026-12-07)
+
+Following the Caddyfile means following what Caddy *means*, not every defect its
+implementation carries. The two are easy to conflate because the defect often
+lives in the code that interprets a directive, and that code is exactly what a
+reimplementation copies.
+
+On 2026-12-07 four confirmed defects had the same upstream shape:
+
+| Pingclair path | What disagreed | Upstream advisory |
+| --- | --- | --- |
+| FastCGI `SCRIPT_FILENAME` split | the matcher used the decoded/normalized path; the split used the raw path, so `/admin.php/..%2fnope.php` executed `admin.php` | Caddy `GHSA-f278-mgc7-46j3` |
+| `file` matcher trailing slash | the path guard saw `/.env/`; the file matcher resolved the regular file `/.env` | Caddy `GHSA-25cw-38mq-q7m6` |
+| `101 Switching Protocols` response | the upgrade path returned before the ordinary hop-by-hop filter, so `Alt-Svc`, `Keep-Alive`, and `Proxy-Authenticate` crossed the hop | Caddy `GHSA-8qx7-j2v2-x6q5` |
+| `file_server { hide … }` | hide matched bytes; a case-insensitive filesystem resolved `.GIT` to `.git` | Caddy `GHSA-j8px-rmrx-76h9` |
+
+Two lessons, and they are the rule:
+
+1. **Before mirroring a Caddy code path, read the Caddy security advisories for
+   that subsystem.** A directive's *meaning* is the compatibility promise; the
+   matcher, split, or filter that implements it is where the bug hides. The
+   public advisory database is the list; not every advisory applies, and why one
+   does not is a sentence worth writing down.
+2. **When Caddy has shipped a fix, follow the fixed behaviour, not the bug.** A
+   parity test may pin the configuration meaning; it must not pin another
+   server's known-buggy implementation. If matching the fix needs a different
+   shape — refusing a regular file for a directory-shaped candidate instead of
+   copying Caddy's patch, for example — pin the security property with a test
+   and say why.
+
+The `Connection`-header fix from the same release is the same rule in the other
+direction: Caddy 2.11.9 has the same outbound ordering, and Pingclair strips the
+client's nominated fields at ingress so a client cannot delete a server-owned
+field. That is a deliberate divergence, and the code says so.
+
+> 🎯 **The operable rule**: a "we match Caddy here" comment or test is not a
+> security argument. Name the Caddy version and symbol you checked; if upstream
+> has a security fix for that path, say which behaviour this build follows and
+> when the divergence was chosen.
+
 ### 📅 A citation is evidence, so check its date (2026-10-06)
 
 Before a rule is justified by an RFC clause, check three things — and put the
