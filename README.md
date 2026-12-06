@@ -27,7 +27,7 @@ kind of option, under nginx's name when nginx has the concept — `deny`,
 `send_timeout`, `keepalive_requests`, `negotiate markdown`
 ([examples/extensions.pingclair](examples/extensions.pingclair)).
 
-The latest stable release is `v0.2.3`, the newest patch on the 0.2 line. The
+The latest stable release is `v0.2.4`, the newest patch on the 0.2 line. The
 [`v0.3.0-alpha.1` preview](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.1)
 adds the first Layer 4 and broader 0.3 feature set. Review the
 [project status](https://pingclair.com/project/status/) before choosing either
@@ -85,7 +85,7 @@ and `pc` commands:
 curl -fsSL https://pingclair.com/install.sh | sudo bash
 ```
 
-The default installer selects the latest stable release, currently `v0.2.3`.
+The default installer selects the latest stable release, currently `v0.2.4`.
 The alpha preview uses the same installer and the R2 prerelease channel:
 
 ```bash
@@ -353,7 +353,7 @@ the same commands and configuration surface.
 
 ## 📌 Release status
 
-The latest stable version is `v0.2.3`. `v0.3.0-alpha.1` is the first prerelease
+The latest stable version is `v0.2.4`. `v0.3.0-alpha.1` is the first prerelease
 of the 0.3 line; it is published for testing and does not become the `latest`
 channel. `main` continues beyond that tag.
 
