@@ -17,6 +17,7 @@ use super::credentials::Credential;
 use super::http::{ApiClient, REQUEST_TIMEOUT, RawApiResponse};
 use super::locks::KeyLocks;
 use super::record::{canonical_name, longest_zone_for, relative_name};
+use super::table::format_quoted_txt;
 use super::{DnsError, DnsProvider, RecordHandle};
 use async_trait::async_trait;
 use hyper::body::Bytes;
@@ -572,7 +573,7 @@ impl DnsProvider for Route53Provider {
         }
 
         let zone_id = self.hosted_zone_for(&fqdn).await?;
-        let formatted_value = format_route53_txt(value);
+        let formatted_value = format_quoted_txt(value);
         let mut values = Vec::new();
         let mut effective_ttl = ttl_secs.max(1);
         if let Some(existing) = self.fetch_txt_rrset(&zone_id, &fqdn).await? {
@@ -645,27 +646,6 @@ impl DnsProvider for Route53Provider {
             .retain(|_, stored_handle| stored_handle != handle);
         Ok(())
     }
-}
-
-fn format_route53_txt(value: &str) -> String {
-    value
-        .as_bytes()
-        .chunks(255)
-        .map(|chunk| {
-            let text = String::from_utf8_lossy(chunk);
-            let mut quoted = String::with_capacity(text.len() + 2);
-            quoted.push('"');
-            for ch in text.chars() {
-                if matches!(ch, '\\' | '"') {
-                    quoted.push('\\');
-                }
-                quoted.push(ch);
-            }
-            quoted.push('"');
-            quoted
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {

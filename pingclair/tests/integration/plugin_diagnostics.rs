@@ -41,8 +41,26 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected cloudflare DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains("dns.providers.desec pingclair caddy_module=github.com/caddy-dns/desec"),
+        "expected desec DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
+            "dns.providers.digitalocean pingclair caddy_module=github.com/caddy-dns/digitalocean"
+        ),
+        "expected digitalocean DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
         text.contains("dns.providers.dnspod pingclair caddy_module=github.com/caddy-dns/dnspod"),
         "expected dnspod DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("dns.providers.duckdns pingclair caddy_module=github.com/caddy-dns/duckdns"),
+        "expected duckdns DNS package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("dns.providers.hetzner pingclair caddy_module=github.com/caddy-dns/hetzner"),
+        "expected hetzner DNS package_url and caddy_module in --packages output: {text}"
     );
     assert!(
         text.contains("dns.providers.rfc2136 pingclair caddy_module=github.com/caddy-dns/rfc2136"),
@@ -114,7 +132,14 @@ fn cli_list_modules_packages_reads_registry_packages() {
             "dns.providers.cloudflare",
             "github.com/caddy-dns/cloudflare",
         ),
+        ("dns.providers.desec", "github.com/caddy-dns/desec"),
+        (
+            "dns.providers.digitalocean",
+            "github.com/caddy-dns/digitalocean",
+        ),
         ("dns.providers.dnspod", "github.com/caddy-dns/dnspod"),
+        ("dns.providers.duckdns", "github.com/caddy-dns/duckdns"),
+        ("dns.providers.hetzner", "github.com/caddy-dns/hetzner"),
         ("dns.providers.rfc2136", "github.com/caddy-dns/rfc2136"),
         ("dns.providers.route53", "github.com/caddy-dns/route53"),
         (

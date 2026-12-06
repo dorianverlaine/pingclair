@@ -196,12 +196,17 @@ const ADMIN_API_MODULES: [&str; 3] = [
 /// DNS-01 challenge needs a public zone and an API token, and neither was
 /// available. What is claimed is narrower and checked — the providers are
 /// implemented (`pingclair-tls/src/dns01/cloudflare.rs`, `alidns.rs`,
-/// `dnspod.rs`, `rfc2136.rs`, `route53.rs`), the adapter accepts `dns <provider> …`,
+/// `dnspod.rs`, `route53.rs`, `digitalocean.rs`, `hetzner.rs`, `desec.rs`,
+/// `duckdns.rs`, `rfc2136.rs`), the adapter accepts `dns <provider> …`,
 /// and any other provider name is refused by name at startup.
-const PLUGIN_MODULES: [&str; 5] = [
+const PLUGIN_MODULES: [&str; 9] = [
     "dns.providers.alidns",
     "dns.providers.cloudflare",
+    "dns.providers.desec",
+    "dns.providers.digitalocean",
     "dns.providers.dnspod",
+    "dns.providers.duckdns",
+    "dns.providers.hetzner",
     "dns.providers.rfc2136",
     "dns.providers.route53",
 ];
@@ -288,7 +293,7 @@ fn module_version() -> String {
 ///
 /// Every module compiled into this binary belongs to `"pingclair"`. Native
 /// capabilities that answer a third-party Caddy module (`rate_limit`, `layer4`,
-/// `dns cloudflare`, `dns alidns`, `dns dnspod`, `dns rfc2136`, `dns route53`) read their
+/// and `dns <provider>` entries) read their
 /// corresponding Caddy package path from
 /// [`pingclair_config::caddyfile::native_module_package`] for the separate
 /// `caddy_module` field so provenance and compatibility are never conflated.
@@ -302,7 +307,11 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.layer4" => Some("layer4"),
         "dns.providers.alidns" => Some("dns alidns"),
         "dns.providers.cloudflare" => Some("dns cloudflare"),
+        "dns.providers.desec" => Some("dns desec"),
+        "dns.providers.digitalocean" => Some("dns digitalocean"),
         "dns.providers.dnspod" => Some("dns dnspod"),
+        "dns.providers.duckdns" => Some("dns duckdns"),
+        "dns.providers.hetzner" => Some("dns hetzner"),
         "dns.providers.rfc2136" => Some("dns rfc2136"),
         "dns.providers.route53" => Some("dns route53"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
@@ -1514,8 +1523,24 @@ mod tests {
             Some("github.com/caddy-dns/cloudflare")
         );
         assert_eq!(
+            super::caddy_module("dns.providers.desec"),
+            Some("github.com/caddy-dns/desec")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.digitalocean"),
+            Some("github.com/caddy-dns/digitalocean")
+        );
+        assert_eq!(
             super::caddy_module("dns.providers.dnspod"),
             Some("github.com/caddy-dns/dnspod")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.duckdns"),
+            Some("github.com/caddy-dns/duckdns")
+        );
+        assert_eq!(
+            super::caddy_module("dns.providers.hetzner"),
+            Some("github.com/caddy-dns/hetzner")
         );
         assert_eq!(
             super::caddy_module("dns.providers.rfc2136"),

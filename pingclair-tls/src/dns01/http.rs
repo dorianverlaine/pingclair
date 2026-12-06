@@ -139,6 +139,29 @@ impl ApiClient {
             .await
     }
 
+    /// ✏️ A PUT whose raw body bytes are returned to the caller.
+    pub(super) async fn put_raw(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        self.request_raw(Method::PUT, url, headers, body, accept)
+            .await
+    }
+
+    /// 🧹 A DELETE whose raw body bytes are returned to the caller.
+    pub(super) async fn delete_raw(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        accept: Option<&str>,
+    ) -> Result<RawApiResponse, DnsError> {
+        self.request_raw(Method::DELETE, url, headers, Bytes::new(), accept)
+            .await
+    }
+
     /// ⏱️ One round trip returning a bounded raw body under `self.timeout`.
     pub(super) async fn request_raw(
         &self,
@@ -249,4 +272,24 @@ pub(super) fn safe_url(url: &str) -> String {
         Some((base, _)) => format!("{base}?<redacted>"),
         None => url.to_string(),
     }
+}
+
+/// 🧾 Extracts a human-readable error detail from a JSON API response body,
+/// falling back to the HTTP status when the response is empty or non-JSON.
+pub(super) fn json_error_detail(bytes: &[u8], status: StatusCode) -> String {
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if let Some(msg) = json
+            .get("error")
+            .and_then(|err| err.get("message"))
+            .and_then(|v| v.as_str())
+        {
+            return msg.to_string();
+        }
+        for key in ["message", "detail", "error"] {
+            if let Some(msg) = json.get(key).and_then(|v| v.as_str()) {
+                return msg.to_string();
+            }
+        }
+    }
+    format!("HTTP {status}")
 }
