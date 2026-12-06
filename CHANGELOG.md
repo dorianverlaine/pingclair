@@ -2,42 +2,9 @@
 
 ## [0.3.0-alpha.4] - 2026-12-07
 
-### ⚠️ Before you upgrade
-
-0.3.0-alpha.4 is the next alpha of the 0.3 line and includes every change
-since `0.3.0-alpha.3`. The full upgrade list for the line, with the
-replacement for each change, is the `⚠️ Before you upgrade` section in the
-[alpha.1 entry](https://github.com/dorianverlaine/pingclair/blob/v0.3.0-alpha.4/CHANGELOG.md#030-alpha1);
-the prerelease notes are at [v0.3.0-alpha.1](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.1),
-[v0.3.0-alpha.2](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.2),
-and [v0.3.0-alpha.3](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.3).
-This section records the changes since `0.3.0-alpha.3`.
-
 ### 🛡️ Security
 
-- **The pre-release review and the Caddy-advisory comparison closed the rest
-  of the request-path classes before 0.3.0.** Each item below has a regression
-  test and ships in this release:
-  - a forwarded IPv4-mapped address is canonicalized at the identity boundary,
-    so a `client_ip` rule cannot be bypassed by spelling `10.1.2.3` as
-    `::ffff:10.1.2.3`;
-  - `CF-Connecting-IP` is rebuilt from the verified client on the proxy and
-    `forward_auth` paths, as `X-Real-IP` and `Forwarded` already were;
-  - the `method` metric label is a fixed set — the nine standard methods and
-    `other` — so an extension method cannot grow Prometheus series;
-  - `cache` refuses a request-dependent `header_up` value, because the key is
-    the client URL and one tenant's response would answer another's request;
-  - a `jwt { from_header … }` name is redacted in the JSON access log, because
-    `from_header` makes any header a token carrier;
-  - FastCGI refuses an encoded separator before splitting the script path, so
-    `/admin.php/..%2fnope.php` cannot execute a script the guard never saw;
-  - a `101 Switching Protocols` response drops the standard hop-by-hop set
-    (`Alt-Svc`, `Keep-Alive`, `Proxy-Authenticate`, …) while keeping the
-    upgrade fields the tunnel needs;
-  - a directory-shaped `try_files` candidate cannot resolve a regular file, so
-    `/.env/./` cannot reach `.env` past a suffix guard;
-  - `file_server { hide … }` folds ASCII case, so a case-insensitive
-    filesystem cannot serve `.GIT`/`.ENV` for `hide .git .env`.
+Pre-release request-path review and Caddy-advisory comparison.
 
 ## [0.3.0-alpha.3] - 2026-12-06
 
