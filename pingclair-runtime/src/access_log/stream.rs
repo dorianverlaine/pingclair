@@ -40,6 +40,9 @@ impl AccessLogger {
     }
 
     fn format_stream(&self, entry: &StreamEntry<'_>) -> String {
+        if let Some(compiled) = &self.compiled_transform {
+            return self.format_stream_transform(entry, compiled);
+        }
         let mut out = self.writer.take_buffer(512);
         let json = matches!(self.format, LogFormat::Json);
         if json {

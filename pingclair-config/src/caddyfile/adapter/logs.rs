@@ -42,6 +42,57 @@ fn apply_filter_operation(
 
 // MARK: - Log Block
 
+/// 📝 Parses a `format transform <template> { time_format ...; time_local }` clause.
+fn parse_transform_format(
+    args: &[String],
+    block: Option<&Block>,
+) -> Result<pingclair_core::config::LogTransformConfig, AdapterError> {
+    if args.is_empty() {
+        return Err(AdapterError::InvalidArgument(
+            "log format transform".into(),
+            "expected a format template string after `transform`, e.g. `format transform \"{common_log}\"`"
+                .into(),
+        ));
+    }
+    let template = args.join(" ");
+    let mut time_format = None;
+    let mut time_local = false;
+    if let Some(sub_block) = block {
+        for sub in &sub_block.directives {
+            match sub.name.as_str() {
+                "time_format" => {
+                    let value = super::args::expect_one_argument(sub)?;
+                    let parsed = pingclair_core::config::LogTimeFormat::parse_keyword(value)
+                        .map_err(|msg| {
+                            AdapterError::InvalidArgument("log format transform".into(), msg)
+                        })?;
+                    time_format = Some(parsed);
+                }
+                "time_local" => {
+                    if !sub.args.is_empty() {
+                        return Err(AdapterError::ArgumentCount(
+                            "log format transform time_local".into(),
+                            0,
+                            sub.args.len(),
+                        ));
+                    }
+                    time_local = true;
+                }
+                other => {
+                    return Err(AdapterError::UnknownDirective(format!(
+                        "log format transform: {other}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(pingclair_core::config::LogTransformConfig {
+        template,
+        time_format,
+        time_local,
+    })
+}
+
 /// 🔢 Refuses a permission value the runtime could not apply.
 ///
 /// A mode that does not parse is not a small mistake: the runtime would leave
@@ -204,6 +255,13 @@ pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
                                         Some("text") | Some("console") => {
                                             format.format_type = LogFormatType::Text
                                         }
+                                        Some("transform") => {
+                                            format.format_type =
+                                                LogFormatType::Transform(parse_transform_format(
+                                                    &fb_d.args[1..],
+                                                    fb_d.block.as_ref(),
+                                                )?);
+                                        }
                                         // 🚩 `wrap` with an unknown encoder or
                                         // no encoder is a config error, not a
                                         // reason to silently pick JSON.
@@ -211,7 +269,7 @@ pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
                                             return Err(AdapterError::InvalidArgument(
                                                 "log format filter wrap".into(),
                                                 format!(
-                                                    "expected json, text or console, got {:?}",
+                                                    "expected json, text, console or transform, got {:?}",
                                                     fb_d.args.first()
                                                 ),
                                             ));
@@ -244,23 +302,21 @@ pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
                             format.filter = Some(filter);
                         }
                     }
-                    // 🧩 `format transform` comes from Caddy's transform-encoder
-                    // module; diagnose it as a module rather than a typo.
+                    // 📝 `format transform <template> { time_format ...; time_local }` (#363).
                     "transform" => {
-                        let entry = super::registry::sub_option("format transform")
-                            .expect("format transform is registered in SUB_OPTIONS");
-                        return Err(AdapterError::PluginDirective {
-                            directive: "format transform".into(),
-                            package: entry.module.package,
-                            status: entry.module.status,
-                        });
+                        format.format_type = LogFormatType::Transform(parse_transform_format(
+                            &d.args[1..],
+                            d.block.as_ref(),
+                        )?);
                     }
                     // 🚩 `format jsno` used to fall back to text encoding and
                     // hide the typo behind a working-looking log line.
                     other => {
                         return Err(AdapterError::InvalidArgument(
                             "log format".into(),
-                            format!("unknown format `{other}` (expected json, text or filter)"),
+                            format!(
+                                "unknown format `{other}` (expected json, text, filter or transform)"
+                            ),
                         ));
                     }
                 }
@@ -571,6 +627,35 @@ mod log_format_tests {
             log_of(":80 {\n log {\n format text\n }\n respond \"ok\" 200\n}").format,
             CoreLogFormat::Text
         ));
+    }
+
+    #[test]
+    fn transform_format_and_options_compile_and_reject_typos() {
+        let common = log_of(
+            ":80 {\n log {\n format transform \"{common_log}\" {\n time_format rfc3339\n time_local\n }\n }\n respond \"ok\" 200\n}",
+        );
+        let CoreLogFormat::Transform(cfg) = common.format else {
+            panic!("expected transform format");
+        };
+        assert_eq!(cfg.template, "{common_log}");
+        assert_eq!(
+            cfg.time_format,
+            Some(pingclair_core::config::LogTimeFormat::Rfc3339)
+        );
+        assert!(cfg.time_local);
+
+        let wrapped = log_of(
+            ":80 {\n log {\n format filter {\n wrap transform \"{combined_log}\"\n fields {\n user_agent delete\n }\n }\n }\n respond \"ok\" 200\n}",
+        );
+        assert!(matches!(wrapped.format, CoreLogFormat::Transform(_)));
+        assert_eq!(wrapped.exclude_fields, vec!["user_agent".to_string()]);
+
+        let err = compile(
+            ":80 {\n log {\n format transform \"{definitely_not_a_field}\"\n }\n respond \"ok\" 200\n}",
+        )
+        .expect_err("unknown transform field must be rejected")
+        .to_string();
+        assert!(err.contains("definitely_not_a_field"), "{err}");
     }
 
     /// Regression: `format filter { wrap text }` used to be impossible to

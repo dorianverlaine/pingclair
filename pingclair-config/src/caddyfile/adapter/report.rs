@@ -610,8 +610,18 @@ fn record_matcher_name(name: &str, collector: &mut FindingCollector) {
 
 fn walk_log_block(directives: &[Directive], collector: &mut FindingCollector) {
     for sub in directives {
-        if sub.name == "format"
-            && sub.args.first().map(String::as_str) == Some("transform")
+        if sub.name != "format" {
+            continue;
+        }
+        let is_direct_transform = sub.args.first().map(String::as_str) == Some("transform");
+        let is_wrapped_transform = sub.args.first().map(String::as_str) == Some("filter")
+            && sub.block.as_ref().is_some_and(|block| {
+                block.directives.iter().any(|inner| {
+                    inner.name == "wrap"
+                        && inner.args.first().map(String::as_str) == Some("transform")
+                })
+            });
+        if (is_direct_transform || is_wrapped_transform)
             && let Some(entry) = registry::sub_option("format transform")
         {
             collector.record(*entry);
@@ -815,5 +825,28 @@ example.com {
         assert_eq!(transform.occurrences, 2);
         assert!(report.other_error.is_none(), "{:?}", report.other_error);
         assert!(report.has_blockers());
+    }
+
+    #[test]
+    fn format_filter_wrap_transform_is_reported() {
+        let source = r#"
+:80 {
+    log {
+        format filter {
+            fields {
+                user_agent delete
+            }
+            wrap transform "{common_log}"
+        }
+    }
+    respond "ok" 200
+}
+"#;
+        let report = report_source(source, None).expect("report wrapped transform");
+        let rendered = report.render();
+        assert!(
+            rendered.contains("github.com/caddyserver/transform-encoder"),
+            "expected wrapped format transform in report:\n{rendered}"
+        );
     }
 }

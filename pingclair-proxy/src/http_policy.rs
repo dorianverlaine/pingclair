@@ -64,6 +64,8 @@ pub struct RequestVars {
     /// 🔐 Verified JWT claims attached after `jwt` passes; kept out of
     /// `values` so `Debug` output remains redacted via `JwtClaims`.
     auth_claims: Option<Arc<pingclair_tls::jwt::JwtClaims>>,
+    /// 🔬 `trace` inspectors armed for this request on H3.
+    traces: Vec<pingclair_core::config::TraceConfig>,
 }
 
 impl RequestVars {
@@ -168,6 +170,16 @@ impl RequestVars {
     /// 🏷️ The selected named loggers, if any.
     pub(crate) fn log_names(&self) -> &[String] {
         &self.log_names
+    }
+
+    /// 🔬 Arms one `trace` inspector on this request.
+    pub(crate) fn arm_trace(&mut self, config: &pingclair_core::config::TraceConfig) {
+        self.traces.push(config.clone());
+    }
+
+    /// 🔬 Returns all `trace` inspectors armed for this request.
+    pub(crate) fn traces(&self) -> &[pingclair_core::config::TraceConfig] {
+        &self.traces
     }
 
     /// 🌍 Binds compiled `geoip2_vars` readers and lookup IP without performing I/O.
@@ -472,6 +484,7 @@ pub fn evaluate_response_handlers(
             | HandlerConfig::LogSkip
             | HandlerConfig::BasicAuth { .. }
             | HandlerConfig::Jwt(_)
+            | HandlerConfig::Trace(_)
             | HandlerConfig::RateLimit { .. }
             | HandlerConfig::Cors { .. }
             | HandlerConfig::AccessControl(_)

@@ -1661,6 +1661,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
 
     validate_cache_ceiling_agrees(config)?;
     validate_log_channels_exist(config)?;
+    validate_log_formats(config)?;
 
     for server in &config.servers {
         let limits = &server.limits;
@@ -1740,6 +1741,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             validate_proxy_protection_handler(&route.handler)?;
             validate_basic_auth_credentials(&route.handler)?;
             validate_jwt_handler(&route.handler)?;
+            validate_trace_handler(&route.handler)?;
             validate_subrequest_handler(&route.handler)?;
             validate_map_handler(&route.handler)?;
             reject_unimplemented_handler(&route.handler)?;
@@ -1755,6 +1757,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             for element in &error_route.handlers {
                 validate_basic_auth_credentials(&element.handler)?;
                 validate_jwt_handler(&element.handler)?;
+                validate_trace_handler(&element.handler)?;
                 validate_subrequest_handler(&element.handler)?;
                 validate_map_handler(&element.handler)?;
                 reject_unimplemented_handler(&element.handler)?;
@@ -2213,6 +2216,7 @@ fn reject_unimplemented_handler(handler: &HandlerConfig) -> CompileResult<()> {
         | HandlerConfig::Vars { .. }
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AcmeServer(_)
@@ -2409,6 +2413,7 @@ fn validate_basic_auth_credentials(handler: &HandlerConfig) -> CompileResult<()>
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AccessControl(_)
         | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
         | HandlerConfig::AcmeServer(_)
         | HandlerConfig::Templates { .. } => Ok(()),
     }
@@ -2479,6 +2484,99 @@ fn validate_jwt_handler(handler: &HandlerConfig) -> CompileResult<()> {
         } => validate_jwt_handler(fallback),
         _ => Ok(()),
     }
+}
+
+/// 🔬 Enforces bounded body capture on every `trace` handler, including Admin JSON loads.
+fn validate_trace_handler(handler: &HandlerConfig) -> CompileResult<()> {
+    match handler {
+        HandlerConfig::Trace(trace) => {
+            if trace.body_bytes > pingclair_core::config::MAX_TRACE_BODY_BYTES {
+                return Err(CompileError::InvalidRoute {
+                    message: format!(
+                        "trace body limit {} bytes exceeds safety ceiling of {} bytes (64 KiB)",
+                        trace.body_bytes,
+                        pingclair_core::config::MAX_TRACE_BODY_BYTES
+                    ),
+                });
+            }
+            Ok(())
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_trace_handler(&element.handler)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_trace_handler(inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => validate_trace_handler(fallback),
+        _ => Ok(()),
+    }
+}
+
+/// 📝 Validates every `format transform` template across channels, sites, and L4 listeners.
+fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
+    if let Some(default_log) = &config.logging.default
+        && matches!(default_log.format, CoreLogFormat::Transform(_))
+    {
+        return Err(CompileError::InvalidServer {
+            message: "unnamed global `log` configures the process lifecycle logger (`text` or `json`); use site `log` or a named channel `log <name> { ... }` for `format transform`"
+                .to_string(),
+        });
+    }
+    for (name, log) in &config.logging.channels {
+        if let CoreLogFormat::Transform(cfg) = &log.format {
+            pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                CompileError::InvalidServer {
+                    message: format!("log channel `{name}`: {message}"),
+                }
+            })?;
+        }
+    }
+    for server in &config.servers {
+        let label = server.name.as_deref().unwrap_or("_");
+        if let Some(log) = &server.log
+            && let CoreLogFormat::Transform(cfg) = &log.format
+        {
+            pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                CompileError::InvalidServer {
+                    message: format!("site `{label}` log: {message}"),
+                }
+            })?;
+        }
+        for named in &server.named_logs {
+            if let CoreLogFormat::Transform(cfg) = &named.config.format {
+                pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                    CompileError::InvalidServer {
+                        message: format!("site `{label}` log `{}`: {message}", named.name),
+                    }
+                })?;
+            }
+        }
+    }
+    for (index, l4) in config.layer4.iter().enumerate() {
+        if let Some(log) = &l4.log
+            && let CoreLogFormat::Transform(cfg) = &log.format
+        {
+            pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                CompileError::InvalidServer {
+                    message: format!("layer4 listener #{} log: {message}", index + 1),
+                }
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// 🚫 Validates DNS-source policy for both Pingclairfiles and direct JSON.
@@ -3801,9 +3899,10 @@ pub(crate) fn compile_log(log: &LogBlock) -> CompileResult<LogConfig> {
         LogOutput::Stderr => CoreLogOutput::Stderr,
     };
 
-    let format = match log.format.format_type {
+    let format = match &log.format.format_type {
         LogFormatType::Json => CoreLogFormat::Json,
         LogFormatType::Text => CoreLogFormat::Text,
+        LogFormatType::Transform(cfg) => CoreLogFormat::Transform(cfg.clone()),
     };
 
     // Carry the `format filter { fields { x delete } }` exclusions through.
@@ -4468,6 +4567,8 @@ fn compile_handler(
         }
 
         Handler::Jwt(config) => Ok(HandlerConfig::Jwt(Box::new(config.clone()))),
+
+        Handler::Trace(config) => Ok(HandlerConfig::Trace(config.clone())),
 
         Handler::RateLimit(config) => Ok(HandlerConfig::RateLimit {
             requests: config.requests,

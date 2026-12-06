@@ -26,6 +26,18 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     assert!(
         text.contains(
+            "pingclair.handlers.trace pingclair caddy_module=github.com/greenpau/caddy-trace"
+        ),
+        "expected trace package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
+            "pingclair.logging.encoders.transform pingclair caddy_module=github.com/caddyserver/transform-encoder"
+        ),
+        "expected transform encoder package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
             "pingclair.handlers.rate_limit pingclair caddy_module=github.com/mholt/caddy-ratelimit"
         ),
         "expected rate_limit package_url and caddy_module in --packages output: {text}"
@@ -127,6 +139,14 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     for (name, caddy_pkg) in [
         ("pingclair.handlers.jwt", "github.com/ggicci/caddy-jwt"),
+        (
+            "pingclair.handlers.trace",
+            "github.com/greenpau/caddy-trace",
+        ),
+        (
+            "pingclair.logging.encoders.transform",
+            "github.com/caddyserver/transform-encoder",
+        ),
         (
             "pingclair.handlers.rate_limit",
             "github.com/mholt/caddy-ratelimit",

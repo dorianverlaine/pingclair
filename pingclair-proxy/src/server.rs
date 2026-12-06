@@ -343,6 +343,8 @@ pub struct RequestContext {
     /// 🚦 The first attempt's admitted backend, chosen in `proxy_upstream_filter`
     /// and handed to the first `upstream_peer` call so admission still runs once.
     preadmitted_upstream: Option<(Upstream, Option<UpstreamAdmission>)>,
+    /// 🔬 Matcher-scoped request/response inspector (`trace` directive, #363).
+    trace_inspector: crate::trace_inspector::TraceCapture,
 }
 
 impl Default for RequestContext {
@@ -416,6 +418,7 @@ impl Default for RequestContext {
             route_admission: None,
             upstream_admission: None,
             preadmitted_upstream: None,
+            trace_inspector: crate::trace_inspector::TraceCapture::default(),
         }
     }
 }
@@ -3641,6 +3644,8 @@ impl PingclairProxy {
         loop {
             match rejected.session.read_response_body().await {
                 Ok(Some(bytes)) => {
+                    ctx.trace_inspector.record_response_chunk(&bytes);
+                    ctx.response_bytes += bytes.len() as u64;
                     session.write_response_body(Some(bytes), false).await?;
                 }
                 Ok(None) => break,
@@ -3710,6 +3715,7 @@ impl PingclairProxy {
             crate::body_timeout::read_within(h2_pause, session.read_request_body()).await?
         {
             Self::enforce_request_body_chunk(session, ctx, chunk.len()).await?;
+            ctx.trace_inspector.record_request_chunk(&chunk);
             if held.len() + chunk.len() > ceiling {
                 session.as_mut().set_keepalive(None);
                 return pingora_core::Error::e_explain(
@@ -3913,6 +3919,7 @@ impl PingclairProxy {
                     exchange.abort().await;
                     return Err(error);
                 }
+                ctx.trace_inspector.record_request_chunk(&bytes);
                 let bytes = match request_buffer.as_mut() {
                     Some(buffer) => match buffer.offer_reporting(bytes, "request") {
                         Some(released) => released,
@@ -4131,6 +4138,7 @@ impl PingclairProxy {
                 .map_err(pingora_core::Error::into_down)?
         {
             Self::enforce_request_body_chunk(session, ctx, bytes.len()).await?;
+            ctx.trace_inspector.record_request_chunk(&bytes);
         }
         Ok(())
     }
@@ -4202,6 +4210,7 @@ impl PingclairProxy {
             tokio::time::sleep(delay).await;
         }
         ctx.response_bytes += body.len() as u64;
+        ctx.trace_inspector.record_response_chunk(&body);
         session.write_response_body(Some(body), end_of_stream).await
     }
 
@@ -5764,6 +5773,10 @@ impl PingclairProxy {
                         Self::write_401_unauthorized(session, ctx, "Bearer").await
                     }
                 }
+            }
+            HandlerConfig::Trace(trace) => {
+                ctx.trace_inspector.arm(trace);
+                Ok(false)
             }
             HandlerConfig::Headers {
                 set,
@@ -8321,6 +8334,13 @@ impl ProxyHttp for PingclairProxy {
 
             if let Some(h) = handler {
                 if find_reverse_proxy_config(h).is_none() {
+                    let pre_limit = crate::trace_inspector::max_trace_body_for_route(
+                        h,
+                        &state.config.error_routes,
+                    );
+                    if pre_limit > 0 {
+                        ctx.trace_inspector.preallocate_request_body(pre_limit);
+                    }
                     Self::drain_local_request_body(session, ctx).await?;
                 }
                 let route_precompile = state
@@ -8418,6 +8438,7 @@ impl ProxyHttp for PingclairProxy {
     {
         let h2 = session.as_downstream().is_http2();
         if let Some(bytes) = body.as_ref() {
+            ctx.trace_inspector.record_request_chunk(bytes);
             let enforce = Self::enforce_request_body_chunk(session, ctx, bytes.len());
             // 🐢 Pacing sleeps here, and that is this server's wait, not the
             // client's, so the HTTP/2 body watch is stopped for it.
@@ -9588,6 +9609,7 @@ impl ProxyHttp for PingclairProxy {
             if !ctx.intercepted_body_emitted {
                 ctx.intercepted_body_emitted = true;
                 if let Some(replacement) = &ctx.intercepted_response {
+                    ctx.trace_inspector.record_response_chunk(&replacement.body);
                     *body = Some(Bytes::copy_from_slice(&replacement.body));
                 }
             } else {
@@ -9624,6 +9646,7 @@ impl ProxyHttp for PingclairProxy {
         // Track response bytes for access log
         if let Some(b) = body.as_ref() {
             ctx.response_bytes += b.len() as u64;
+            ctx.trace_inspector.record_response_chunk(b);
         }
 
         // 📏 Pingora tracks the per-response cache ceiling only if we hand it
@@ -9656,6 +9679,22 @@ impl ProxyHttp for PingclairProxy {
             );
         }
         Ok(delay)
+    }
+
+    /// 🗄️ Captures response body prefixes for cache hits, which bypass `upstream_response_body_filter`.
+    fn response_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> pingora_core::Result<Option<Duration>> {
+        if matches!(session.cache.phase(), pingora_cache::CachePhase::Hit)
+            && let Some(chunk) = body.as_ref()
+        {
+            ctx.trace_inspector.record_response_chunk(chunk);
+        }
+        Ok(None)
     }
 
     /// 🔌 Handles a connection failure before any request bytes reach an upstream.
@@ -10086,10 +10125,6 @@ impl ProxyHttp for PingclairProxy {
         e: Option<&pingora_core::Error>,
         ctx: &mut Self::CTX,
     ) {
-        // 🚫 `log_skip` excludes the request before any entry is built.
-        if ctx.log_skip {
-            return;
-        }
         let response_code = session
             .response_written()
             .map(|resp| resp.status.as_u16())
@@ -10118,6 +10153,46 @@ impl ProxyHttp for PingclairProxy {
             "" => "-",
             authority => authority,
         };
+        let remote_ip = ctx
+            .verified_client_ip
+            .unwrap_or_else(|| session_peer_ip(session));
+        let elapsed = ctx.start_time.elapsed();
+
+        if ctx.trace_inspector.is_armed() {
+            let target = ctx
+                .orig_uri
+                .path_and_query()
+                .map(|value| value.as_str())
+                .or_else(|| req_header.uri.path_and_query().map(|value| value.as_str()))
+                .unwrap_or_else(|| req_header.uri.path());
+            let protocol = match session.req_header().version {
+                http::Version::HTTP_09 => "HTTP/0.9",
+                http::Version::HTTP_10 => "HTTP/1.0",
+                http::Version::HTTP_11 => "HTTP/1.1",
+                http::Version::HTTP_2 => "HTTP/2",
+                http::Version::HTTP_3 => "HTTP/3",
+                _ => "-",
+            };
+            ctx.trace_inspector.emit(
+                ctx.request_id(),
+                protocol,
+                remote_ip,
+                method,
+                host,
+                target,
+                &req_header.headers,
+                session.response_written().map(|resp| &resp.headers),
+                response_code,
+                ctx.response_bytes,
+                elapsed.as_secs_f64() * 1000.0,
+            );
+        }
+
+        // 🚫 `log_skip` excludes the request from access logs before any entry is built.
+        if ctx.log_skip {
+            return;
+        }
+
         let user_agent = req_header
             .headers
             .get("User-Agent")
@@ -10128,10 +10203,6 @@ impl ProxyHttp for PingclairProxy {
             .get("Referer")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("-");
-        let remote_ip = ctx
-            .verified_client_ip
-            .unwrap_or_else(|| session_peer_ip(session));
-        let elapsed = ctx.start_time.elapsed();
 
         // 📊 Release exactly the gauge incremented at request entry, without
         // resolving the host label through Prometheus a second time.

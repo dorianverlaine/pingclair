@@ -12,6 +12,7 @@ mod layer4;
 mod layer4_dynamic;
 mod listener_tls;
 mod loader;
+pub mod observability;
 pub mod secret;
 mod shared_ports;
 mod text;
@@ -37,6 +38,10 @@ pub use listener_tls::{
     validate_public_issuance_names,
 };
 pub use loader::ConfigLoader;
+pub use observability::{
+    CompiledLogTemplate, DEFAULT_TRACE_BODY_BYTES, LogTimeFormat, LogTransformConfig,
+    MAX_TRACE_BODY_BYTES, TemplateField, TemplatePart, TraceConfig, TraceLevel,
+};
 pub use pingclair_tls::jwt::JwtAlgorithm;
 pub use secret::SecretString;
 pub use shared_ports::{FoldedListener, SharedPortConflict, SharedPortFold, covering_wildcard};

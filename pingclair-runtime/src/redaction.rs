@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::LazyLock;
 
 /// Query parameter names whose values are replaced with `REDACTED`.
@@ -189,6 +190,22 @@ pub fn redact_referer(referer: &str) -> Cow<'_, str> {
     redact_target(referer)
 }
 
+/// 🙈 Borrowed request target that renders through [`redact_target`] in `Debug`.
+#[derive(Clone, Copy)]
+pub struct RedactedTarget<'a>(&'a str);
+
+impl<'a> RedactedTarget<'a> {
+    pub fn new(target: &'a str) -> Self {
+        Self(target)
+    }
+}
+
+impl fmt::Debug for RedactedTarget<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(redact_target(self.0).as_ref(), formatter)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +348,16 @@ mod tests {
     fn header_matching_requires_a_suffix_boundary() {
         assert!(!is_sensitive_header("x-cookie-preference"));
         assert!(!is_sensitive_header("authorization-policy"));
+    }
+
+    #[test]
+    fn debug_redacted_target_masks_secret_query_params() {
+        let rendered = format!(
+            "{:?}",
+            RedactedTarget::new("/login?token=supersecret&page=2")
+        );
+        assert!(!rendered.contains("supersecret"), "{rendered}");
+        assert!(rendered.contains("token=REDACTED"), "{rendered}");
+        assert!(rendered.contains("page=2"), "{rendered}");
     }
 }

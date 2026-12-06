@@ -75,6 +75,10 @@ mod markdown_negotiation;
 #[path = "integration/jwt_auth.rs"]
 mod jwt_auth;
 
+// 🪵 Template `format transform` access logs and route-scoped `trace` inspector (#363).
+#[path = "integration/observability_363.rs"]
+mod observability_363;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

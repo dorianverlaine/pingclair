@@ -33,6 +33,7 @@
 //! had written was being rejected while the server was honouring it.
 
 mod stream;
+mod transform;
 pub use stream::StreamEntry;
 
 use std::collections::HashMap;
@@ -415,6 +416,31 @@ impl<'a> LogHeaders<'a> {
     }
 }
 
+impl fmt::Debug for LogHeaders<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = formatter.debug_map();
+        for (name, value) in self.0 {
+            let key = name.as_str();
+            if crate::redaction::is_sensitive_header(key) {
+                map.entry(&key, &crate::redaction::REDACTED);
+            } else if key.eq_ignore_ascii_case("referer") {
+                match value.to_str() {
+                    Ok(raw) => {
+                        let redacted = crate::redaction::redact_referer(raw);
+                        map.entry(&key, &redacted.as_ref());
+                    }
+                    Err(_) => {
+                        map.entry(&key, &"<binary>");
+                    }
+                }
+            } else {
+                map.entry(&key, &value.to_str().unwrap_or("<binary>"));
+            }
+        }
+        map.finish()
+    }
+}
+
 /// 🧭 An upstream rendered from its typed address without first allocating a
 /// temporary `String`. The text variant keeps formatter tests lightweight.
 #[derive(Clone, Copy)]
@@ -435,6 +461,7 @@ impl fmt::Display for LogUpstream<'_> {
 /// 🧾 A configured per-server access logger.
 pub struct AccessLogger {
     format: LogFormat,
+    compiled_transform: Option<pingclair_core::config::CompiledLogTemplate>,
     /// Field names the config asked to drop (`format filter { fields { x delete } }`).
     exclude: Vec<String>,
     /// 🚚 Hands finished lines to the writer thread.
@@ -696,6 +723,23 @@ impl NamespaceFilter {
     }
 }
 
+trait CompiledLogTemplateExt {
+    fn uses_response_headers(&self) -> bool;
+}
+
+impl CompiledLogTemplateExt for pingclair_core::config::CompiledLogTemplate {
+    fn uses_response_headers(&self) -> bool {
+        self.parts().iter().any(|part| {
+            matches!(
+                part,
+                pingclair_core::config::TemplatePart::Field(
+                    pingclair_core::config::TemplateField::ResponseHeader(_)
+                )
+            )
+        })
+    }
+}
+
 /// 🪵 Which destinations a request reaches, resolved once at configuration time.
 ///
 /// The request path used to hand every entry to every logger, which made
@@ -782,6 +826,20 @@ impl LogTargets {
     /// 🔐 Whether entries need to borrow negotiated TLS details.
     pub fn includes_tls(&self) -> bool {
         self.include_tls
+    }
+
+    /// 🏷️ Whether any configured destination inspects response headers.
+    pub fn wants_response_headers(&self) -> bool {
+        self.unrestricted
+            .iter()
+            .chain(self.restricted.iter().map(|(_, logger)| logger))
+            .chain(self.named.values())
+            .any(|logger| {
+                logger
+                    .compiled_transform
+                    .as_ref()
+                    .is_some_and(CompiledLogTemplateExt::uses_response_headers)
+            })
     }
 }
 
@@ -1299,8 +1357,20 @@ impl AccessLogger {
             }
         };
 
+        let compiled_transform = match &config.format {
+            LogFormat::Transform(template_cfg) => Some(
+                pingclair_core::config::CompiledLogTemplate::compile(template_cfg).map_err(
+                    |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error),
+                )?,
+            ),
+            LogFormat::Text | LogFormat::Json => None,
+        };
+        let include_tls =
+            config.include_tls || compiled_transform.as_ref().is_some_and(|t| t.needs_tls());
+
         Ok(Some(Self {
             format: config.format.clone(),
+            compiled_transform,
             exclude: config.exclude_fields.clone(),
             // 📏 1024 lines. Big enough to absorb a burst that a healthy sink
             // drains in milliseconds, small enough that a stalled sink costs
@@ -1313,7 +1383,7 @@ impl AccessLogger {
             ),
             request_headers: config.request_headers.clone(),
             response_headers: config.response_headers.clone(),
-            include_tls: config.include_tls,
+            include_tls,
             namespaces: NamespaceFilter::new(config.include.clone(), config.exclude.clone()),
             sampling: config.sampling.map(SamplingWindow::new),
             level,
@@ -1351,6 +1421,10 @@ impl AccessLogger {
         let line = match self.format {
             LogFormat::Json => self.format_json(entry),
             LogFormat::Text => self.format_text(entry),
+            LogFormat::Transform(_) => match self.compiled_transform.as_ref() {
+                Some(compiled) => self.format_transform(entry, compiled),
+                None => self.format_text(entry),
+            },
         };
 
         // 🚦 Hand off and return. Whether the line reaches the disk is the
@@ -1717,8 +1791,16 @@ mod tests {
     }
 
     pub(super) fn logger(format: LogFormat, exclude: Vec<String>) -> AccessLogger {
+        let compiled_transform = match &format {
+            LogFormat::Transform(template_cfg) => Some(
+                pingclair_core::config::CompiledLogTemplate::compile(template_cfg)
+                    .expect("valid transform template in test fixture"),
+            ),
+            LogFormat::Text | LogFormat::Json => None,
+        };
         AccessLogger {
             format,
+            compiled_transform,
             exclude,
             writer: LogWriter::spawn(LogSink::Stdout, 1024),
             request_headers: Vec::new(),
@@ -2983,5 +3065,39 @@ mod channel_sharing_tests {
         assert_eq!(contents.lines().count(), 1);
         serde_json::from_str::<serde_json::Value>(contents.lines().next().unwrap())
             .expect("the channel wrote valid JSON");
+    }
+
+    #[test]
+    fn debug_on_log_headers_masks_sensitive_headers_and_referer_query() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("authorization", "Bearer top-secret".parse().unwrap());
+        headers.insert("cookie", "session=cookie-secret".parse().unwrap());
+        headers.insert("set-cookie", "session=resp-secret".parse().unwrap());
+        headers.insert("proxy-authorization", "Basic c2VjcmV0".parse().unwrap());
+        headers.insert("x-api-key", "api-key-secret".parse().unwrap());
+        headers.insert("x-custom-secret", "opaque-val-77".parse().unwrap());
+        headers.insert(
+            "referer",
+            "https://example.com/cb?code=oauth-secret&page=1"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("x-request-id", "req-99".parse().unwrap());
+
+        let rendered = format!("{:?}", LogHeaders::new(&headers));
+        for secret in [
+            "top-secret",
+            "cookie-secret",
+            "resp-secret",
+            "c2VjcmV0",
+            "api-key-secret",
+            "opaque-val-77",
+            "oauth-secret",
+        ] {
+            assert!(!rendered.contains(secret), "leaked `{secret}`: {rendered}");
+        }
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+        assert!(rendered.contains("req-99"), "{rendered}");
+        assert!(rendered.contains("page=1"), "{rendered}");
     }
 }

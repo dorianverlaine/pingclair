@@ -266,7 +266,8 @@ pub fn execute_handler(config: &HandlerConfig, headers: &http::HeaderMap) -> Han
         | HandlerConfig::CopyResponseHeaders { .. }
         | HandlerConfig::Intercept { .. }
         | HandlerConfig::ForwardAuth(_)
-        | HandlerConfig::Jwt(_) => Err(HandlerError::Config(
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_) => Err(HandlerError::Config(
             "this handler needs the proxy runtime, which the pure request executor cannot provide"
                 .to_string(),
         )),

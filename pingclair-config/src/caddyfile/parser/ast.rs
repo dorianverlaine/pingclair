@@ -538,11 +538,12 @@ pub struct LogFormat {
 }
 
 /// Log format type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LogFormatType {
     #[default]
     Text,
     Json,
+    Transform(pingclair_core::config::LogTransformConfig),
 }
 
 /// Log filter
@@ -788,6 +789,9 @@ pub enum Handler {
 
     /// 🔐 In-process JWT verification handler (`jwt { ... }`).
     Jwt(pingclair_core::config::JwtConfig),
+
+    /// 🔬 Matcher-scoped request/response inspector (`trace`).
+    Trace(pingclair_core::config::TraceConfig),
 
     /// 🚦 Exact local rate-limit policy.
     RateLimit(RateLimitConfig),

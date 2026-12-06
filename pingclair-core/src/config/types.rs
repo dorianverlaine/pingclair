@@ -1952,6 +1952,9 @@ pub enum HandlerConfig {
     /// or signed with an unconfigured algorithm or key.
     Jwt(Box<JwtConfig>),
 
+    /// 🔬 Matcher-scoped request/response inspector (`trace` directive, #363).
+    Trace(crate::config::observability::TraceConfig),
+
     /// Redirect
     Redirect {
         to: ConfigText,
@@ -4054,6 +4057,7 @@ pub enum LogFormat {
     #[default]
     Text,
     Json,
+    Transform(crate::config::observability::LogTransformConfig),
 }
 
 #[cfg(test)]
