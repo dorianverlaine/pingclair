@@ -14,6 +14,17 @@ fact.
 
 ## [Unreleased]
 
+### ⚠️ Before you upgrade
+
+0.3.0 is the first stable release of the 0.3 line and includes every change
+from `0.3.0-alpha.1` through `0.3.0-alpha.3`. The full upgrade list, with the
+replacement for each change, is the `⚠️ Before you upgrade` section in the
+[alpha.1 entry](https://github.com/dorianverlaine/pingclair/blob/v0.3.0/CHANGELOG.md#030-alpha1);
+the prerelease notes are at [v0.3.0-alpha.1](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.1),
+[v0.3.0-alpha.2](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.2),
+and [v0.3.0-alpha.3](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.3).
+This section records the changes since `0.3.0-alpha.3`.
+
 ### 🛡️ Security
 
 - **A client can no longer delete headers this server injects by naming them in
