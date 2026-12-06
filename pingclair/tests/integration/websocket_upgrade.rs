@@ -10,6 +10,89 @@
 use super::{TestServer, read_until_marker};
 use tokio::io::AsyncWriteExt;
 
+/// 🛡️ A `101` is a tunnel handshake, not a channel for the upstream's
+/// connection-control fields. `Alt-Svc`, `Keep-Alive`, and `Proxy-Authenticate`
+/// stop here; the upgrade headers the tunnel needs survive.
+#[tokio::test]
+async fn test_a_101_does_not_forward_hop_by_hop_response_headers() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        let _ =
+            read_until_marker(&mut stream, b"\r\n\r\n", std::time::Duration::from_secs(2)).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nAlt-Svc: h2=\"attacker.example.com:443\"; ma=86400\r\nKeep-Alive: timeout=999\r\nProxy-Authenticate: Basic realm=\"phish\"\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        :__PINGCLAIR_TEST_PORT__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            reverse_proxy http://{upstream_address}
+        }}
+        "#
+    );
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let mut client = tokio::net::TcpStream::connect(server.address(0))
+        .await
+        .unwrap();
+    client
+        .write_all(
+            format!(
+                "GET /socket HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                server.address(0)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let response =
+        read_until_marker(&mut client, b"\r\n\r\n", std::time::Duration::from_secs(2)).await;
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+
+    for forbidden in [
+        "alt-svc:",
+        "keep-alive:",
+        "proxy-authenticate:",
+        "proxy-connection:",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "`{forbidden}` crossed the 101 hop:\n{}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+    for kept in [
+        "upgrade: websocket",
+        "connection: upgrade",
+        "sec-websocket-accept:",
+    ] {
+        assert!(
+            text.contains(kept),
+            "the tunnel lost `{kept}`:\n{}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    upstream_task.abort();
+    let _ = upstream_task.await;
+    server.stop();
+}
+
 /// 🔌 A tunnel that loses one direction keeps the other until it ends.
 ///
 /// RFC 9110 §15.2.2 says a `101` hands the connection to the upgraded protocol

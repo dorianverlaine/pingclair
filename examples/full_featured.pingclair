@@ -91,7 +91,10 @@ example.com:8080 {
 		}
 		log_append tier {route_tier}
 		reverse_proxy localhost:3000 localhost:3001 {
-			header_up X-Forwarded-Host {host}
+			# 🛡️ Static only: the cache key is the client URL, so a
+			# request-derived value could serve one client's response to
+			# another. The automatic X-Forwarded-Host is still set.
+			header_up X-Api-Version "2026-01"
 			flush_interval -1
 			cache {
 				ttl 30s

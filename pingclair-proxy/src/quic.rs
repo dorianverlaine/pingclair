@@ -7118,17 +7118,19 @@ async fn reverse_proxy_upstream(
             let connection_named = crate::http_policy::connection_named_fields(&resp.headers);
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
-                if matches!(
-                    lower,
-                    "connection"
-                        | "keep-alive"
-                        | "transfer-encoding"
-                        | "te"
-                        | "trailer"
-                        | "upgrade"
-                ) || connection_named
-                    .iter()
-                    .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+                if crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
+                    || matches!(
+                        lower,
+                        "connection"
+                            | "keep-alive"
+                            | "transfer-encoding"
+                            | "te"
+                            | "trailer"
+                            | "upgrade"
+                    )
+                    || connection_named
+                        .iter()
+                        .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
                     || intercept_remove
                         .iter()
                         .any(|removed| removed.eq_ignore_ascii_case(lower))

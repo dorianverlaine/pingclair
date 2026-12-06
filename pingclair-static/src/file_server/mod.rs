@@ -144,7 +144,10 @@ impl PrecompressedFormat {
 #[derive(Debug, Default, Clone)]
 pub struct HidePolicy {
     /// Patterns with no separator, matched against each path component by
-    /// its bytes, so a name that is not UTF-8 is hidden like any other.
+    /// its bytes, so a name that is not UTF-8 is hidden like any other. The
+    /// patterns are compiled ASCII-lowercased and the name is folded at
+    /// match time: a case-insensitive filesystem resolves `.GIT` to `.git`,
+    /// so hiding only one spelling would leave the other served.
     components: Vec<ComponentGlob>,
     /// Patterns containing a separator, matched as a path prefix.
     prefixes: Vec<PathBuf>,
@@ -172,7 +175,7 @@ impl HidePolicy {
                 });
                 continue;
             }
-            match ComponentGlob::new(pattern) {
+            match ComponentGlob::new(&pattern.to_ascii_lowercase()) {
                 Some(compiled) => policy.components.push(compiled),
                 None => {
                     tracing::warn!(
@@ -190,12 +193,18 @@ impl HidePolicy {
         if self.components.is_empty() && self.prefixes.is_empty() {
             return false;
         }
-        if self.prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+        if self
+            .prefixes
+            .iter()
+            .any(|prefix| prefix_matches_case_insensitive(prefix, path))
+        {
             return true;
         }
         path.components().any(|component| {
             let name = component.as_os_str();
-            self.components.iter().any(|pattern| pattern.matches(name))
+            self.components
+                .iter()
+                .any(|pattern| pattern.matches_ascii_case_insensitive(name))
         })
     }
 
@@ -203,6 +212,20 @@ impl HidePolicy {
     pub fn is_empty(&self) -> bool {
         self.components.is_empty() && self.prefixes.is_empty()
     }
+}
+
+/// 🙈 Compares a path prefix with ASCII case folded.
+///
+/// `Path::starts_with` is byte-exact, which on a case-insensitive filesystem
+/// lets a differently-cased request reach a prefix that `hide` meant to
+/// remove.
+fn prefix_matches_case_insensitive(prefix: &Path, path: &Path) -> bool {
+    let prefix = prefix.to_string_lossy().to_ascii_lowercase();
+    let path = path.to_string_lossy().to_ascii_lowercase();
+    path == prefix
+        || path
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
 }
 
 impl FileServerConfig {
@@ -518,6 +541,29 @@ mod subdirective_tests {
 
         // 📁 With a separator: a path prefix.
         assert!(policy.hides(Path::new("/srv/secret/keys.pem")));
+        assert!(!policy.hides(Path::new("/srv/public/index.html")));
+    }
+
+    /// 🛡️ A case-insensitive filesystem resolves `.GIT` to `.git`; hiding
+    /// only the spelling the operator wrote would leave the other served.
+    #[test]
+    fn hide_matches_case_variants() {
+        let policy = HidePolicy::new(
+            &[".git".to_string(), "*.env".to_string()],
+            Path::new("/srv"),
+        );
+        assert!(policy.hides(Path::new("/srv/.GIT/HEAD")));
+        assert!(policy.hides(Path::new("/srv/.Env")));
+        assert!(policy.hides(Path::new("/srv/.git/HEAD")));
+        assert!(!policy.hides(Path::new("/srv/INDEX.html")));
+        assert!(!policy.hides(Path::new("/srv/app.js")));
+    }
+
+    /// 🛡️ The prefix form follows the same rule.
+    #[test]
+    fn a_prefix_hide_matches_case_variants() {
+        let policy = HidePolicy::new(&["/srv/secret".to_string()], Path::new("/srv"));
+        assert!(policy.hides(Path::new("/srv/SECRET/keys.pem")));
         assert!(!policy.hides(Path::new("/srv/public/index.html")));
     }
 

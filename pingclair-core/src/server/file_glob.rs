@@ -133,6 +133,19 @@ impl ComponentGlob {
     pub fn matches(&self, name: &std::ffi::OsStr) -> bool {
         crate::percent::path_bytes(Path::new(name)).is_some_and(|name| self.0.matches(name))
     }
+
+    /// 🔍 Reports whether `name` matches with ASCII case folded.
+    ///
+    /// The caller compiles the pattern lowercased; this folds the name the
+    /// same way. Hide rules use it because a case-insensitive filesystem
+    /// resolves `.GIT` and `.git` to one directory, and hiding only the
+    /// spelling the operator wrote leaves the other spelling served.
+    pub fn matches_ascii_case_insensitive(&self, name: &std::ffi::OsStr) -> bool {
+        crate::percent::path_bytes(Path::new(name)).is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            self.0.matches(&lower)
+        })
+    }
 }
 
 /// 🚶 Matches `rest` below `base`, depth first, appending hits to the walk.

@@ -9115,6 +9115,13 @@ impl ProxyHttp for PingclairProxy {
         for name in crate::http_policy::connection_named_fields(&upstream_response.headers) {
             upstream_response.remove_header(name.as_ref());
         }
+        // 🧹 A `101` is the final response of an upgrade and is written through
+        // without the ordinary response filter. Its connection-specific fields
+        // stop here; `Upgrade`, `Connection: Upgrade`, and `Sec-WebSocket-*`
+        // remain because the tunnel needs them.
+        if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS {
+            crate::http_policy::strip_hop_by_hop_response_headers(upstream_response);
+        }
         // 🧾 A `Trailer:` announcement is not an invalid response: RFC 9112
         // §7.1.2 makes the trailer section part of the chunked coding, and
         // RFC 9110 §15.6.3 reserves 502 for a response the proxy cannot parse.
