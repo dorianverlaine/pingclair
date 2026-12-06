@@ -17,13 +17,15 @@ use tokio::task::JoinHandle;
 pub struct Dns {
     pub address: SocketAddr,
     pub queries: Arc<Mutex<Vec<(Name, RecordType)>>>,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 
 impl Dns {
-    pub async fn new(reply: impl Fn(&Message) -> Message + Send + 'static) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
+    fn spawn(
+        socket: UdpSocket,
+        address: SocketAddr,
+        reply: impl Fn(&Message) -> Message + Send + 'static,
+    ) -> Self {
         let queries = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&queries);
         let task = tokio::spawn(async move {
@@ -44,28 +46,38 @@ impl Dns {
         Self {
             address,
             queries,
-            task: Some(task),
+            task,
         }
     }
 
-    /// 🧹 Stops the UDP task and waits until it is really gone.
+    pub async fn new(reply: impl Fn(&Message) -> Message + Send + 'static) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        Self::spawn(socket, address, reply)
+    }
+
+    /// 🧷 Binds an aligned TCP+UDP loopback pair before spawning the UDP task.
     ///
-    /// `abort` only schedules the cancellation; the task stays alive until the
-    /// runtime polls it. A test that counts live tasks must not start while a
-    /// retired attempt is still on that books, so this waits for the join.
-    pub async fn shutdown(mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            let _ = task.await;
+    /// 📌 Binding TCP first and retrying UDP across up to 64 attempts eliminates
+    /// both the independent-port-table `AddrInUse` race and spurious retired
+    /// tasks inflating `num_alive_tasks` in cancellation assertions.
+    pub async fn with_tcp(
+        reply: impl Fn(&Message) -> Message + Send + 'static,
+    ) -> (Self, TcpListener) {
+        for _ in 0..64 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            if let Ok(socket) = UdpSocket::bind(address).await {
+                return (Self::spawn(socket, address, reply), tcp);
+            }
         }
+        panic!("no loopback port was free on both TCP and UDP after 64 attempts");
     }
 }
 
 impl Drop for Dns {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -95,38 +107,11 @@ pub async fn tcp_query(stream: &mut TcpStream) -> Message {
 
 /// 🧷 A fixture that answers over UDP **and** holds the TCP side of the same
 /// address, which is what the truncated-answer path needs.
-///
-/// 📌 The port is whatever the UDP socket's ephemeral assignment returned, and
-/// the TCP bind can lose it to another process in between: `EADDRINUSE` on a
-/// loaded CI runner, observed on 2026-10-10 in the aarch64 shard. Retrying the
-/// pair is the fix — the collision is per attempt, the property under test (one
-/// address, both transports) is unchanged, and five attempts make the race
-/// negligible. A failure that is not a lost port still panics at once, so a
-/// real defect is not hidden behind the retry.
-///
-/// 🔢 The retry also has to *finish* with the failed attempt: its UDP task is
-/// being cancelled, and `num_alive_tasks` keeps counting it until the runtime
-/// polls the cancellation through. Returning with that task still on the
-/// books made `raw_cancellation_joins_every_transport_task` fail by exactly
-/// one task (`left: 1, right: 2`, CI x86_64 shard 3, 2026-10-10) whenever the
-/// collision happened. Waiting for the join before retrying removes the
-/// coincidence: a baseline measured after this fixture is a settled one.
 pub async fn truncated_dns() -> (Dns, TcpListener) {
-    for _ in 0..5 {
-        let dns = Dns::new(|query| {
-            let mut reply = response(query);
-            reply.metadata.truncation = true;
-            reply
-        })
-        .await;
-        match TcpListener::bind(dns.address).await {
-            Ok(tcp) => return (dns, tcp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                dns.shutdown().await;
-                continue;
-            }
-            Err(error) => panic!("TCP side of the DNS fixture: {error}"),
-        }
-    }
-    panic!("the UDP-assigned port stayed taken across five attempts");
+    Dns::with_tcp(|query| {
+        let mut reply = response(query);
+        reply.metadata.truncation = true;
+        reply
+    })
+    .await
 }
