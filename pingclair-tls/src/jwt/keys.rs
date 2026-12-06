@@ -9,7 +9,7 @@
 use std::fmt;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use ring::{hmac, signature};
 use serde_json::Value;
 
@@ -316,6 +316,16 @@ impl KeySet {
     /// 🔢 Returns the number of verification keys held in this set.
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// 🔑 Exposes the validated verification keys in deterministic configuration order.
+    pub fn keys(&self) -> &[VerificationKey] {
+        &self.keys
+    }
+
+    /// 🔓 Consumes the key set and yields its validated verification keys.
+    pub fn into_keys(self) -> Vec<VerificationKey> {
+        self.keys
     }
 
     /// 📭 Reports whether the key set holds zero keys.
@@ -669,6 +679,20 @@ pub(super) fn build_ec_p384(x: &[u8], y: &[u8]) -> Result<KeyMaterial, String> {
     point[1..49].copy_from_slice(x);
     point[49..97].copy_from_slice(y);
     Ok(KeyMaterial::EcP384(point))
+}
+
+/// 🔑 Decodes a base64-encoded HMAC secret (standard or base64url, with or without padding).
+pub fn decode_hmac_secret_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err("HMAC `secret` must not be empty".to_string());
+    }
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .map_err(|_| "HMAC `secret` must be valid base64 or base64url".to_string())
 }
 
 pub(super) fn normalize_kid(kid: Option<String>) -> Result<Option<String>, String> {

@@ -756,7 +756,9 @@ example.com {
     @inline not maxmind_geolocation
     route {
         handle @geo {
-            jwt
+            jwt {
+                jwks_url https://id.example.com/.well-known/jwks.json
+            }
         }
         handle_path /legacy/* {
             replace "old" "new"

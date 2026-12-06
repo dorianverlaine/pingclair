@@ -61,6 +61,9 @@ pub struct RequestVars {
     geoip2_lookup_ip: Option<IpAddr>,
     /// ⚡ Single per-request memoized `{geoip2.*}` lookup result.
     geoip2_resolved: OnceLock<pingclair_core::geoip::Geoip2Placeholders>,
+    /// 🔐 Verified JWT claims attached after `jwt` passes; kept out of
+    /// `values` so `Debug` output remains redacted via `JwtClaims`.
+    auth_claims: Option<Arc<pingclair_tls::jwt::JwtClaims>>,
 }
 
 impl RequestVars {
@@ -95,6 +98,30 @@ impl RequestVars {
     /// captures into the same request-scoped state.
     pub(crate) fn values_mut(&mut self) -> &mut BTreeMap<String, String> {
         &mut self.values
+    }
+
+    /// 🔐 Records verified JWT claims for `{http.auth.claims.*}` lookups and
+    /// `{http.auth.user.id}` fallback without copying PII into `values`.
+    pub(crate) fn set_auth_claims(&mut self, claims: Arc<pingclair_tls::jwt::JwtClaims>) {
+        self.auth_claims = Some(claims);
+    }
+
+    /// 🔐 Looks up one flattened JWT claim by name.
+    pub(crate) fn auth_claim(&self, name: &str) -> Option<&str> {
+        self.auth_claims
+            .as_deref()
+            .and_then(|claims| claims.get(name))
+    }
+
+    /// 🎯 Splits disjoint mutable `vars` and immutable `auth_claims` borrows
+    /// so [`pingclair_core::server::MatcherRequest`] can read both.
+    pub(crate) fn matcher_parts(
+        &mut self,
+    ) -> (
+        &mut BTreeMap<String, String>,
+        Option<&pingclair_tls::jwt::JwtClaims>,
+    ) {
+        (&mut self.values, self.auth_claims.as_deref())
     }
 
     /// 🚨 Publishes the `{err.*}` values for the duration of an error route.
@@ -444,6 +471,7 @@ pub fn evaluate_response_handlers(
             | HandlerConfig::Templates { .. }
             | HandlerConfig::LogSkip
             | HandlerConfig::BasicAuth { .. }
+            | HandlerConfig::Jwt(_)
             | HandlerConfig::RateLimit { .. }
             | HandlerConfig::Cors { .. }
             | HandlerConfig::AccessControl(_)
@@ -1017,6 +1045,23 @@ pub(crate) struct ResponseHeaderPolicy {
     /// its status and headers exist. Empty for nearly every configuration, and
     /// the emptiness test is what the unconditional path costs.
     gated: Vec<GatedHeaderOps>,
+    /// 🔐 Operations carrying `{http.auth.*}` placeholders whose final values
+    /// are refreshed once a later `jwt` middleware verifies claims (#359).
+    deferred_auth: Vec<DeferredAuthHeaderOp>,
+}
+
+/// 🔐 Records a header operation carrying `{http.auth.*}` so `jwt` (rank 20)
+/// can refresh values that `header` (rank 9) eagerly initialized to empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeferredAuthHeaderOp {
+    Set { name: String, template: ConfigText },
+    Add { index: usize, template: ConfigText },
+    DefaultSet { name: String, template: ConfigText },
+    Replace { index: usize, template: ConfigText },
+}
+
+fn template_uses_auth_placeholder(text: &ConfigText) -> bool {
+    matches!(text, ConfigText::Template(raw) if raw.contains("{http.auth."))
 }
 
 /// 🧭 One `header` block whose whole operation set sits behind `match { … }`.
@@ -1087,6 +1132,10 @@ impl ResponseHeaderPolicy {
     /// 📝 Replaces a downstream header with one normalized value.
     pub(crate) fn set(&mut self, name: impl AsRef<str>, value: impl Into<String>) {
         let name = name.as_ref().to_ascii_lowercase();
+        if !self.deferred_auth.is_empty() {
+            self.deferred_auth
+                .retain(|op| !matches!(op, DeferredAuthHeaderOp::Set { name: existing, .. } if existing == &name));
+        }
         let value = value.into();
         let entry = SetHeader {
             name_bytes: Bytes::copy_from_slice(name.as_bytes()),
@@ -1094,6 +1143,23 @@ impl ResponseHeaderPolicy {
             value,
         };
         self.set.insert(name, entry);
+    }
+
+    /// 📝 Applies `set` and remembers the template if it reads `{http.auth.*}`.
+    pub(crate) fn set_template(
+        &mut self,
+        name: impl AsRef<str>,
+        template: &ConfigText,
+        resolved: impl Into<String>,
+    ) {
+        let lower = name.as_ref().to_ascii_lowercase();
+        self.set(&lower, resolved);
+        if template_uses_auth_placeholder(template) {
+            self.deferred_auth.push(DeferredAuthHeaderOp::Set {
+                name: lower,
+                template: template.clone(),
+            });
+        }
     }
 
     /// ➕ Appends one downstream header value after replacement mutations.
@@ -1106,6 +1172,23 @@ impl ResponseHeaderPolicy {
             name,
             value,
         });
+    }
+
+    /// ➕ Appends `value` and remembers the template if it reads `{http.auth.*}`.
+    pub(crate) fn add_template(
+        &mut self,
+        name: impl AsRef<str>,
+        template: &ConfigText,
+        resolved: impl Into<String>,
+    ) {
+        let index = self.add.len();
+        self.add(name, resolved);
+        if template_uses_auth_placeholder(template) {
+            self.deferred_auth.push(DeferredAuthHeaderOp::Add {
+                index,
+                template: template.clone(),
+            });
+        }
     }
 
     /// 🧭 Folds one `header` block into the policy.
@@ -1156,7 +1239,29 @@ impl ResponseHeaderPolicy {
     /// known while handlers run.
     pub(crate) fn set_if_absent(&mut self, name: impl AsRef<str>, value: impl Into<String>) {
         let name = name.as_ref().to_ascii_lowercase();
+        if !self.deferred_auth.is_empty() {
+            self.deferred_auth.retain(
+                |op| !matches!(op, DeferredAuthHeaderOp::DefaultSet { name: existing, .. } if existing == &name),
+            );
+        }
         self.default_set.insert(name, value.into());
+    }
+
+    /// ❓ Applies `set_if_absent` and remembers the template if it reads `{http.auth.*}`.
+    pub(crate) fn set_if_absent_template(
+        &mut self,
+        name: impl AsRef<str>,
+        template: &ConfigText,
+        resolved: impl Into<String>,
+    ) {
+        let lower = name.as_ref().to_ascii_lowercase();
+        self.set_if_absent(&lower, resolved);
+        if template_uses_auth_placeholder(template) {
+            self.deferred_auth.push(DeferredAuthHeaderOp::DefaultSet {
+                name: lower,
+                template: template.clone(),
+            });
+        }
     }
 
     /// 🌐 Exposes conditional defaults to protocol adapters.
@@ -1178,6 +1283,22 @@ impl ResponseHeaderPolicy {
             pattern,
             replacement: replacement.into(),
         });
+    }
+
+    /// 🔁 Queues `replace` and remembers the template if it reads `{http.auth.*}`.
+    pub(crate) fn replace_template(
+        &mut self,
+        field: impl Into<String>,
+        pattern: std::sync::Arc<Regex>,
+        template: ConfigText,
+        resolved_replacement: impl Into<String>,
+    ) {
+        let index = self.replace.len();
+        self.replace(field, pattern, resolved_replacement);
+        if template_uses_auth_placeholder(&template) {
+            self.deferred_auth
+                .push(DeferredAuthHeaderOp::Replace { index, template });
+        }
     }
 
     /// 🧩 Adds proxy-owned replacements without overriding outer middleware.
@@ -1274,6 +1395,25 @@ impl ResponseHeaderPolicy {
 
     /// 🔗 Merges a middleware decision into the active response policy.
     pub(crate) fn merge(&mut self, other: ResponseHeaderPolicy) {
+        let add_offset = self.add.len();
+        let replace_offset = self.replace.len();
+        if !self.deferred_auth.is_empty() {
+            self.deferred_auth.retain(|op| match op {
+                DeferredAuthHeaderOp::Set { name, .. } => !other.set.contains_key(name),
+                DeferredAuthHeaderOp::DefaultSet { name, .. } => {
+                    !other.default_set.contains_key(name)
+                }
+                DeferredAuthHeaderOp::Add { .. } | DeferredAuthHeaderOp::Replace { .. } => true,
+            });
+        }
+        for mut op in other.deferred_auth {
+            match &mut op {
+                DeferredAuthHeaderOp::Add { index, .. } => *index += add_offset,
+                DeferredAuthHeaderOp::Replace { index, .. } => *index += replace_offset,
+                DeferredAuthHeaderOp::Set { .. } | DeferredAuthHeaderOp::DefaultSet { .. } => {}
+            }
+            self.deferred_auth.push(op);
+        }
         self.set.extend(other.set);
         self.add.extend(other.add);
         self.replace.extend(other.replace);
@@ -1286,6 +1426,51 @@ impl ResponseHeaderPolicy {
         // 🧭 Gated blocks travel with the merge: a policy that dropped them
         // would turn `match { … }` into a no-op wherever two policies meet.
         self.gated.extend(other.gated);
+    }
+
+    /// 🔎 Reports whether any response-header operation or gated block reads `{http.auth.*}`.
+    pub(crate) fn has_deferred_auth(&self) -> bool {
+        !self.deferred_auth.is_empty()
+            || self.gated.iter().any(|block| block.ops.has_deferred_auth())
+    }
+
+    /// 🔐 Re-evaluates deferred `{http.auth.*}` templates once authentication
+    /// succeeds later in the handler chain (#359).
+    pub(crate) fn refresh_auth_placeholders(&mut self, resolve: &impl Fn(&ConfigText) -> String) {
+        if !self.has_deferred_auth() {
+            return;
+        }
+        for op in &self.deferred_auth {
+            match op {
+                DeferredAuthHeaderOp::Set { name, template } => {
+                    let value = resolve(template);
+                    let entry = SetHeader {
+                        name_bytes: Bytes::copy_from_slice(name.as_bytes()),
+                        header_value: http::HeaderValue::from_str(&value).ok(),
+                        value,
+                    };
+                    self.set.insert(name.clone(), entry);
+                }
+                DeferredAuthHeaderOp::Add { index, template } => {
+                    if let Some(slot) = self.add.get_mut(*index) {
+                        let value = resolve(template);
+                        slot.header_value = http::HeaderValue::from_str(&value).ok();
+                        slot.value = value;
+                    }
+                }
+                DeferredAuthHeaderOp::DefaultSet { name, template } => {
+                    self.default_set.insert(name.clone(), resolve(template));
+                }
+                DeferredAuthHeaderOp::Replace { index, template } => {
+                    if let Some(slot) = self.replace.get_mut(*index) {
+                        slot.replacement = resolve(template);
+                    }
+                }
+            }
+        }
+        for block in &mut self.gated {
+            block.ops.refresh_auth_placeholders(resolve);
+        }
     }
 
     /// 🍎 Applies the shared policy to a Pingora response.

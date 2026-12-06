@@ -25,6 +25,10 @@ mod error_status_inheritance;
 #[path = "h3_end_to_end/markdown_negotiation.rs"]
 mod markdown_negotiation;
 
+// 🔐 In-process `jwt` auth and claim placeholders over QUIC/H3 (#359).
+#[path = "h3_end_to_end/jwt_auth.rs"]
+mod jwt_auth;
+
 // 🔪 Responses that fail after they started. A sibling file rather than more
 // of this one, which is already a high-touch file.
 #[path = "h3_end_to_end/truncation.rs"]

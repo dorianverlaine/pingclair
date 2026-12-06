@@ -786,6 +786,9 @@ pub enum Handler {
     /// HTTP Basic authentication gate
     BasicAuth(BasicAuthConfig),
 
+    /// 🔐 In-process JWT verification handler (`jwt { ... }`).
+    Jwt(pingclair_core::config::JwtConfig),
+
     /// 🚦 Exact local rate-limit policy.
     RateLimit(RateLimitConfig),
 

@@ -85,6 +85,7 @@ pub(crate) fn redacted(document: &Value) -> Value {
     each_secret(&mut copy, &mut |secret| {
         *secret = Value::from(SecretString::REDACTED);
     });
+    mask_jwks_url_queries(&mut copy);
     copy
 }
 
@@ -95,7 +96,7 @@ pub(crate) fn carries_placeholder(document: &Value) -> bool {
     each_secret(&mut document.clone(), &mut |secret| {
         found |= secret.as_str() == Some(SecretString::REDACTED);
     });
-    found
+    found || has_redacted_jwks_url_query(document)
 }
 
 /// ♻️ Puts back the secrets a masked read removed, at the positions they were
@@ -149,6 +150,41 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
                                     entry_map,
                                     running_provider.and_then(|provider| provider.get(map_key)),
                                 );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if key == "jwks_url" {
+                    if let (Some(incoming_url), Some(running_url)) = (
+                        value.as_str(),
+                        running.get("jwks_url").and_then(Value::as_str),
+                    ) && let Some((incoming_base, incoming_query)) = incoming_url.split_once('?')
+                        && incoming_query == SecretString::REDACTED
+                        && let Some((running_base, _)) = running_url.split_once('?')
+                        && incoming_base == running_base
+                    {
+                        *value = Value::from(running_url.to_owned());
+                    }
+                    continue;
+                }
+                if key == "signers" {
+                    // 🔐 Only restore a signer's secret placeholder from the
+                    // same slot when `(alg, kid)` still identify that signer,
+                    // so reordered or re-keyed signers never inherit another
+                    // signer's HMAC secret.
+                    if let (Some(incoming_items), Some(running_items)) = (
+                        value.as_array_mut(),
+                        running.get("signers").and_then(Value::as_array),
+                    ) {
+                        for (index, item) in incoming_items.iter_mut().enumerate() {
+                            let Some(running_item) = running_items.get(index) else {
+                                continue;
+                            };
+                            if item.get("alg") == running_item.get("alg")
+                                && item.get("kid") == running_item.get("kid")
+                            {
+                                restore_each_secret(item, running_item);
                             }
                         }
                     }
@@ -217,6 +253,49 @@ fn real_secret(running: Option<&Value>) -> Option<&str> {
     running
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty() && *text != SecretString::REDACTED)
+}
+
+/// 🙈 Masks any `?query` component on `jwks_url` values so API keys or SAS
+/// tokens embedded in a remote JWKS query string are never returned verbatim.
+fn mask_jwks_url_queries(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if key == "jwks_url"
+                    && let Some(raw) = value.as_str()
+                    && let Some((base, query)) = raw.split_once('?')
+                    && !query.is_empty()
+                {
+                    *value = Value::from(format!("{base}?{}", SecretString::REDACTED));
+                    continue;
+                }
+                mask_jwks_url_queries(value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_jwks_url_queries(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 🔎 Reports whether any `jwks_url` carries a masked query placeholder.
+fn has_redacted_jwks_url_query(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            if key == "jwks_url"
+                && let Some(raw) = value.as_str()
+                && let Some((_, query)) = raw.split_once('?')
+            {
+                return query == SecretString::REDACTED;
+            }
+            has_redacted_jwks_url_query(value)
+        }),
+        Value::Array(items) => items.iter().any(has_redacted_jwks_url_query),
+        _ => false,
+    }
 }
 
 /// 🧭 Calls `visit` on every non-empty string in a secret position.
@@ -312,12 +391,27 @@ mod tests {
             provider: Some(provider()),
             ..DnsChallengeConfig::default()
         });
+        server.routes.push(pingclair_core::config::RouteConfig {
+            path: "/".into(),
+            methods: None,
+            matcher: None,
+            handler: pingclair_core::config::HandlerConfig::Jwt(Box::new(
+                pingclair_core::config::JwtConfig {
+                    signers: vec![pingclair_core::config::JwtSignerConfig {
+                        secret_base64: Some(SENTINEL.into()),
+                        alg: Some(pingclair_core::config::JwtAlgorithm::Hs256),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )),
+        });
         config.servers.push(server);
 
         let document = serde_json::to_value(&config).unwrap();
         assert_eq!(
             document.to_string().matches(SENTINEL).count(),
-            13,
+            14,
             "the fixture really carries every secret"
         );
         let masked = redacted(&document);
@@ -342,7 +436,7 @@ mod tests {
         let types = include_str!("../../pingclair-core/src/config/types.rs");
         assert_eq!(
             types.matches("config::SecretString>").count(),
-            4,
+            5,
             "a SecretString field was added or removed; update redaction.rs"
         );
     }
@@ -496,5 +590,87 @@ mod tests {
             carries_placeholder(&restored),
             "switching provider name must leave placeholders un-restored: {restored}"
         );
+    }
+
+    /// 🔐 JWT `signers` restore `[redacted]` only when `(alg, kid)` still match
+    /// the running signer slot, and stay refused if re-keyed or reordered.
+    #[test]
+    fn jwt_signer_secret_restoration_requires_matching_alg_and_kid() {
+        let running = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "jwt",
+                        "signers": [
+                            { "alg": "HS256", "kid": "k1", "secret_base64": "real-hmac-secret-1" }
+                        ]
+                    }
+                }]
+            }]
+        });
+        let masked = redacted(&running);
+        assert!(carries_placeholder(&masked));
+
+        let same_signer_restored = restore_placeholders(&masked, &running);
+        assert_eq!(
+            same_signer_restored["servers"][0]["routes"][0]["handler"]["signers"][0]["secret_base64"],
+            serde_json::json!("real-hmac-secret-1")
+        );
+        assert!(!carries_placeholder(&same_signer_restored));
+
+        let changed_kid = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "jwt",
+                        "signers": [
+                            { "alg": "HS256", "kid": "k2", "secret_base64": "[redacted]" }
+                        ]
+                    }
+                }]
+            }]
+        });
+        let blocked = restore_placeholders(&changed_kid, &running);
+        assert!(carries_placeholder(&blocked));
+    }
+
+    /// 🙈 `jwks_url` query tokens are masked on export and restored only when the base URL matches.
+    #[test]
+    fn jwks_url_query_tokens_are_masked_and_safely_restored() {
+        let running = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "jwt",
+                        "jwks_url": "https://id.example.com/.well-known/jwks.json?token=secret-q"
+                    }
+                }]
+            }]
+        });
+        let masked = redacted(&running);
+        assert!(carries_placeholder(&masked));
+        assert_eq!(
+            masked["servers"][0]["routes"][0]["handler"]["jwks_url"],
+            serde_json::json!("https://id.example.com/.well-known/jwks.json?[redacted]")
+        );
+
+        let restored = restore_placeholders(&masked, &running);
+        assert!(!carries_placeholder(&restored));
+        assert_eq!(restored, running);
+
+        let altered_base = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "jwt",
+                        "jwks_url": "https://evil.example.net/jwks.json?[redacted]"
+                    }
+                }]
+            }]
+        });
+        assert!(carries_placeholder(&restore_placeholders(
+            &altered_base,
+            &running
+        )));
     }
 }

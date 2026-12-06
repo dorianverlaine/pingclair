@@ -265,8 +265,10 @@ pub fn execute_handler(config: &HandlerConfig, headers: &http::HeaderMap) -> Han
         HandlerConfig::CopyResponse { .. }
         | HandlerConfig::CopyResponseHeaders { .. }
         | HandlerConfig::Intercept { .. }
-        | HandlerConfig::ForwardAuth(_) => Err(HandlerError::Config(
-            "this handler needs an upstream exchange, which the pure request executor cannot provide".to_string(),
+        | HandlerConfig::ForwardAuth(_)
+        | HandlerConfig::Jwt(_) => Err(HandlerError::Config(
+            "this handler needs the proxy runtime, which the pure request executor cannot provide"
+                .to_string(),
         )),
 
         // 📊 The metric registry lives in the proxy crate, which this one sits
@@ -330,7 +332,11 @@ pub fn execute_handler(config: &HandlerConfig, headers: &http::HeaderMap) -> Han
                 append_header(&mut response.headers, "X-Pingclair-Strip-Suffix", suffix);
             }
             if let Some(replacement) = replace {
-                append_header(&mut response.headers, "X-Pingclair-Replace-Path", replacement);
+                append_header(
+                    &mut response.headers,
+                    "X-Pingclair-Replace-Path",
+                    replacement,
+                );
             }
             // Note: regex support would need the regex crate here
             // For now, regex rewrites are handled separately

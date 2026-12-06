@@ -63,7 +63,7 @@ struct HandlerModule {
 /// Pingclairfile containing `try_files` was refused. Someone checking what
 /// their binary supports would have been told yes by the tool and no by the
 /// parser, which is worse than either answer alone.
-const HANDLER_MODULES: [HandlerModule; 17] = [
+const HANDLER_MODULES: [HandlerModule; 18] = [
     HandlerModule {
         directive: "access_control",
         // 🧩 An extension: Caddy has no access-control handler module.
@@ -96,6 +96,10 @@ const HANDLER_MODULES: [HandlerModule; 17] = [
     HandlerModule {
         directive: "header",
         caddy_module: Some("headers"),
+    },
+    HandlerModule {
+        directive: "jwt",
+        caddy_module: None,
     },
     HandlerModule {
         directive: "rate_limit",
@@ -303,6 +307,7 @@ fn caddy_module(id: &str) -> Option<&'static str> {
     let registry_key = match id {
         "pingclair.geoip2" => Some("geoip2"),
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
+        "pingclair.handlers.jwt" => Some("jwt"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
         "pingclair.layer4" => Some("layer4"),
         "dns.providers.alidns" => Some("dns alidns"),
@@ -1506,6 +1511,10 @@ mod tests {
                 entry.module.package
             );
         }
+        assert_eq!(
+            super::caddy_module("pingclair.handlers.jwt"),
+            Some("github.com/ggicci/caddy-jwt")
+        );
         assert_eq!(
             super::caddy_module("pingclair.handlers.rate_limit"),
             Some("github.com/mholt/caddy-ratelimit")

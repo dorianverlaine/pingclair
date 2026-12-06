@@ -118,6 +118,9 @@ impl DirectiveOrder {
         self.names
             .iter()
             .position(|name| name == directive)
+            // 🔐 `jwt` is not in Caddy's 38-entry `DEFAULT_ORDER`; unless explicitly
+            // reordered with `order jwt ...`, run it alongside `basic_auth`.
+            .or_else(|| (directive == "jwt").then(|| self.rank("basic_auth")))
             .unwrap_or(self.names.len())
     }
 
@@ -176,7 +179,16 @@ impl DirectiveOrder {
                         "before and after need exactly one other directive".into(),
                     ));
                 };
-                let Some(index) = self.names.iter().position(|name| name == other) else {
+                let Some(index) = self
+                    .names
+                    .iter()
+                    .position(|name| name == other)
+                    .or_else(|| {
+                        (other == "jwt")
+                            .then(|| self.names.iter().position(|name| name == "basic_auth"))
+                            .flatten()
+                    })
+                else {
                     return Err(AdapterError::InvalidArgument(
                         "order".into(),
                         format!("`{other}` is not in the directive order"),

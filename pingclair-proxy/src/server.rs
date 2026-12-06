@@ -639,6 +639,8 @@ pub struct ProxyState {
     pub(crate) route_proxy_slots: Vec<Vec<usize>>,
     /// 🔤 Compiled `map` handlers, keyed by their configuration address.
     map_plans: HashMap<usize, Arc<MapPlan>>,
+    /// 🔐 Precompiled in-process `jwt` verifier plans, keyed by config address.
+    jwt_plans: HashMap<usize, Arc<crate::jwt_auth::JwtPlan>>,
     /// 🧭 Per-route dial templates with request placeholders, parallel to
     /// `load_balancers`; `None` means the route dials only static peers.
     pub dynamic_dials: Vec<Option<Arc<DynamicDialPlan>>>,
@@ -857,6 +859,20 @@ impl ProxyState {
     ) -> Option<&Arc<MapPlan>> {
         self.map_plans
             .get(&(config as *const pingclair_core::config::MapConfig as usize))
+    }
+
+    /// 🔐 The precompiled plan for a `jwt` handler the request reached.
+    pub(crate) fn jwt_plan_for(
+        &self,
+        config: &pingclair_core::config::JwtConfig,
+    ) -> Option<&Arc<crate::jwt_auth::JwtPlan>> {
+        self.jwt_plans
+            .get(&(config as *const pingclair_core::config::JwtConfig as usize))
+    }
+
+    /// ☁️ Iterates every live JWKS feed owned by routes in this site state.
+    pub(crate) fn jwks_feeds(&self) -> impl Iterator<Item = &Arc<pingclair_tls::jwt::JwksFeed>> {
+        self.jwt_plans.values().filter_map(|plan| plan.jwks_feed())
     }
 
     /// 🚨 The first error route matching `status` that owns a reverse proxy.
@@ -1267,6 +1283,21 @@ impl ProxyState {
         }
         for prepared in error_routes.iter() {
             collect_map_plans(&prepared.pipeline, &mut map_plans);
+        }
+        let mut reusable_jwks_feeds = previous
+            .map(|prev| {
+                prev.jwt_plans
+                    .values()
+                    .filter_map(|plan| plan.reusable_feed())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut jwt_plans = HashMap::new();
+        for route in &config.routes {
+            collect_jwt_plans(&route.handler, &mut reusable_jwks_feeds, &mut jwt_plans);
+        }
+        for prepared in error_routes.iter() {
+            collect_jwt_plans(&prepared.pipeline, &mut reusable_jwks_feeds, &mut jwt_plans);
         }
         let vars_precompiles = config
             .vars_routes
@@ -1806,6 +1837,7 @@ impl ProxyState {
             proxy_lookup,
             route_proxy_slots,
             map_plans,
+            jwt_plans,
             dynamic_dials,
             subrequests,
             health_checkers,
@@ -2567,6 +2599,12 @@ impl PingclairProxy {
         }
         next.refresh_access_logging();
         next
+    }
+
+    /// 🏠 Returns immutable handles to every active [`ProxyState`] on this listener.
+    pub(crate) fn active_states(&self) -> Vec<Arc<ProxyState>> {
+        let generation = self.listener_policy.generation();
+        generation.routes().states().cloned().collect()
     }
 
     /// Replace all server configurations with a new list
@@ -4355,6 +4393,28 @@ impl PingclairProxy {
         }
     }
 
+    /// 🚫 Writes a `401 Unauthorized` response with `WWW-Authenticate` and local headers.
+    async fn write_401_unauthorized(
+        session: &mut Session,
+        ctx: &mut RequestContext,
+        www_authenticate: &str,
+    ) -> PingoraResult<bool> {
+        let body = "Unauthorized";
+        let mut response = ResponseHeader::build(401, Some(3)).unwrap();
+        response
+            .insert_header("WWW-Authenticate", www_authenticate)
+            .unwrap();
+        response
+            .insert_header("Content-Length", body.len().to_string())
+            .unwrap();
+        Self::apply_local_response_headers(&mut response, ctx)?;
+        session
+            .write_response_header(Box::new(response), false)
+            .await?;
+        Self::write_local_body(session, ctx, Bytes::copy_from_slice(body.as_bytes()), true).await?;
+        Ok(true)
+    }
+
     /// 🧊 Applies local header policy while preserving the body's encoding cache key.
     fn apply_local_response_headers(
         response: &mut ResponseHeader,
@@ -4867,6 +4927,7 @@ impl PingclairProxy {
         let host = crate::http_policy::request_host(crate::http_policy::request_authority(
             session.req_header(),
         ));
+        let (vars, auth_claims) = ctx.request_vars.matcher_parts();
         let mut request = MatcherRequest {
             path,
             method: session.req_header().method.as_str(),
@@ -4877,7 +4938,8 @@ impl PingclairProxy {
                 remote_ip: ctx.remote_ip,
             },
             protocol: ctx.request_scheme,
-            vars: Some(ctx.request_vars.values_mut()),
+            vars: Some(vars),
+            auth_claims,
         };
         evaluate_verdict(compiled, &mut request)
     }
@@ -4942,6 +5004,7 @@ impl PingclairProxy {
         let host = crate::http_policy::request_host(crate::http_policy::request_authority(
             session.req_header(),
         ));
+        let (vars, auth_claims) = ctx.request_vars.matcher_parts();
         let mut request = MatcherRequest {
             path,
             method: session.req_header().method.as_str(),
@@ -4952,7 +5015,8 @@ impl PingclairProxy {
                 remote_ip: ctx.remote_ip,
             },
             protocol: ctx.request_scheme,
-            vars: Some(ctx.request_vars.values_mut()),
+            vars: Some(vars),
+            auth_claims,
         };
         match pingclair_core::server::evaluate_file_matcher(&mut request, files, root, None, &[]) {
             MatcherVerdict::Match => ctx
@@ -5656,27 +5720,49 @@ impl PingclairProxy {
                 {
                     Ok(false)
                 } else {
-                    let body = "Unauthorized";
                     let challenge = pingclair_core::server::basic_auth_challenge(realm);
-                    let mut response = ResponseHeader::build(401, Some(3)).unwrap();
-                    response
-                        .insert_header("WWW-Authenticate", challenge.as_str())
-                        .unwrap();
-                    response
-                        .insert_header("Content-Length", body.len().to_string())
-                        .unwrap();
-                    Self::apply_local_response_headers(&mut response, ctx)?;
-                    session
-                        .write_response_header(Box::new(response), false)
-                        .await?;
-                    Self::write_local_body(
-                        session,
-                        ctx,
-                        Bytes::copy_from_slice(body.as_bytes()),
-                        true,
-                    )
-                    .await?;
-                    Ok(true)
+                    Self::write_401_unauthorized(session, ctx, challenge.as_str()).await
+                }
+            }
+            HandlerConfig::Jwt(jwt) => {
+                let outcome = ctx
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.jwt_plan_for(jwt))
+                    .map(|plan| plan.verify_request(&session.req_header().headers));
+                match outcome {
+                    Some(Ok(claims)) => {
+                        ctx.request_vars.set_auth_claims(claims);
+                        // 🔐 Refresh any `header` directives (rank 9) that read
+                        // `{http.auth.*}` now that verified claims exist (#359).
+                        if ctx.response_headers.has_deferred_auth() {
+                            let verified_client_ip =
+                                ctx.verified_client_ip.map(|ip| ip.to_string());
+                            let req = session.req_header();
+                            let scheme = ctx.request_scheme;
+                            let vars = &ctx.request_vars;
+                            ctx.response_headers.refresh_auth_placeholders(&|template| {
+                                resolve_caddy_placeholders(
+                                    template,
+                                    req,
+                                    verified_client_ip.as_deref(),
+                                    scheme,
+                                    vars,
+                                )
+                                .into_owned()
+                            });
+                        }
+                        Ok(false)
+                    }
+                    Some(Err(rejection)) => {
+                        Self::write_401_unauthorized(session, ctx, rejection.www_authenticate).await
+                    }
+                    None => {
+                        tracing::error!(
+                            "🚫 jwt handler missing precompiled ProxyState plan; failing closed with 401"
+                        );
+                        Self::write_401_unauthorized(session, ctx, "Bearer").await
+                    }
                 }
             }
             HandlerConfig::Headers {
@@ -5717,7 +5803,12 @@ impl PingclairProxy {
                         )
                     });
                     if let Some((pattern, replacement)) = resolved {
-                        block.replace(entry.field.clone(), pattern, replacement);
+                        block.replace_template(
+                            entry.field.clone(),
+                            pattern,
+                            pingclair_core::config::ConfigText::Template(entry.replace.clone()),
+                            replacement,
+                        );
                     }
                 }
                 // 📝 Only legacy templates expand; native values keep their braces.
@@ -5732,18 +5823,18 @@ impl PingclairProxy {
                     .into_owned()
                 };
                 for (name, value) in set {
-                    block.set(name, resolve(value));
+                    block.set_template(name, value, resolve(value));
                 }
                 for (name, values) in add {
                     for value in values {
-                        block.add(name, resolve(value));
+                        block.add_template(name, value, resolve(value));
                     }
                 }
                 for name in remove {
                     block.remove(name);
                 }
                 for (name, value) in default_set {
-                    block.set_if_absent(name, resolve(value));
+                    block.set_if_absent_template(name, value, resolve(value));
                 }
                 ctx.response_headers.merge_block(require.clone(), block);
                 Ok(false)
@@ -6806,6 +6897,18 @@ fn resolve_single_placeholder(
         || name == "http.reverse_proxy.status_code"
     {
         return vars.get(name).unwrap_or("").to_string();
+    }
+    // 🔐 `{http.auth.claims.<name>}` and `{http.auth.user.id}` expose claims
+    // verified in-process by `jwt` without duplicating PII into `vars`.
+    if let Some(claim) = name.strip_prefix("http.auth.claims.") {
+        return vars.auth_claim(claim).unwrap_or("").to_string();
+    }
+    if name == "http.auth.user.id" {
+        return vars
+            .get("http.auth.user.id")
+            .or_else(|| vars.auth_claim("sub"))
+            .unwrap_or("")
+            .to_string();
     }
     // 🔍 `{re.<name>.<index>}`, `{re.<index>}` and named groups read regexp
     // captures recorded by `path_regexp`/`header_regexp` matchers into the
@@ -7929,6 +8032,7 @@ impl ProxyHttp for PingclairProxy {
                 let compiled = state.vars_precompiles.get(index).and_then(Option::as_ref);
                 let matches = match compiled {
                     Some(compiled) => {
+                        let (vars, auth_claims) = ctx.request_vars.matcher_parts();
                         let mut request = MatcherRequest {
                             path,
                             method,
@@ -7936,7 +8040,8 @@ impl ProxyHttp for PingclairProxy {
                             host,
                             addresses,
                             protocol,
-                            vars: Some(ctx.request_vars.values_mut()),
+                            vars: Some(vars),
+                            auth_claims,
                         };
                         evaluate(compiled, &mut request)
                     }
@@ -10357,6 +10462,61 @@ fn collect_map_plans(handler: &HandlerConfig, out: &mut HashMap<usize, Arc<MapPl
     }
 }
 
+/// 🔐 Precompiles every `jwt` handler in one route or error-route tree,
+/// sharing/reusing live `JwksFeed` instances across identical configs and reloads.
+fn collect_jwt_plans(
+    handler: &HandlerConfig,
+    reusable_feeds: &mut Vec<(
+        pingclair_tls::jwt::JwksFeedConfig,
+        Arc<pingclair_tls::jwt::JwksFeed>,
+        Arc<pingclair_tls::jwt::JwksRefreshGuard>,
+    )>,
+    out: &mut HashMap<usize, Arc<crate::jwt_auth::JwtPlan>>,
+) {
+    match handler {
+        HandlerConfig::Jwt(config) => {
+            match crate::jwt_auth::JwtPlan::compile(config, reusable_feeds) {
+                Ok(plan) => {
+                    if let Some(reusable) = plan.reusable_feed()
+                        && !reusable_feeds
+                            .iter()
+                            .any(|(existing, _, _)| existing == &reusable.0)
+                    {
+                        reusable_feeds.push(reusable);
+                    }
+                    out.insert(
+                        config.as_ref() as *const pingclair_core::config::JwtConfig as usize,
+                        Arc::new(plan),
+                    );
+                }
+                Err(error) => tracing::error!(
+                    %error,
+                    "🚫 A jwt handler reached the runtime with an invalid configuration; requests will fail closed with 401"
+                ),
+            }
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                collect_jwt_plans(&element.handler, reusable_feeds, out);
+            }
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    collect_jwt_plans(inner, reusable_feeds, out);
+                }
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => collect_jwt_plans(fallback, reusable_feeds, out),
+        _ => {}
+    }
+}
+
 /// 🧩 Builds the runtime policy for a proxy after the route's first one.
 ///
 /// The first proxy reuses the route-level construction above, including its
@@ -10577,6 +10737,7 @@ fn guard_matcher_request<'a>(
     ctx: &'a mut RequestContext,
     path: &'a str,
 ) -> MatcherRequest<'a> {
+    let (vars, auth_claims) = ctx.request_vars.matcher_parts();
     MatcherRequest {
         path,
         method: session.req_header().method.as_str(),
@@ -10587,7 +10748,8 @@ fn guard_matcher_request<'a>(
             remote_ip: ctx.remote_ip,
         },
         protocol: ctx.request_scheme,
-        vars: Some(ctx.request_vars.values_mut()),
+        vars: Some(vars),
+        auth_claims,
     }
 }
 

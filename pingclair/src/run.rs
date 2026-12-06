@@ -303,6 +303,10 @@ pub(crate) fn run_server_with_adapter(
         trusted_proxy_manager.spawn_background_refreshes(&bg_handle);
     }
 
+    // 🔐 Register the shared background Tokio runtime so JWKS feeds spawned
+    // when listeners compile can poll outside the main startup thread.
+    pingclair_proxy::register_background_runtime(bg_handle.clone());
+
     // 📍 Place every site on its addresses before anything is bound; see
     // `sites`.
     let sites::SiteGroups {
@@ -316,6 +320,10 @@ pub(crate) fn run_server_with_adapter(
         &trusted_proxy_manager,
         &proxy_protocol_addresses,
     )?;
+    // ☁️ Warm initial `jwks_url` key sets before listeners accept traffic.
+    bg_handle.block_on(pingclair_proxy::warm_initial_jwks_feeds(
+        port_proxies.values(),
+    ));
     let port_proxies = Arc::new(RwLock::new(port_proxies));
 
     // 🛡️ Bind-probe and register every listener; see `listeners`.

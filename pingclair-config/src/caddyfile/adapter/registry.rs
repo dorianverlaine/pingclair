@@ -275,6 +275,12 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     implemented("import"),
     implemented("intercept"),
     implemented("invoke"),
+    native_plugin(
+        "jwt",
+        "github.com/ggicci/caddy-jwt",
+        "jwt",
+        "Pingclair implements in-process JWT verification directly under `jwt { ... }` (`jwks_url`, `jwks_file`, `public_key`, `public_key_file`, `secret`, `algorithms`, `issuer`, `audience`, `clock_skew`); tokens are read from request headers only (`from_header`).",
+    ),
     implemented("limits"),
     implemented("listen"),
     implemented("log"),
@@ -383,7 +389,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "access_control",
         "Static IP allow/deny rules are provided natively through `access_control` (`allow_ip` and `deny_ip`) and global `deny`; country and ASN matching is available natively via `maxmind_geolocation`.",
     ),
-    plugin_tracked("jwt", "github.com/ggicci/caddy-jwt", 359),
     plugin_out_of_process(
         "mercure",
         "github.com/dunglas/mercure/caddy",
@@ -946,6 +951,10 @@ mod tests {
                 "intercept {\n @500 status 500\n handle_response @500 {\n respond \"x\"\n }\n }",
             ),
             (
+                "jwt",
+                "jwt {\n jwks_url https://id.example.com/.well-known/jwks.json\n }",
+            ),
+            (
                 "forward_auth",
                 "forward_auth 127.0.0.1:9000 {\n uri /auth\n copy_headers X-User-Id\n }",
             ),
@@ -1287,11 +1296,11 @@ mod tests {
         assert!(expires_err.contains("natively via `header`"));
 
         // 2. Tracked: names the package and tracking issue.
-        let jwt_err = crate::compile("example.com {\n    jwt {\n        sign_key secret\n    }\n}")
-            .expect_err("jwt must fail")
+        let replace_err = crate::compile("example.com {\n    replace \"old\" \"new\"\n}")
+            .expect_err("replace must fail")
             .to_string();
-        assert!(jwt_err.contains("github.com/ggicci/caddy-jwt"));
-        assert!(jwt_err.contains("#359"));
+        assert!(replace_err.contains("github.com/caddyserver/replace-response"));
+        assert!(replace_err.contains("#360"));
 
         // 3. OutOfProcess: renders the actionable recipe for `security`,
         // `vulcain`, and `sablier`.

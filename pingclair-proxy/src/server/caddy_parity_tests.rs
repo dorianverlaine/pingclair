@@ -133,6 +133,7 @@ fn proxy_state_exposes_the_same_compiled_access_gate_to_every_protocol() {
             },
             protocol: "http",
             vars: Some(&mut vars),
+            auth_claims: None,
         };
         state.allows_access(route, ip, &mut request)
     };

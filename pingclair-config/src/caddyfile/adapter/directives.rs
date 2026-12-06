@@ -77,6 +77,7 @@ pub(super) fn adapt_handler(
         "php_fastcgi" => adapt_php_fastcgi(d),
         "intercept" => adapt_intercept(d),
         "forward_auth" => adapt_forward_auth(d),
+        "jwt" => super::jwt::adapt_jwt_directive(d),
         "respond" => adapt_respond(d),
         "metrics" => adapt_metrics_directive(&d),
         "redir" | "redirect" => adapt_redirect(d),

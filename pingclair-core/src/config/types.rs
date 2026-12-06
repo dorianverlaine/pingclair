@@ -48,7 +48,7 @@
 //! `deny_unknown_fields` cannot coexist with `#[serde(flatten)]`, which is why
 //! [`HandlerElement`] and [`NamedLogConfig`] are not on the list.
 
-use super::{ConfigText, IpRanges};
+use super::{ConfigText, IpRanges, JwtAlgorithm};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -1947,6 +1947,11 @@ pub enum HandlerConfig {
     /// request and moves on; anything else is answered directly.
     ForwardAuth(Box<ForwardAuthConfig>),
 
+    /// 🔐 In-process JWT verification before later handlers run (#359).
+    /// Fails closed with `401 Unauthorized` when missing, malformed, expired,
+    /// or signed with an unconfigured algorithm or key.
+    Jwt(Box<JwtConfig>),
+
     /// Redirect
     Redirect {
         to: ConfigText,
@@ -2317,6 +2322,133 @@ pub struct ForwardAuthConfig {
     /// 🔐 Optional TLS policy for the auth gateway; absent in legacy JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_tls: Option<Box<UpstreamTlsConfig>>,
+}
+
+/// 🔐 One static verification signer entry configured under `jwt { … }`.
+///
+/// Field names avoid matching Admin API `CREDENTIAL_FRAGMENTS` on non-secret
+/// metadata (`pem`, `pem_file`, `kid`, `alg`), while `secret_base64` carries
+/// `SecretString` so redaction masks and restores symmetric keys safely.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct JwtSignerConfig {
+    /// 📜 Inline PEM public key (`PUBLIC KEY`, `RSA PUBLIC KEY`, or `CERTIFICATE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pem: Option<String>,
+    /// 📄 Path to a PEM public-key file read once at configuration load time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pem_file: Option<String>,
+    /// 🔒 Base64/base64url-encoded shared secret for symmetric `HS*` signers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_base64: Option<crate::config::SecretString>,
+    /// 🪪 Optional JWK key identifier matched against the token header `kid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// 🔢 Signing algorithm pinned to this signer (required for HMAC `secret_base64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<JwtAlgorithm>,
+}
+
+/// 🔐 In-process JWT verification handler configuration (`jwt { … }`).
+///
+/// `Debug` masks query strings and fragments on `jwks_url` while `SecretString`
+/// masks symmetric secrets inside `signers`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    /// 📬 Request header carrying the bearer token (default `Authorization`).
+    #[serde(default = "default_jwt_header")]
+    pub from_header: String,
+    /// ☁️ Remote JWKS endpoint polled on a bounded, jittered background cadence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// 📄 Local JWKS JSON file read once at configuration load time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_file: Option<String>,
+    /// 🔑 Static PEM public keys or HMAC shared secrets loaded at config time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<JwtSignerConfig>,
+    /// 🛡️ Explicit JWS algorithm allowlist (cannot mix symmetric and asymmetric).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub algorithms: Vec<JwtAlgorithm>,
+    /// 🏛️ Accepted `iss` claim values; empty disables issuer matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issuers: Vec<String>,
+    /// 🎯 Accepted `aud` claim values; empty disables audience matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audiences: Vec<String>,
+    /// ⏱️ Allowed clock skew for `exp` and `nbf` in milliseconds (default 30s).
+    #[serde(default = "default_jwt_clock_skew_ms")]
+    pub clock_skew_ms: u64,
+    /// 🔄 Background JWKS refresh interval in milliseconds (default 15m).
+    #[serde(default = "default_jwt_refresh_interval_ms")]
+    pub jwks_refresh_interval_ms: u64,
+    /// ⌛ Per-fetch JWKS HTTP timeout in milliseconds (default 5s).
+    #[serde(default = "default_jwt_timeout_ms")]
+    pub jwks_timeout_ms: u64,
+    /// 🛡️ Maximum age a cached JWKS snapshot remains usable across outages (default 24h).
+    #[serde(default = "default_jwt_max_staleness_ms")]
+    pub jwks_max_staleness_ms: u64,
+}
+
+impl Default for JwtConfig {
+    fn default() -> Self {
+        Self {
+            from_header: default_jwt_header(),
+            jwks_url: None,
+            jwks_file: None,
+            signers: Vec::new(),
+            algorithms: Vec::new(),
+            issuers: Vec::new(),
+            audiences: Vec::new(),
+            clock_skew_ms: default_jwt_clock_skew_ms(),
+            jwks_refresh_interval_ms: default_jwt_refresh_interval_ms(),
+            jwks_timeout_ms: default_jwt_timeout_ms(),
+            jwks_max_staleness_ms: default_jwt_max_staleness_ms(),
+        }
+    }
+}
+
+impl std::fmt::Debug for JwtConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_jwks_url = self
+            .jwks_url
+            .as_deref()
+            .map(|url| url.split(['?', '#']).next().unwrap_or(url));
+        f.debug_struct("JwtConfig")
+            .field("from_header", &self.from_header)
+            .field("jwks_url", &masked_jwks_url)
+            .field("jwks_file", &self.jwks_file)
+            .field("signers", &self.signers)
+            .field("algorithms", &self.algorithms)
+            .field("issuers", &self.issuers)
+            .field("audiences", &self.audiences)
+            .field("clock_skew_ms", &self.clock_skew_ms)
+            .field("jwks_refresh_interval_ms", &self.jwks_refresh_interval_ms)
+            .field("jwks_timeout_ms", &self.jwks_timeout_ms)
+            .field("jwks_max_staleness_ms", &self.jwks_max_staleness_ms)
+            .finish()
+    }
+}
+
+fn default_jwt_header() -> String {
+    "Authorization".to_string()
+}
+
+const fn default_jwt_clock_skew_ms() -> u64 {
+    30_000
+}
+
+const fn default_jwt_refresh_interval_ms() -> u64 {
+    15 * 60 * 1_000
+}
+
+const fn default_jwt_timeout_ms() -> u64 {
+    5_000
+}
+
+const fn default_jwt_max_staleness_ms() -> u64 {
+    24 * 60 * 60 * 1_000
 }
 
 impl ForwardAuthConfig {

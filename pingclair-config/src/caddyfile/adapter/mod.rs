@@ -44,6 +44,7 @@ mod encode;
 mod error_routes;
 mod handle_groups;
 mod imports;
+mod jwt;
 mod layer4;
 mod listen_directive;
 mod logs;
