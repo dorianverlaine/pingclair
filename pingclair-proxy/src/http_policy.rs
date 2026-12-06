@@ -10,6 +10,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method};
 use pingclair_core::config::{HandlerConfig, ResponseHandlerConfig, ResponseMatcher};
 use pingora_core::Result as PingoraResult;
+use pingora_http::RequestHeader;
 use pingora_http::ResponseHeader;
 use regex::Regex;
 
@@ -1719,6 +1720,69 @@ pub(crate) fn connection_named_fields(headers: &HeaderMap) -> Vec<Box<str>> {
         .collect()
 }
 
+/// 🧹 Removes the fields the client's own `Connection` nominated, and reduces
+/// that field to the connection-control tokens.
+///
+/// RFC 9110 §7.6.1 scopes a `Connection`-listed field to this hop, so it must
+/// not be forwarded. The reason this runs at ingress is the other direction:
+/// every outbound sink derives its deletion list from the same `Connection`
+/// field, and a client naming `X-Auth-User` would otherwise delete the value
+/// `forward_auth copy_headers` or `request_header` writes after this point.
+/// Taking the client's field away here leaves the name free for a value this
+/// server owns.
+///
+/// Framing fields survive even when nominated. `Host` decides the site and
+/// `Content-Length`/`Transfer-Encoding` decide the body; letting a client unset
+/// one of them by naming it in `Connection` would describe a different message.
+/// `close`, `keep-alive` and `upgrade` stay in `Connection` itself, because they
+/// describe the connection rather than name a field — and a tunnel needs the
+/// last one.
+pub(crate) fn strip_connection_nominated_fields(request: &mut RequestHeader) {
+    // 🏎️ The ordinary HTTP/1.1 request says `Connection: keep-alive`, which
+    // names no field at all. Check before allocating, because this runs once
+    // per proxied request.
+    if OutboundRequestFilter::for_client(&request.headers)
+        .connection_tokens()
+        .next()
+        .is_none()
+    {
+        return;
+    }
+
+    for name in connection_named_fields(&request.headers) {
+        if !is_framing_field(name.as_ref()) {
+            request.remove_header(name.as_ref());
+        }
+    }
+
+    let kept: Vec<&'static str> = ["close", "keep-alive", "upgrade"]
+        .into_iter()
+        .filter(|token| list_field_contains(&request.headers, http::header::CONNECTION, token))
+        .collect();
+    request.remove_header("connection");
+    if !kept.is_empty() {
+        let _ = request.insert_header("connection", kept.join(", "));
+    }
+}
+
+/// 🧾 Whether a field is part of the message's own framing.
+///
+/// A client may name any of these in `Connection`, but removing one would
+/// change which site or which body the message describes; the nomination is
+/// dropped instead of the field.
+fn is_framing_field(name: &str) -> bool {
+    [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "trailer",
+        "te",
+        "connection",
+    ]
+    .into_iter()
+    .any(|field| field.eq_ignore_ascii_case(name))
+}
+
 /// 🛡️ Whether a field name carries an underscore.
 ///
 /// Such a name aliases its hyphenated form in every CGI/FastCGI environment —
@@ -3385,6 +3449,76 @@ mod outbound_filter_tests {
             "a client naming one of our own fields in Connection must have it dropped"
         );
         assert!(!filter.blocks("cookie"), "an unnamed field must survive");
+    }
+
+    /// 🧹 A client naming one of our fields in `Connection` loses only its own
+    /// value; the field a handler writes afterwards survives.
+    #[test]
+    fn ingress_removes_connection_nominated_fields_and_keeps_connection_control() {
+        let mut request =
+            pingora_http::RequestHeader::build(http::Method::GET, b"/app", None).unwrap();
+        request
+            .insert_header("connection", "keep-alive, X-Auth-User, X-Tenant-Id")
+            .unwrap();
+        request.insert_header("x-auth-user", "spoofed").unwrap();
+        request.insert_header("x-tenant-id", "forged").unwrap();
+        request.insert_header("x-untouched", "kept").unwrap();
+
+        strip_connection_nominated_fields(&mut request);
+
+        assert!(
+            request.headers.get("x-auth-user").is_none(),
+            "the client's own value must be gone, or a later handler cannot replace it"
+        );
+        assert!(
+            request.headers.get("x-tenant-id").is_none(),
+            "every nominated field must be gone, not just the first"
+        );
+        assert_eq!(request.headers.get("x-untouched").unwrap(), "kept");
+        assert_eq!(
+            request.headers.get("connection").unwrap(),
+            "keep-alive",
+            "connection-control tokens must survive the rewrite"
+        );
+    }
+
+    /// 🧾 Framing is not a field a client may switch off, and a tunnel keeps
+    /// `upgrade`.
+    #[test]
+    fn ingress_keeps_framing_fields_and_the_upgrade_token() {
+        let mut request =
+            pingora_http::RequestHeader::build(http::Method::POST, b"/app", None).unwrap();
+        request.insert_header("host", "example.test").unwrap();
+        request.insert_header("content-length", "3").unwrap();
+        request
+            .insert_header("connection", "Upgrade, Host, Content-Length, X-Secret")
+            .unwrap();
+        request.insert_header("upgrade", "websocket").unwrap();
+        request.insert_header("x-secret", "gone").unwrap();
+
+        strip_connection_nominated_fields(&mut request);
+
+        assert_eq!(request.headers.get("host").unwrap(), "example.test");
+        assert_eq!(request.headers.get("content-length").unwrap(), "3");
+        assert_eq!(request.headers.get("upgrade").unwrap(), "websocket");
+        assert!(request.headers.get("x-secret").is_none());
+        assert_eq!(
+            request.headers.get("connection").unwrap(),
+            "upgrade",
+            "a tunnel needs the upgrade token to remain"
+        );
+    }
+
+    /// 🏎️ The ordinary request names no field, and nothing is rewritten.
+    #[test]
+    fn a_plain_keep_alive_connection_is_left_alone() {
+        let mut request =
+            pingora_http::RequestHeader::build(http::Method::GET, b"/app", None).unwrap();
+        request.insert_header("connection", "keep-alive").unwrap();
+
+        strip_connection_nominated_fields(&mut request);
+
+        assert_eq!(request.headers.get("connection").unwrap(), "keep-alive");
     }
 
     /// 🔌 A WebSocket upgrade keeps the three fields it needs to be a tunnel.

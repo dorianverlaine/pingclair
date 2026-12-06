@@ -199,6 +199,11 @@ pub(crate) fn prepare_request_header(
     request_vars: &RequestVars,
 ) -> Result<RequestHeader, ()> {
     let mut prepared = request.clone();
+    // 🧹 Defense in depth: ingress already removes the client's
+    // `Connection`-named fields, but a configured `header_up` value must not
+    // depend on that pass having run. `build_environment` consults the same
+    // client-derived filter, so reduce `Connection` before adding our fields.
+    crate::http_policy::strip_connection_nominated_fields(&mut prepared);
     for (name, template) in headers_up {
         let resolved = crate::server::resolve_caddy_placeholders(
             template,
@@ -758,6 +763,52 @@ mod tests {
         .unwrap();
 
         assert_eq!(environment["HTTP_X_REQUEST_METHOD"], b"GET");
+    }
+
+    /// 🛡️ A client naming a configured field in `Connection` must not suppress
+    /// the `header_up` value that replaces its own.
+    ///
+    /// The environment is the place the deletion actually did damage: FastCGI
+    /// turns each field into an `HTTP_*` variable, so losing one means the
+    /// script never sees the secret the operator configured for it.
+    #[test]
+    fn a_client_connection_token_cannot_suppress_a_header_up_variable() {
+        let mut request = RequestHeader::build(http::Method::GET, b"/index.php", None).unwrap();
+        request.insert_header("host", "example.test").unwrap();
+        request.insert_header("connection", "X-Api-Key").unwrap();
+        request
+            .insert_header("x-api-key", "client-supplied")
+            .unwrap();
+        let headers_up = BTreeMap::from([("X-Api-Key".to_string(), "server-secret".into())]);
+        let variables = RequestVars::default();
+        let prepared = prepare_request_header(
+            &request,
+            &headers_up,
+            &BTreeMap::new(),
+            &[],
+            None,
+            "http",
+            &variables,
+        )
+        .unwrap();
+        let environment = build_environment(
+            EnvironmentInput {
+                request: &prepared,
+                remote_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)),
+                remote_port: Some(44321),
+                verified_client_ip: None,
+                scheme: "http",
+                original_uri: "/index.php",
+                request_vars: &variables,
+            },
+            &FastCgiTransportConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            environment["HTTP_X_API_KEY"], b"server-secret",
+            "the configured value must replace the client's, not vanish with it"
+        );
     }
 
     /// 🛑 Both downstream transports emit an explicit responder abort before teardown.

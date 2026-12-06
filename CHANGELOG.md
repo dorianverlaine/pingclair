@@ -14,6 +14,18 @@ fact.
 
 ## [Unreleased]
 
+### 🛡️ Security
+
+- **A client can no longer delete headers this server injects by naming them in
+  `Connection`.** `request_header`, `forward_auth copy_headers`, and
+  `php_fastcgi header_up` wrote their values in `request_filter`, but the
+  hop-by-hop pass ran on a request cloned afterwards and removed every field the
+  client's `Connection` named — so `Connection: X-Auth-User` deleted the
+  authenticated value before the origin saw it. Client-nominated fields are now
+  removed at ingress, before any middleware, and `Connection` is reduced to
+  `close`, `keep-alive`, and `upgrade`; framing fields are never removed by that
+  pass. HTTP/2 and HTTP/3 were not affected. Reported as GHSA-689v-hjff-432m.
+
 ### 🔀 Each proxy in a `route` block reaches its own upstream
 
 A route kept one upstream pool and one proxy policy, taken from the first

@@ -11124,6 +11124,99 @@ async fn test_hop_by_hop_headers_do_not_reach_the_origin() {
     );
 }
 
+/// 🛡️ A client cannot delete a header this server injects by naming it in
+/// `Connection`.
+///
+/// The outbound hop removes every field the client's `Connection` names, which
+/// is correct; running it on a request cloned *after* `request_filter` meant it
+/// also removed the values `forward_auth copy_headers` and `request_header` had
+/// just written. The client's own `X-Auth-User: spoofed` must disappear and the
+/// authenticated value must take its place.
+#[tokio::test]
+async fn test_client_connection_tokens_cannot_strip_server_injected_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let auth_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let auth_address = auth_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = auth_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 8192];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-User-Id: alice\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (origin, origin_headers) = spawn_header_reporting_origin().await;
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            forward_auth http://{auth_address} {{
+                uri /auth
+                copy_headers X-User-Id>X-Auth-User
+            }}
+            request_header X-Tenant-Id "tenant-42"
+            reverse_proxy http://{origin}
+        }}
+        "#
+    );
+
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let response = no_proxy_client()
+        .get(server.url(0, "/app"))
+        .header("Connection", "X-Auth-User, X-Tenant-Id, X-Sacrificial")
+        .header("X-Auth-User", "spoofed")
+        .header("X-Sacrificial", "should-not-arrive")
+        .send()
+        .await
+        .expect("the proxy must answer");
+    assert_eq!(response.status(), 200);
+
+    let recorded = origin_headers
+        .await
+        .expect("the origin must record the request");
+    let lower = recorded.to_ascii_lowercase();
+    assert!(
+        lower.contains("x-auth-user: alice"),
+        "the authenticated identity must reach the origin:\n{recorded}"
+    );
+    assert!(
+        !lower.contains("spoofed"),
+        "the client's own value must not survive:\n{recorded}"
+    );
+    assert!(
+        lower.contains("x-tenant-id: tenant-42"),
+        "`request_header` must survive the Connection nomination:\n{recorded}"
+    );
+    assert!(
+        !lower.contains("x-sacrificial"),
+        "a field the client names in Connection must still be removed:\n{recorded}"
+    );
+    assert!(
+        !lower.contains("connection:"),
+        "the Connection instruction must not reach the origin:\n{recorded}"
+    );
+}
+
 /// 🔁 A fail-fast rejection must leave the keep-alive connection reusable.
 ///
 /// The circuit-open 503 is generated locally by `fail_to_proxy`, which used to
