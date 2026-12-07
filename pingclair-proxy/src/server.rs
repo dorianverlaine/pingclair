@@ -1483,7 +1483,14 @@ impl ProxyState {
                             Some(timeout),
                             tls_policy,
                         ) {
-                            Ok(peer_template) => {
+                            Ok(mut peer_template) => {
+                                crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+                                    &mut peer_template,
+                                    Some(proxy_config),
+                                    crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(
+                                        None, None,
+                                    ),
+                                );
                                 // 🏷️ The probe's Host is the authority it
                                 // dialled, port included when it is not the
                                 // scheme's default; the operator's explicit
@@ -2396,6 +2403,23 @@ impl PingclairProxy {
         )
     }
 
+    fn downstream_proxy_endpoints(
+        session: &Session,
+        ctx: &RequestContext,
+    ) -> crate::outbound_proxy_protocol::OutboundProxyEndpoints {
+        let client = ctx.transport_client.or_else(|| {
+            session.client_addr().and_then(|addr| match addr {
+                pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
+                pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+            })
+        });
+        let listener = session.server_addr().and_then(|addr| match addr {
+            pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
+            pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+        });
+        crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(client, listener)
+    }
+
     fn proxy_protocol_identity(
         &self,
         session: &Session,
@@ -3132,8 +3156,10 @@ impl PingclairProxy {
             // 🚀 Allows one pooled H2 connection to multiplex independent request streams.
             peer.options.max_h2_streams = 100;
         }
-        if matches!(scheme, Scheme::H2) {
-            // 🔐 Captures ALPN so the proxy can reject a silent HTTP/1.1 fallback.
+        if protocol_group == PROTOCOL_GROUP_H2 {
+            // 🔐 Captures ALPN so the proxy can reject a silent HTTP/1.1 fallback
+            // for both `h2://` schemes and `https://` upstreams pinned via
+            // `transport http { versions 2 }`.
             peer.options.upstream_tls_handshake_complete_hook = Some(Arc::new(|tls| {
                 Some(Arc::new(NegotiatedUpstreamAlpn(
                     tls.selected_alpn_protocol()
@@ -3576,6 +3602,7 @@ impl PingclairProxy {
             )));
         };
         let verified_client_ip = ctx.verified_client_ip.map(|ip| ip.to_string());
+        let endpoints = Self::downstream_proxy_endpoints(session, ctx);
         let outcome = crate::subrequest::execute(
             &self.connector,
             prepared,
@@ -3583,6 +3610,7 @@ impl PingclairProxy {
             verified_client_ip.as_deref(),
             ctx.request_scheme,
             &ctx.request_vars,
+            Some(endpoints),
         )
         .await
         .map_err(subrequest_error)?;
@@ -8735,13 +8763,18 @@ impl ProxyHttp for PingclairProxy {
                 Some(value) => Some(Duration::from_millis(value)),
                 None => request_budget,
             };
-            let peer = Self::build_http_peer(
+            let mut peer = Self::build_http_peer(
                 &upstream,
                 proxy_config,
                 request_budget,
                 read_budget,
                 tls_policy,
             )?;
+            crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+                &mut peer,
+                proxy_config,
+                Self::downstream_proxy_endpoints(session, ctx),
+            );
             return Ok(Box::new(peer));
         }
 
@@ -8819,13 +8852,18 @@ impl ProxyHttp for PingclairProxy {
             };
 
             // 🌐 Builds the peer through the transport-neutral timeout policy.
-            let peer = Self::build_http_peer(
+            let mut peer = Self::build_http_peer(
                 &upstream,
                 proxy_config,
                 request_budget,
                 read_budget,
                 tls_policy,
             )?;
+            crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+                &mut peer,
+                proxy_config,
+                Self::downstream_proxy_endpoints(session, ctx),
+            );
             return Ok(Box::new(peer));
         }
 

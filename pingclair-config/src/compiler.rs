@@ -2892,6 +2892,12 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 }
             }
 
+            if proxy.fastcgi.is_some() && proxy.proxy_protocol.is_some() {
+                return Err(CompileError::InvalidRoute {
+                    message: "fastcgi transport does not support proxy_protocol".to_string(),
+                });
+            }
+
             let overload = &proxy.overload;
             if overload
                 .max_in_flight
@@ -4179,6 +4185,7 @@ fn compile_handler(
                 request_buffer_bytes: proxy.request_buffer_bytes,
                 response_buffer_bytes: proxy.response_buffer_bytes,
                 upstream_versions: proxy.upstream_versions,
+                proxy_protocol: None,
                 fastcgi: proxy.fastcgi.clone().map(Box::new),
                 upstream_options: proxy
                     .upstream_options
@@ -4348,6 +4355,7 @@ fn compile_handler(
                 config.between_reads_timeout = transport.between_reads_timeout.map(|ms| ms as i64);
                 config.read_timeout = transport.read_timeout.map(|ms| ms as i64);
                 config.write_timeout = transport.write_timeout.map(|ms| ms as i64);
+                config.proxy_protocol = transport.proxy_protocol;
                 config.upstream_tls = Box::new(pingclair_core::config::UpstreamTlsConfig {
                     enable: transport.tls.enable,
                     server_name: transport.tls.server_name.clone(),
@@ -5643,6 +5651,31 @@ mod fail_closed_handler_tests {
                 "the rejection must name the invalid policy: {error}"
             );
         }
+
+        // 🚫 Direct JSON combining `fastcgi` and `proxy_protocol` fails closed.
+        let fastcgi_proxy = config_with(HandlerConfig::ReverseProxy(Box::new(
+            pingclair_core::config::ReverseProxyConfig {
+                upstreams: vec!["127.0.0.1:9000".to_string()],
+                proxy_protocol: Some(pingclair_core::config::ProxyProtocolVersion::V2),
+                fastcgi: Some(Box::new(pingclair_core::config::FastCgiTransportConfig {
+                    root: Some("/srv".to_string()),
+                    split_path: Vec::new(),
+                    env: Default::default(),
+                    resolve_root_symlink: false,
+                    dial_timeout_ms: None,
+                    read_timeout_ms: None,
+                    write_timeout_ms: None,
+                    capture_stderr: false,
+                })),
+                ..Default::default()
+            },
+        )));
+        let error = validate_config(&fastcgi_proxy)
+            .expect_err("fastcgi combined with proxy_protocol must fail validation");
+        assert!(
+            error.to_string().contains("proxy_protocol"),
+            "unexpected error: {error}"
+        );
     }
 
     /// 🗄️ Builds a config whose two routes each enable caching with the given

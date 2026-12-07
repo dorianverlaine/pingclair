@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 🪪 HTTP `reverse_proxy` outbound `proxy_protocol` v1/v2 (`transport http`)
+
+Added outbound HAProxy PROXY protocol v1 and v2 headers on `reverse_proxy` HTTP transports (`transport http { proxy_protocol v1|v2 }`), completing Stalwart Mail Server's HTTPS proxy leg (#346):
+
+- **Caddy-compatible DSL & JSON schema:** accepts `proxy_protocol v1` / `v2` inside `reverse_proxy { transport http { ... } }`, carries `ReverseProxyConfig.proxy_protocol`, and fails closed on missing/extra arguments, blocks, duplicate directives, or unknown values in both Caddyfile and JSON.
+- **Pre-TLS custom L4 emission with H1/H2/H3 parity:** emits stack-encoded HAProxy PROXY v1 or v2 headers strictly after upstream TCP connect and strictly before any TLS ClientHello or HTTP request bytes across HTTP/1.1, HTTP/2, and HTTP/3 (through Pingora's `PeerOptions::custom_l4`), normalizing dual-stack IPv4-mapped IPv6 endpoints and excluding transport preambles from HTTP payload byte counters.
+- **Per-connection identity isolation:** records `PeerOptions::disable_reuse` (`vendor/pingora-core/346-peer-disable-reuse.patch`) so peers configured with `proxy_protocol` never multiplex or reuse pooled upstream connections across distinct downstream clients.
+
 ### 🪪 Layer 4 outbound `proxy_protocol` v1/v2 and `proxy { upstream ... }` block syntax
 
 Added outbound HAProxy PROXY protocol v1 and v2 headers for global `layer4` routes (#345):

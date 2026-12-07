@@ -41,6 +41,7 @@ pub mod keepalive_requests;
 pub mod listener_generation;
 pub mod load_balancer;
 pub mod metrics;
+mod outbound_proxy_protocol;
 pub mod overload;
 pub mod proxy_protocol;
 mod proxy_status;

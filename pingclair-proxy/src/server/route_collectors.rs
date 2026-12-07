@@ -204,7 +204,12 @@ pub(super) fn build_extra_proxy_slot(
                 Some(timeout),
                 tls_policy,
             ) {
-                Ok(peer_template) => {
+                Ok(mut peer_template) => {
+                    crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+                        &mut peer_template,
+                        Some(config),
+                        crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
+                    );
                     let host = hc_config.host.clone().unwrap_or_else(|| {
                         match upstream.ext.get::<HostName>() {
                             Some(name) => crate::upstream::authority(

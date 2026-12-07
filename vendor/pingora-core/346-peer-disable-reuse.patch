@@ -1,0 +1,45 @@
+diff --git a/src/connectors/http/v1.rs b/src/connectors/http/v1.rs
+index ba39adf2..b16660c0 100644
+--- a/src/connectors/http/v1.rs
++++ b/src/connectors/http/v1.rs
+@@ -47,0 +48,3 @@ impl Connector {
++        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
++            return None;
++        }
+@@ -58,0 +62,3 @@ impl Connector {
++        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
++            return;
++        }
+diff --git a/src/connectors/http/v2.rs b/src/connectors/http/v2.rs
+index 4daf0d25..47ebd138 100644
+--- a/src/connectors/http/v2.rs
++++ b/src/connectors/http/v2.rs
+@@ -387 +387 @@ impl Connector {
+-        if conn.more_streams_allowed() {
++        if conn.more_streams_allowed() && !peer_options.is_some_and(|o| o.disable_reuse) {
+@@ -399,0 +400,3 @@ impl Connector {
++        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
++            return Ok(None);
++        }
+@@ -461,0 +465,4 @@ impl Connector {
++        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
++            session.conn().mark_shutdown();
++            return;
++        }
+diff --git a/src/connectors/mod.rs b/src/connectors/mod.rs
+index 98ed18e5..76876b5a 100644
+--- a/src/connectors/mod.rs
++++ b/src/connectors/mod.rs
+@@ -251,0 +252,3 @@ impl TransportConnector {
++        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
++            return None;
++        }
+diff --git a/src/upstreams/peer.rs b/src/upstreams/peer.rs
+index 195101d0..0910a29e 100644
+--- a/src/upstreams/peer.rs
++++ b/src/upstreams/peer.rs
+@@ -557,0 +558,2 @@ pub struct PeerOptions {
++    /// 🚫 Disable connection pooling lookup and release for this peer.
++    pub disable_reuse: bool,
+@@ -609,0 +612 @@ impl PeerOptions {
++            disable_reuse: false,
