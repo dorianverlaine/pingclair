@@ -79,6 +79,10 @@ mod jwt_auth;
 #[path = "integration/observability_363.rs"]
 mod observability_363;
 
+// 🪪 HTTP `reverse_proxy` outbound PROXY protocol v1/v2 (`transport http`) (#346).
+#[path = "integration/http_proxy_protocol.rs"]
+mod http_proxy_protocol;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

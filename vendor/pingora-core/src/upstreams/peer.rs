@@ -555,6 +555,8 @@ pub struct PeerOptions {
     pub tracer: Option<Tracer>,
     /// A custom L4 connector to use to establish new L4 connections
     pub custom_l4: Option<Arc<dyn L4Connect + Send + Sync>>,
+    /// 🚫 Disable connection pooling lookup and release for this peer.
+    pub disable_reuse: bool,
     #[derivative(Debug = "ignore")]
     pub upstream_tcp_sock_tweak_hook:
         Option<Arc<dyn Fn(&TcpSocket) -> Result<()> + Send + Sync + 'static>>,
@@ -607,6 +609,7 @@ impl PeerOptions {
             tcp_fast_open: false,
             tracer: None,
             custom_l4: None,
+            disable_reuse: false,
             upstream_tcp_sock_tweak_hook: None,
             proxy_digest_user_data_hook: None,
             #[cfg(feature = "openssl_derived")]

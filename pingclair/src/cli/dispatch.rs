@@ -804,6 +804,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 request_buffer_bytes: None,
                 response_buffer_bytes: None,
                 upstream_versions: None,
+                proxy_protocol: None,
                 upstream_options: Vec::new(),
                 // 🗄️ `pingclair reverse-proxy` is a throwaway one-liner; caching
                 // is a deliberate per-route decision, so it stays off here.

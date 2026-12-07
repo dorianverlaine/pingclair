@@ -80,10 +80,10 @@ impl PreparedSubrequest {
 
     /// 🎯 Reports whether this plan belongs to the normalized runtime handler.
     ///
-    /// 🔐 `upstream_tls` is part of the comparison because it is part of what
-    /// makes two exchanges different. Two inline subrequests on one route that
-    /// differ only in their trust material would otherwise both match the first
-    /// prepared plan, and the second would dial under the first one's policy.
+    /// 🔐 `upstream_tls` and `proxy_protocol` are part of the comparison because
+    /// they are part of what makes two exchanges different. Two inline subrequests
+    /// on one route that differ only in their trust material or PROXY version
+    /// would otherwise both match the first prepared plan.
     pub(crate) fn matches_reverse_proxy(&self, config: &ReverseProxyConfig) -> bool {
         self.config.upstreams == config.upstreams
             && self.config.rewrite_method == config.rewrite_method
@@ -91,6 +91,7 @@ impl PreparedSubrequest {
             && self.config.headers_up == config.headers_up
             && self.config.subrequest == config.subrequest
             && self.config.upstream_tls == config.upstream_tls
+            && self.config.proxy_protocol == config.proxy_protocol
     }
 
     /// 🔐 Matches legacy JSON without allocating its normalized replacement per request.
@@ -127,6 +128,7 @@ pub(crate) async fn execute(
     verified_client_ip: Option<&str>,
     scheme: &'static str,
     request_vars: &RequestVars,
+    downstream: Option<crate::outbound_proxy_protocol::OutboundProxyEndpoints>,
 ) -> Result<SubrequestOutcome, (u16, &'static str)> {
     let config = &prepared.config;
     let policy = config
@@ -146,8 +148,15 @@ pub(crate) async fn execute(
         );
         (500, "Subrequest Upstream TLS Material Failed To Load")
     })?;
-    let peer = PingclairProxy::build_http_peer(&upstream, Some(config), None, None, tls_policy)
+    let mut peer = PingclairProxy::build_http_peer(&upstream, Some(config), None, None, tls_policy)
         .map_err(|_| (500, "Subrequest Peer Configuration Error"))?;
+    crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+        &mut peer,
+        Some(config),
+        downstream.unwrap_or_else(|| {
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None)
+        }),
+    );
     let (mut session, _reused) = connector.get_http_session(&peer).await.map_err(|error| {
         tracing::warn!(%error, "🔌 Subrequest upstream connection failed");
         (502, "Subrequest Upstream Connection Failed")
@@ -493,6 +502,19 @@ mod tests {
                 .is_some(),
             "an SNI override must reach the dial as a compiled policy"
         );
+
+        let v1_sub = ReverseProxyConfig {
+            proxy_protocol: Some(pingclair_core::config::ProxyProtocolVersion::V1),
+            ..base.clone()
+        };
+        let v2_sub = ReverseProxyConfig {
+            proxy_protocol: Some(pingclair_core::config::ProxyProtocolVersion::V2),
+            ..base
+        };
+        assert!(!plain_plan.matches_reverse_proxy(&v1_sub));
+        let v1_plan = PreparedSubrequest::new(v1_sub.clone()).expect("v1 plan");
+        assert!(v1_plan.matches_reverse_proxy(&v1_sub));
+        assert!(!v1_plan.matches_reverse_proxy(&v2_sub));
     }
 
     /// 🛡️ The authorization service sees the same sanitized matrix every other
@@ -566,6 +588,7 @@ mod tests {
             Some("127.0.0.1"),
             "http",
             &RequestVars::default(),
+            None,
         )
         .await
         .unwrap();

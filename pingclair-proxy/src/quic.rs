@@ -1297,6 +1297,7 @@ struct H3App {
     h3_config: Arc<quiche::h3::Config>,
     h3: Option<quiche::h3::Connection>,
     remote_addr: SocketAddr,
+    local_addr: SocketAddr,
     streams: HashMap<u64, StreamState>,
     resp_tx: RespSender,
     resp_rx: mpsc::Receiver<RespEvent>,
@@ -1900,6 +1901,7 @@ impl QuicServer {
                 h3_config: Arc::clone(&h3_config),
                 h3: None,
                 remote_addr,
+                local_addr,
                 streams: HashMap::with_capacity(32),
                 resp_tx,
                 resp_rx,
@@ -2321,6 +2323,7 @@ impl H3App {
         // `remote_ip` is an access-control matcher — a rule that holds on
         // HTTP/1.1 and not on HTTP/3 is worse than one that fails everywhere.
         let remote_addr = self.remote_addr;
+        let local_addr = self.local_addr;
 
         tokio::spawn(async move {
             handle_request(
@@ -2329,6 +2332,7 @@ impl H3App {
                 connector,
                 req,
                 remote_addr,
+                local_addr,
                 stream_id,
                 req_body_rx,
                 resp_tx,
@@ -3018,6 +3022,7 @@ async fn plan_h3_subrequest(
     request_header: &mut RequestHeader,
     verified_client_ip: &str,
     request_vars: &crate::http_policy::RequestVars,
+    downstream_proxy: Option<crate::outbound_proxy_protocol::OutboundProxyEndpoints>,
 ) -> Result<H3Plan, HandlerError> {
     let connector = connector.ok_or((500, "Missing H3 Subrequest Connector"))?;
     match crate::subrequest::execute(
@@ -3027,6 +3032,7 @@ async fn plan_h3_subrequest(
         Some(verified_client_ip),
         "https",
         request_vars,
+        downstream_proxy,
     )
     .await?
     {
@@ -3054,6 +3060,7 @@ async fn h3_raise_status(
     response_policy: &mut ResponseHeaderPolicy,
     verified_client_ip: &str,
     addresses: RequestAddresses,
+    downstream_proxy: Option<crate::outbound_proxy_protocol::OutboundProxyEndpoints>,
     // 🚨 The error route this plan is running inside, if any: it carries both
     // the re-entry guard and the route's own compiled patterns (#245).
     error_scope: Option<crate::error_routes::ErrorScope>,
@@ -3074,6 +3081,7 @@ async fn h3_raise_status(
         response_policy,
         verified_client_ip,
         addresses,
+        downstream_proxy,
         None,
         error_scope,
         request_vars,
@@ -3120,6 +3128,7 @@ async fn plan_h3_handler_with_connector(
     response_policy: &mut ResponseHeaderPolicy,
     verified_client_ip: &str,
     addresses: RequestAddresses,
+    downstream_proxy: Option<crate::outbound_proxy_protocol::OutboundProxyEndpoints>,
     precompile: Option<&MatcherPrecompile>,
     // 🚨 The error route this plan is running inside, if any (#245).
     error_scope: Option<crate::error_routes::ErrorScope>,
@@ -3156,6 +3165,7 @@ async fn plan_h3_handler_with_connector(
                             response_policy,
                             verified_client_ip,
                             addresses,
+                            downstream_proxy,
                             error_scope,
                             request_vars,
                             response_handlers,
@@ -3176,6 +3186,7 @@ async fn plan_h3_handler_with_connector(
                     response_policy,
                     verified_client_ip,
                     addresses,
+                    downstream_proxy,
                     element_precompile,
                     error_scope,
                     request_vars,
@@ -3216,6 +3227,7 @@ async fn plan_h3_handler_with_connector(
                             response_policy,
                             verified_client_ip,
                             addresses,
+                            downstream_proxy,
                             error_scope,
                             request_vars,
                             response_handlers,
@@ -3238,6 +3250,7 @@ async fn plan_h3_handler_with_connector(
                     response_policy,
                     verified_client_ip,
                     addresses,
+                    downstream_proxy,
                     element_precompile,
                     error_scope,
                     request_vars,
@@ -3283,6 +3296,7 @@ async fn plan_h3_handler_with_connector(
                             response_policy,
                             verified_client_ip,
                             addresses,
+                            downstream_proxy,
                             error_scope,
                             request_vars,
                             response_handlers,
@@ -3305,6 +3319,7 @@ async fn plan_h3_handler_with_connector(
                     response_policy,
                     verified_client_ip,
                     addresses,
+                    downstream_proxy,
                     element_precompile,
                     error_scope,
                     request_vars,
@@ -3514,6 +3529,7 @@ async fn plan_h3_handler_with_connector(
                 request_header,
                 verified_client_ip,
                 request_vars,
+                downstream_proxy,
             )
             .await
         }
@@ -3805,6 +3821,7 @@ async fn plan_h3_handler_with_connector(
                         response_policy,
                         verified_client_ip,
                         addresses,
+                        downstream_proxy,
                         Some(&prepared.precompile),
                         Some(crate::error_routes::ErrorScope {
                             route: index,
@@ -3900,6 +3917,7 @@ async fn plan_h3_handler_with_connector(
                     request_header,
                     verified_client_ip,
                     request_vars,
+                    downstream_proxy,
                 )
                 .await
             } else {
@@ -3948,6 +3966,7 @@ async fn plan_h3_handler_with_connector(
                         response_policy,
                         verified_client_ip,
                         addresses,
+                        downstream_proxy,
                         fallback_precompile,
                         error_scope,
                         request_vars,
@@ -4003,6 +4022,7 @@ async fn plan_h3_handler(
                 remote_ip: address,
             }
         },
+        None,
         precompile,
         error_scope,
         request_vars,
@@ -4068,6 +4088,7 @@ async fn handle_request(
     connector: Arc<pingora_core::connectors::http::Connector>,
     req: H3Request,
     remote_addr: SocketAddr,
+    local_addr: SocketAddr,
     stream_id: u64,
     mut body_rx: mpsc::Receiver<Bytes>,
     resp_tx: RespSender,
@@ -4100,6 +4121,7 @@ async fn handle_request(
             &req,
             remote_ip,
             remote_addr.port(),
+            local_addr,
             stream_id,
             &mut verified_client_ip,
             &mut body_rx,
@@ -4428,6 +4450,7 @@ async fn handle_request_inner(
     req: &H3Request,
     peer_ip: IpAddr,
     peer_port: u16,
+    local_addr: SocketAddr,
     stream_id: u64,
     verified_client_ip_out: &mut IpAddr,
     body_rx: &mut mpsc::Receiver<Bytes>,
@@ -4719,6 +4742,10 @@ async fn handle_request_inner(
         .map(|route| &route.matcher_precompile);
     let mut response_handlers = None;
     let mut body_plan = RequestBodyPlan::default();
+    let downstream_proxy = crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(
+        Some(SocketAddr::new(peer_ip, peer_port)),
+        Some(local_addr),
+    );
     let plan = match raised {
         Some(status) => {
             h3_raise_status(
@@ -4731,6 +4758,7 @@ async fn handle_request_inner(
                 response_policy,
                 &verified_client_ip_text,
                 addresses,
+                Some(downstream_proxy),
                 None,
                 request_vars,
                 &mut response_handlers,
@@ -4748,6 +4776,7 @@ async fn handle_request_inner(
                 response_policy,
                 &verified_client_ip_text,
                 addresses,
+                Some(downstream_proxy),
                 route_precompile,
                 None,
                 request_vars,
@@ -5393,6 +5422,7 @@ async fn handle_request_inner(
                         &header,
                         &effective_uri,
                         peer_ip,
+                        downstream_proxy,
                         &verified_client_ip_text,
                         request_id,
                         response_policy,
@@ -5457,6 +5487,7 @@ async fn handle_request_inner(
             response_policy,
             &verified_client_ip_text,
             addresses,
+            Some(downstream_proxy),
             None,
             request_vars,
             &mut response_handlers,
@@ -6329,6 +6360,7 @@ async fn reverse_proxy_upstream(
     client_header: &RequestHeader,
     effective_uri: &str,
     peer_ip: IpAddr,
+    proxy_endpoints: crate::outbound_proxy_protocol::OutboundProxyEndpoints,
     verified_client_ip: &str,
     request_id: &str,
     response_policy: &ResponseHeaderPolicy,
@@ -6509,7 +6541,7 @@ async fn reverse_proxy_upstream(
         // the top of this loop), exactly as on H1/H2 and in Caddy. Bounding the
         // attempt's own timers by it turned an origin that answered late into
         // a 504 and cut event streams at the budget.
-        let peer = PingclairProxy::build_http_peer(
+        let mut peer = PingclairProxy::build_http_peer(
             &upstream,
             proxy_config,
             request_budget,
@@ -6517,6 +6549,11 @@ async fn reverse_proxy_upstream(
             tls_policy,
         )
         .map_err(|_| (500, "Upstream Peer Configuration Error"))?;
+        crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
+            &mut peer,
+            proxy_config,
+            proxy_endpoints,
+        );
 
         let (mut session, _reused) = match connector.get_http_session(&peer).await {
             Ok(result) => {
@@ -7076,6 +7113,7 @@ async fn reverse_proxy_upstream(
             client_header,
             effective_uri,
             peer_ip,
+            proxy_endpoints,
             verified_client_ip,
             request_id,
             response_policy,
@@ -9171,6 +9209,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "retry-request-id",
             &ResponseHeaderPolicy::default(),
@@ -9297,6 +9336,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "response-file-request-id",
             &response_policy,
@@ -9417,6 +9457,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "test-request-id",
             &ResponseHeaderPolicy::default(),
@@ -9508,6 +9549,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "circuit-request-id",
             &ResponseHeaderPolicy::default(),
@@ -9541,6 +9583,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "circuit-request-id",
             &ResponseHeaderPolicy::default(),
@@ -9639,6 +9682,7 @@ mod tests {
             &client_header,
             &request.path,
             "127.0.0.1".parse().unwrap(),
+            crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(None, None),
             "127.0.0.1",
             "test-request-id",
             &ResponseHeaderPolicy::default(),
@@ -10718,5 +10762,158 @@ mod tests {
         strict_state.init_request_geoip2(&mut strict_vars, peer_ip, client_ip);
         assert_eq!(strict_vars.resolve_geoip2("geoip2.country_code"), "");
         assert_eq!(strict_vars.get("geoip2.city_name"), Some(""));
+    }
+
+    #[tokio::test]
+    async fn h3_bridge_emits_proxy_protocol_v2_before_tls_client_hello_and_disables_reuse() {
+        use pingclair_core::config::{ProxyProtocolVersion, UpstreamTlsConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (cert_pem, key_pem) = self_signed_pem(&["mail.example.com"]);
+        let staging = tempfile::tempdir().unwrap();
+        let cert_path = staging.path().join("stalwart.crt");
+        let key_path = staging.path().join("stalwart.key");
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+
+        let mut builder =
+            pingora_core::tls::ssl::SslContext::builder(pingora_core::tls::ssl::SslMethod::tls())
+                .unwrap();
+        builder.set_certificate_chain_file(&cert_path).unwrap();
+        builder
+            .set_private_key_file(&key_path, pingora_core::tls::ssl::SslFiletype::PEM)
+            .unwrap();
+        let tls_ctx = builder.build();
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<(u16, u16, [u8; 4])>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let upstream_task = tokio::spawn(async move {
+            let _staging = staging;
+            for idx in 0..2usize {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                let mut hdr = [0u8; 28];
+                stream.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(&hdr[..12], b"\r\n\r\n\0\r\nQUIT\n");
+                assert_eq!(hdr[12], 0x21);
+                assert_eq!(hdr[13], 0x11);
+                assert_eq!(&hdr[14..16], &[0x00, 0x0c]);
+                let mut peek_ch = [0u8; 2];
+                stream.peek(&mut peek_ch).await.unwrap();
+                assert_eq!(
+                    peek_ch[0], 0x16,
+                    "TLS ClientHello handshake record must follow PROXY v2"
+                );
+                assert_eq!(peek_ch[1], 0x03);
+
+                let src_ip: [u8; 4] = hdr[16..20].try_into().unwrap();
+                let src_port = u16::from_be_bytes([hdr[24], hdr[25]]);
+                let dst_port = u16::from_be_bytes([hdr[26], hdr[27]]);
+                seen_clone.lock().await.push((src_port, dst_port, src_ip));
+
+                let ssl = pingora_core::tls::ssl::Ssl::new(&tls_ctx).unwrap();
+                let mut tls = pingora_core::tls::tokio_ssl::SslStream::new(ssl, stream).unwrap();
+                std::pin::Pin::new(&mut tls).accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let body = format!("h3-proxy-ok-{idx}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                tls.write_all(response.as_bytes()).await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        });
+
+        let state = proxy_state(HandlerConfig::ReverseProxy(Box::new(ReverseProxyConfig {
+            upstreams: vec![format!("https://{upstream_address}")],
+            proxy_protocol: Some(ProxyProtocolVersion::V2),
+            upstream_tls: Box::new(UpstreamTlsConfig {
+                server_name: Some("mail.example.com".to_string()),
+                trusted_ca_certs: vec![cert_path.to_string_lossy().into_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        let proxy = PingclairProxy::new();
+        let connector = pingora_core::connectors::http::Connector::new(Some(
+            pingora_core::connectors::ConnectorOptions::new(16),
+        ));
+
+        let endpoints_one = crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(
+            Some("198.51.100.11:51001".parse().unwrap()),
+            Some("127.0.0.1:8443".parse().unwrap()),
+        );
+        let endpoints_two = crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(
+            Some("203.0.113.22:51002".parse().unwrap()),
+            Some("127.0.0.1:8443".parse().unwrap()),
+        );
+
+        for (idx, endpoints) in [(0, endpoints_one), (1, endpoints_two)] {
+            let request = H3Request {
+                method: "GET".to_string(),
+                path: "/mail".to_string(),
+                authority: "mail.example.com".to_string(),
+                headers: Vec::new(),
+            };
+            let client_header = RequestHeader::build(http::Method::GET, b"/mail", None).unwrap();
+            let (body_tx, mut body_rx) = mpsc::channel(1);
+            drop(body_tx);
+            let (resp_tx, mut resp_rx) = mpsc::channel(8);
+            let resp_tx = ResponseSink::new(resp_tx, Instant::now());
+            let body_notify = Arc::new(Notify::new());
+
+            reverse_proxy_upstream(
+                &proxy,
+                &connector,
+                &state,
+                0,
+                state.first_proxy_index(0).unwrap(),
+                &request,
+                &client_header,
+                &request.path,
+                endpoints.client.ip(),
+                endpoints,
+                &endpoints.client.ip().to_string(),
+                "h3-proxy-v2",
+                &ResponseHeaderPolicy::default(),
+                0,
+                None,
+                None,
+                idx,
+                &mut body_rx,
+                &resp_tx,
+                &body_notify,
+                Instant::now(),
+                &crate::http_policy::RequestVars::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let hdrs = resp_rx.recv().await.unwrap();
+            assert!(matches!(hdrs.msg, RespMsg::Headers(_, false)));
+            let body = resp_rx.recv().await.unwrap();
+            let expected = format!("h3-proxy-ok-{idx}");
+            assert!(matches!(
+                body.msg,
+                RespMsg::Body(ref bytes, false) if bytes.as_ref() == expected.as_bytes()
+            ));
+        }
+
+        upstream_task.await.unwrap();
+        let recorded = seen.lock().await;
+        assert_eq!(
+            recorded.as_slice(),
+            &[
+                (51001, 8443, [198, 51, 100, 11]),
+                (51002, 8443, [203, 0, 113, 22]),
+            ]
+        );
     }
 }

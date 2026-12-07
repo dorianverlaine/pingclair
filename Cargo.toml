@@ -203,9 +203,9 @@ foundations = { path = "vendor/foundations-compat" }
 # `just audit` restores the registry coordinate in a temporary audit lockfile.
 pingora-proxy = { path = "vendor/pingora-proxy" }
 
-# 🔌 Pingora 0.9.1 plus the half-close correctness fix for upgraded HTTP/1
-# sessions. Finishing the client-to-origin direction must not force the
-# origin-to-client reader to zero length. Provenance lives beside the package.
+# 🔌 Pingora 0.9.1 plus two minimal Pingclair patches recorded beside it:
+# (1) HTTP/1 upgraded half-close reader preservation, and (2) `PeerOptions::disable_reuse`
+# so per-connection PROXY protocol preambles never cross-contaminate pooled H1/H2 sessions.
 pingora-core = { path = "vendor/pingora-core" }
 
 [profile.release]

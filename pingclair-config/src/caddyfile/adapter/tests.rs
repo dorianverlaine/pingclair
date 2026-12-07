@@ -3837,6 +3837,77 @@ mod fail_closed_tests {
         }
     }
 
+    /// 🪪 `transport http { proxy_protocol v1|v2 }` compiles for Stalwart-style
+    /// HTTPS legs and refuses invalid versions, counts, blocks, or duplicates.
+    #[test]
+    fn transport_proxy_protocol_compiles_stalwart_config_and_fails_closed() {
+        use pingclair_core::config::{HandlerConfig, ProxyProtocolVersion};
+
+        let first_proxy = |config: &pingclair_core::config::PingclairConfig| {
+            let route = &config.servers[0].routes[0];
+            match &route.handler {
+                HandlerConfig::ReverseProxy(proxy) => proxy.as_ref().clone(),
+                other => panic!("expected reverse_proxy handler, got {other:?}"),
+            }
+        };
+
+        let stalwart = crate::compile(
+            "mail.example.com {\n\
+             \treverse_proxy https://127.0.0.1:10443 {\n\
+             \t\ttransport http {\n\
+             \t\t\tproxy_protocol v2\n\
+             \t\t\ttls_server_name mail.example.com\n\
+             \t\t}\n\
+             \t}\n\
+             }",
+        )
+        .expect("Stalwart HTTPS transport block must compile");
+        let proxy = first_proxy(&stalwart);
+        assert_eq!(proxy.proxy_protocol, Some(ProxyProtocolVersion::V2));
+        assert_eq!(
+            proxy.upstream_tls.server_name.as_deref(),
+            Some("mail.example.com")
+        );
+
+        let v1_cfg = crate::compile(
+            ":80 {\n    reverse_proxy 127.0.0.1:9000 {\n        transport http {\n            proxy_protocol v1\n        }\n    }\n}",
+        )
+        .expect("proxy_protocol v1 must compile");
+        assert_eq!(
+            first_proxy(&v1_cfg).proxy_protocol,
+            Some(ProxyProtocolVersion::V1)
+        );
+
+        for invalid in [
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v1 v2\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v3\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol off\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v2 {\n extra\n }\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v1\n proxy_protocol v2\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n proxy_protocol v2\n }\n}",
+        ] {
+            let err = compile_err(invalid);
+            assert!(
+                err.contains("proxy_protocol"),
+                "rejection must mention proxy_protocol for `{invalid}`: {err}"
+            );
+        }
+
+        // 🚫 Duplicate or extra-argument `transport` blocks fail closed instead of dropping `proxy_protocol`.
+        for invalid in [
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http extra {\n proxy_protocol v2\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v2\n }\n transport http {\n read_timeout 5s\n }\n }\n}",
+            ":80 {\n reverse_proxy 127.0.0.1:9000 {\n transport http {\n proxy_protocol v2\n }\n transport fastcgi {\n root /srv\n }\n }\n}",
+        ] {
+            let err = compile_err(invalid);
+            assert!(
+                err.contains("transport"),
+                "rejection must mention transport for `{invalid}`: {err}"
+            );
+        }
+    }
+
     /// 🔎 The compiled `versions` choice of the first reverse_proxy handler.
     fn proxy_versions(
         config: &pingclair_core::config::PingclairConfig,

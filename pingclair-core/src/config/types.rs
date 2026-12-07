@@ -2666,6 +2666,11 @@ pub struct ReverseProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_versions: Option<UpstreamHttpVersions>,
 
+    /// 🪪 Outbound HAProxy PROXY protocol header (`v1` or `v2`) written once
+    /// per upstream TCP connection before TLS negotiation or HTTP bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<super::layer4::ProxyProtocolVersion>,
+
     /// 🧭 Response handlers evaluated against the upstream response before
     /// the client sees it; the first matching entry wins, matcherless
     /// entries last, mirroring Caddy's `handle_response`.
@@ -4366,6 +4371,41 @@ mod tests {
         let legacy: ReverseProxyConfig =
             serde_json::from_str(r#"{"upstreams":["127.0.0.1:9000"]}"#).unwrap();
         assert!(legacy.fastcgi.is_none());
+    }
+
+    #[test]
+    fn reverse_proxy_proxy_protocol_round_trips_and_fails_closed() {
+        use crate::config::ProxyProtocolVersion;
+
+        let legacy: ReverseProxyConfig =
+            serde_json::from_str(r#"{"upstreams":["127.0.0.1:9000"]}"#).unwrap();
+        assert_eq!(legacy.proxy_protocol, None);
+
+        for (raw, expected) in [
+            ("v1", ProxyProtocolVersion::V1),
+            ("v2", ProxyProtocolVersion::V2),
+        ] {
+            let cfg = ReverseProxyConfig {
+                upstreams: vec!["https://127.0.0.1:10443".to_string()],
+                proxy_protocol: Some(expected),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            assert!(json.contains(&format!(r#""proxy_protocol":"{raw}""#)));
+            let back: ReverseProxyConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.proxy_protocol, Some(expected));
+        }
+
+        for invalid in [
+            r#"{"upstreams":["127.0.0.1:9000"],"proxy_protocol":"v3"}"#,
+            r#"{"upstreams":["127.0.0.1:9000"],"proxy_protocol":"off"}"#,
+            r#"{"upstreams":["127.0.0.1:9000"],"proxy_protocol":"V2"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReverseProxyConfig>(invalid).is_err(),
+                "expected invalid proxy_protocol to fail closed: {invalid}"
+            );
+        }
     }
 
     #[test]

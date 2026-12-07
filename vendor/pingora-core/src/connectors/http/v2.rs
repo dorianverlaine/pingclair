@@ -384,7 +384,7 @@ impl Connector {
             H2Error,
             "newly created connection has no free streams (server may have sent GOAWAY)",
         )?;
-        if conn.more_streams_allowed() {
+        if conn.more_streams_allowed() && !peer_options.is_some_and(|o| o.disable_reuse) {
             self.in_use_pool.insert(peer.reuse_hash(), conn);
         }
         Ok(HttpSession::H2(h2_stream))
@@ -397,6 +397,9 @@ impl Connector {
         &self,
         peer: &P,
     ) -> Result<Option<Http2Session>> {
+        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
+            return Ok(None);
+        }
         // check in use pool first so that we use fewer total connections
         // then idle pool
         let reuse_hash = peer.reuse_hash();
@@ -459,6 +462,10 @@ impl Connector {
         peer: &P,
         idle_timeout: Option<Duration>,
     ) {
+        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
+            session.conn().mark_shutdown();
+            return;
+        }
         let id = session.conn.id();
         let reuse_hash = peer.reuse_hash();
         // get a ref to the connection, which we might need below, before dropping the h2

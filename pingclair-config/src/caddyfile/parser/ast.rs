@@ -1085,6 +1085,8 @@ pub struct TransportConfig {
     pub write_timeout: Option<u64>, // milliseconds
     /// 🔐 Upstream TLS trust, identity, and SNI for this transport.
     pub tls: UpstreamTlsConfig,
+    /// 🪪 Outbound HAProxy PROXY protocol version written before TLS/HTTP bytes.
+    pub proxy_protocol: Option<pingclair_core::config::ProxyProtocolVersion>,
 }
 
 /// 🔐 Upstream TLS settings collected from a `transport http` block.

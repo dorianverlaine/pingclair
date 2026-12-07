@@ -45,6 +45,9 @@ impl Connector {
         &self,
         peer: &P,
     ) -> Option<HttpSession> {
+        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
+            return None;
+        }
         let stream = self.transport.reused_stream(peer).await?;
         let http = HttpSession::new_with_options(stream, peer);
         Some(http)
@@ -56,6 +59,9 @@ impl Connector {
         peer: &P,
         idle_timeout: Option<Duration>,
     ) {
+        if peer.get_peer_options().is_some_and(|o| o.disable_reuse) {
+            return;
+        }
         session.respect_keepalive();
         if let Some(stream) = session.reuse().await {
             self.transport

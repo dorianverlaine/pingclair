@@ -124,6 +124,19 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                 "transport" => {
                     // transport http { read_timeout 300s; write_timeout 300s }
                     // transport fastcgi { split .php; env FOO bar }
+                    if sub.args.len() > 1 {
+                        return Err(AdapterError::ArgumentCount(
+                            "reverse_proxy transport".into(),
+                            1,
+                            sub.args.len(),
+                        ));
+                    }
+                    if proxy.transport.is_some() || proxy.fastcgi.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "reverse_proxy transport".into(),
+                            "duplicate or conflicting `transport` block".into(),
+                        ));
+                    }
                     match sub.args.first().map(String::as_str).unwrap_or("http") {
                         "http" => {
                             if let Some(transport_block) = &sub.block {
@@ -134,6 +147,7 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                                     read_timeout: None,
                                     write_timeout: None,
                                     tls: UpstreamTlsConfig::default(),
+                                    proxy_protocol: None,
                                 };
                                 for t_sub in &transport_block.directives {
                                     match t_sub.name.as_str() {
@@ -187,6 +201,23 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                                         "versions" => {
                                             proxy.upstream_versions =
                                                 Some(parse_upstream_versions(&t_sub.args)?);
+                                        }
+                                        "proxy_protocol" => {
+                                            if t_sub.block.is_some() {
+                                                return Err(AdapterError::InvalidArgument(
+                                                    "transport http proxy_protocol".into(),
+                                                    "`proxy_protocol` does not accept a block"
+                                                        .into(),
+                                                ));
+                                            }
+                                            if transport.proxy_protocol.is_some() {
+                                                return Err(AdapterError::InvalidArgument(
+                                                    "transport http proxy_protocol".into(),
+                                                    "duplicate `proxy_protocol` directive".into(),
+                                                ));
+                                            }
+                                            transport.proxy_protocol =
+                                                Some(parse_transport_proxy_protocol(&t_sub.args)?);
                                         }
                                         // 🚫 Refused rather than stored.
                                         //
@@ -1100,6 +1131,29 @@ fn parse_upstream_versions(
         // token sets one of the two flags.
         (false, false) => Versions::Http11,
     })
+}
+
+/// 🪪 Parses `proxy_protocol v1|v2` inside a `transport http` block.
+fn parse_transport_proxy_protocol(
+    args: &[String],
+) -> Result<pingclair_core::config::ProxyProtocolVersion, AdapterError> {
+    use pingclair_core::config::ProxyProtocolVersion;
+
+    let [raw] = args else {
+        return Err(AdapterError::ArgumentCount(
+            "transport http proxy_protocol".into(),
+            1,
+            args.len(),
+        ));
+    };
+    match raw.as_str() {
+        "v1" => Ok(ProxyProtocolVersion::V1),
+        "v2" => Ok(ProxyProtocolVersion::V2),
+        other => Err(AdapterError::InvalidArgument(
+            "transport http proxy_protocol".into(),
+            format!("unsupported version `{other}`; expected `v1` or `v2`"),
+        )),
+    }
 }
 
 /// 🔐 Applies one TLS option shared by `reverse_proxy` and `forward_auth`.
