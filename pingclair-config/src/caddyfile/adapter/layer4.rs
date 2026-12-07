@@ -88,11 +88,12 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 if proxy.name != "proxy" {
                     return Err(unsupported(proxy));
                 }
-                let (upstream, dynamic) = dynamic::source(proxy)?;
+                let (upstream, dynamic, proxy_protocol) = dynamic::source(proxy)?;
                 server.routes.push(Layer4Route {
                     dynamic,
                     matches: sets,
                     upstream,
+                    proxy_protocol,
                 });
                 continue;
             }

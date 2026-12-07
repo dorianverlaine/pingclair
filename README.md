@@ -368,9 +368,10 @@ Important boundaries include:
   instances do not share one distributed certificate store.
 - Pingclair is an HTTP server and reverse proxy. It does not provide generic
   `CONNECT` tunnels or advertise extended CONNECT support.
-- Layer 4 support is a bounded TCP subset. UDP, TLS termination, PROXY protocol,
-  wildcard SNI matching, multiple upstreams, health checks, and weighted
-  balancing are outside this alpha.
+- Layer 4 support is a bounded TCP subset supporting outbound `proxy_protocol`
+  `v1`/`v2` headers; UDP, TLS termination, inbound L4 PROXY protocol, wildcard
+  SNI matching, multiple upstreams, health checks, and weighted balancing are
+  outside this alpha.
 - HTTP/2 server push (`push`) is a deliberate non-goal: major browsers have
   removed support for it, so the directive is refused rather than accepted
   and ignored.

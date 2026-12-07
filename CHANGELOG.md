@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 🪪 Layer 4 outbound `proxy_protocol` v1/v2 and `proxy { upstream ... }` block syntax
+
+Added outbound HAProxy PROXY protocol v1 and v2 headers for global `layer4` routes (#345):
+
+- **`proxy { ... }` block syntax & JSON schema:** accepts `proxy { upstream <addr>; proxy_protocol v1|v2 }`, `proxy <addr> { proxy_protocol v1|v2 }`, and `proxy { proxy_protocol v1|v2; dynamic a { ... } }`, backed by `Layer4Route.proxy_protocol` with fail-closed DSL and JSON validation.
+- **Zero-allocation wire framing before preread replay:** writes the PROXY v1 line or PROXY v2 binary header from the accepted socket's canonicalized peer and local destination endpoints right after upstream TCP connect and before replaying any TLS ClientHello preread bytes, enabling end-to-end TLS mail topologies (such as Stalwart) without duplicating or altering client bytes.
+- **Boundary & accounting:** excludes proxy-generated PROXY headers from `l4_bytes_total` and `upstream_bytes_sent`, and reports PROXY header write failures/timeouts as `ConnectError`/`ConnectTimeout`.
+
 ### 🪵 Template-formatted access logs (`format transform`) and route-scoped `trace` inspector
 
 Added native support for custom template access logging (`caddy-transform-encoder`) and bounded route-level request/response inspection (`caddy-trace`) (#363):

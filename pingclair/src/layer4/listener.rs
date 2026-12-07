@@ -98,9 +98,13 @@ impl Service for Listener {
             }
             // 🛑 Count accepted work before spawning so shutdown cannot miss a queued task.
             // ⚡ Preserve distribution across Pingora workers without work stealing.
+            let local_addr = stream.local_addr().ok();
             pingora_runtime::current_handle().spawn(async move {
                 let _guards = (local, global, in_flight);
-                if let Err(error) = prepared.serve(stream, peer).await {
+                if let Err(error) = prepared
+                    .serve_with_local_addr(stream, peer, local_addr)
+                    .await
+                {
                     tracing::debug!(%error, "🔌 L4 connection ended");
                 }
             });

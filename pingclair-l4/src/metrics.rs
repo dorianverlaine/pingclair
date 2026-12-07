@@ -60,7 +60,7 @@ static COLLECTORS: LazyLock<Collectors> = LazyLock::new(|| {
         ),
         bytes: counters(
             "l4_bytes_total",
-            "Bytes successfully written to the destination, including replayed preread bytes.",
+            "Payload bytes successfully written to the destination, including replayed preread bytes and excluding proxy-generated headers.",
             &["listener", "direction"],
         ),
         duration: HistogramVec::new(

@@ -32,6 +32,7 @@ async fn process_quota_is_shared_and_released_across_listeners() {
                 dynamic: None,
                 matches: vec![],
                 upstream: origin.local_addr().unwrap().to_string(),
+                proxy_protocol: None,
             });
             generation.insert(
                 address.clone(),

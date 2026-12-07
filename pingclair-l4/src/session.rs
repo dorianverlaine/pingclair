@@ -8,14 +8,16 @@ use crate::metrics::Metrics;
 use crate::observation::{Counted, Observation, Outcome, Phase};
 use crate::upstream::Upstream;
 use crate::{Classification, ClientHello, RelayOptions, classify, relay};
-use pingclair_core::config::{IpRanges, Layer4Dynamic, Layer4Server, Layer4TlsMatcher};
+use pingclair_core::config::{
+    IpRanges, Layer4Dynamic, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
+};
 use pingclair_runtime::access_log::AccessLogger;
 use prometheus::IntCounter;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 
 struct Matcher {
@@ -48,6 +50,7 @@ fn contains_peer(ranges: &IpRanges, peer: IpAddr) -> bool {
 struct Route {
     matches: Vec<Matcher>,
     upstream: Destination,
+    proxy_protocol: Option<ProxyProtocolVersion>,
 }
 
 enum Destination {
@@ -184,7 +187,11 @@ impl PreparedListener {
                     peers: IpRanges::parse(matcher.remote_ip.clone()).map_err(io::Error::other)?,
                 });
             }
-            routes.push(Route { matches, upstream });
+            routes.push(Route {
+                matches,
+                upstream,
+                proxy_protocol: route.proxy_protocol,
+            });
         }
         let logger = match previous.filter(|previous| previous.log_config == config.log) {
             Some(previous) => previous.policy.logger.clone(),
@@ -232,6 +239,16 @@ impl PreparedListener {
         stream: S,
         peer: SocketAddr,
     ) -> io::Result<()> {
+        self.serve_with_local_addr(stream, peer, None).await
+    }
+
+    /// 🌊 Classifies and routes one raw stream carrying an accepted socket destination address.
+    pub async fn serve_with_local_addr<S: AsyncRead + AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        stream: S,
+        peer: SocketAddr,
+        local: Option<SocketAddr>,
+    ) -> io::Result<()> {
         let policy = self.policy.clone();
         let mut observation = Observation::new(&policy.metrics, policy.logger.is_some());
         observation.log = policy
@@ -240,10 +257,10 @@ impl PreparedListener {
             .map(|logger| (logger.as_ref(), policy.listener.as_str(), peer));
         // ⚡ Specialize byte accounting away when access logging is disabled.
         let result = if policy.logger.is_some() {
-            self.serve_inner::<_, true>(stream, peer.ip(), &mut observation)
+            self.serve_inner::<_, true>(stream, peer, local, &mut observation)
                 .await
         } else {
-            self.serve_inner::<_, false>(stream, peer.ip(), &mut observation)
+            self.serve_inner::<_, false>(stream, peer, local, &mut observation)
                 .await
         };
         observation.finish(&result);
@@ -253,15 +270,17 @@ impl PreparedListener {
     async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin, const LOG: bool>(
         self: Arc<Self>,
         stream: S,
-        peer: IpAddr,
+        peer: SocketAddr,
+        local: Option<SocketAddr>,
         observation: &mut Observation<'_>,
     ) -> io::Result<()> {
+        let peer_ip = peer.ip();
         let mut stream = Counted::<_, LOG> {
             inner: stream,
             stats: &mut observation.downstream,
             written: observation.metrics.map(|m| &m.to_client),
         };
-        if contains_peer(&self.blocked, peer) {
+        if contains_peer(&self.blocked, peer_ip) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         observation.phase = Phase::Preread;
@@ -328,20 +347,39 @@ impl PreparedListener {
                     || route
                         .matches
                         .iter()
-                        .any(|matcher| matcher.matches(hello, peer))
+                        .any(|matcher| matcher.matches(hello, peer_ip))
             })
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no L4 route matched"))?;
         observation.route = Some(index);
         observation.phase = Phase::Connect;
         let connect_started = LOG.then(Instant::now);
+        let connect_deadline = Instant::now()
+            .checked_add(self.connect_timeout)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "L4 timeout overflow"))?;
         let attempts = observation.metrics.map(|metrics| metrics.attempts(index));
-        let upstream = route
+        let mut upstream = route
             .upstream
             .connect(self.connect_timeout, attempts)
             .await?;
-        observation.connect_time = connect_started.map(|started| started.elapsed());
         observation.upstream_addr = Some(upstream.peer_addr()?);
         upstream.set_nodelay(true)?;
+        if let Some(version) = route.proxy_protocol {
+            let dest = local.unwrap_or_else(|| {
+                self.policy
+                    .listener
+                    .parse::<SocketAddr>()
+                    .unwrap_or_else(|_| {
+                        let unspecified = match peer_ip.to_canonical() {
+                            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                        };
+                        SocketAddr::new(unspecified, 0)
+                    })
+            });
+            write_proxy_protocol_header(&mut upstream, version, peer, dest, connect_deadline)
+                .await?;
+        }
+        observation.connect_time = connect_started.map(|started| started.elapsed());
         let relay_options = self.policy.relay;
         // 🧹 Old generations and dynamic pools cannot be pinned by a long-lived relay.
         drop(self);
@@ -353,6 +391,20 @@ impl PreparedListener {
         };
         relay(&mut stream, &mut upstream, prefix, relay_options).await
     }
+}
+
+/// 🪪 Encodes and writes one outbound PROXY header bounded by `deadline`.
+pub(crate) async fn write_proxy_protocol_header<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    version: ProxyProtocolVersion,
+    peer: SocketAddr,
+    dest: SocketAddr,
+    deadline: Instant,
+) -> io::Result<()> {
+    let header =
+        pingclair_runtime::proxy_protocol::encode_proxy_protocol_header(version, peer, dest);
+    timeout_at(deadline, writer.write_all(header.as_slice())).await??;
+    Ok(())
 }
 
 #[cfg(test)]
