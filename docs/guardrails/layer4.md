@@ -65,8 +65,12 @@ Defaults are `preread_timeout 30s`, `preread_buffer_size 16k`,
 `proxy_connect_timeout 60s`, `proxy_timeout 600s`, `proxy_buffer_size 16k`,
 and `proxy_half_close off`. Two buffers bound forwarding memory; the preread
 prefix may retain its configured capacity. Global HTTP listener options do not
-configure these raw TCP services. There is no UDP, TLS termination, PROXY
-protocol, wildcard SNI or weighted balancing in this alpha.
+configure these raw TCP services. Outbound `proxy_protocol v1|v2` is supported on
+static `proxy { upstream <addr> }`, `proxy <addr> { proxy_protocol v1|v2 }`, and
+`proxy { dynamic a { … } }` routes; proxy-generated PROXY headers are excluded
+from `l4_bytes_total` and `upstream_bytes_sent`. Inbound L4 PROXY protocol
+headers, TLS termination, UDP, wildcard SNI, and weighted balancing remain
+outside this subset.
 
 ## 🌐 Explicit dynamic DNS sources
 

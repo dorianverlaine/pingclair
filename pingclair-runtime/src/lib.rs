@@ -17,4 +17,5 @@
 
 pub mod access_log;
 pub mod metrics;
+pub mod proxy_protocol;
 pub mod redaction;

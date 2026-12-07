@@ -1,28 +1,84 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Dorian Verlaine
 
-//! 🌐 Explicit TCP DNS sources retain nginx-style valid and stale lifetimes.
+//! 🌐 Layer 4 `proxy` block adapter supporting static `upstream`, `dynamic a`,
+//! and outbound `proxy_protocol` (#345).
 
 use super::{Result, children, duration, expect_one_argument, invalid};
 use crate::caddyfile::parser::caddy_ast::Directive;
-use pingclair_core::config::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};
+use pingclair_core::config::{Layer4Dns, Layer4Dynamic, Layer4IpVersions, ProxyProtocolVersion};
 
-pub(super) fn source(proxy: &Directive) -> Result<(String, Option<Layer4Dynamic>)> {
+pub(super) fn source(
+    proxy: &Directive,
+) -> Result<(String, Option<Layer4Dynamic>, Option<ProxyProtocolVersion>)> {
     if proxy.block.is_none() {
-        return Ok((expect_one_argument(proxy)?.into(), None));
+        return Ok((expect_one_argument(proxy)?.into(), None, None));
     }
-    if !proxy.args.is_empty() {
-        return Err(invalid(
-            proxy,
-            "proxy requires exactly one static or dynamic source",
-        ));
-    }
-    let [source] = children(proxy)? else {
-        return Err(invalid(proxy, "proxy requires exactly one dynamic source"));
+
+    let mut static_upstream = if proxy.args.is_empty() {
+        None
+    } else {
+        Some(expect_one_argument(proxy)?.to_string())
     };
-    if source.name != "dynamic" || source.args.as_slice() != ["a"] {
-        return Err(invalid(source, "TCP proxy supports dynamic a only"));
+    let mut dynamic = None;
+    let mut proxy_protocol = None;
+
+    for option in children(proxy)? {
+        match option.name.as_str() {
+            "upstream" => {
+                if option.block.is_some() {
+                    return Err(invalid(option, "upstream option does not accept a block"));
+                }
+                if static_upstream.is_some() || dynamic.is_some() {
+                    return Err(invalid(
+                        option,
+                        "proxy requires exactly one static upstream or dynamic source",
+                    ));
+                }
+                static_upstream = Some(expect_one_argument(option)?.to_string());
+            }
+            "dynamic" => {
+                if option.args.as_slice() != ["a"] {
+                    return Err(invalid(option, "TCP proxy supports dynamic a only"));
+                }
+                if static_upstream.is_some() || dynamic.is_some() {
+                    return Err(invalid(
+                        option,
+                        "proxy requires exactly one static upstream or dynamic source",
+                    ));
+                }
+                dynamic = Some(parse_dynamic_a(option)?);
+            }
+            "proxy_protocol" => {
+                if option.block.is_some() {
+                    return Err(invalid(option, "proxy_protocol does not accept a block"));
+                }
+                if proxy_protocol.is_some() {
+                    return Err(invalid(option, "duplicate proxy_protocol setting"));
+                }
+                proxy_protocol = Some(match expect_one_argument(option)? {
+                    "v1" => ProxyProtocolVersion::V1,
+                    "v2" => ProxyProtocolVersion::V2,
+                    _ => return Err(invalid(option, "proxy_protocol requires v1 or v2")),
+                });
+            }
+            _ => {
+                return Err(invalid(option, "unsupported L4 proxy option"));
+            }
+        }
     }
+
+    match (static_upstream, dynamic) {
+        (Some(upstream), None) => Ok((upstream, None, proxy_protocol)),
+        (None, Some(dyn_src)) => Ok((String::new(), Some(dyn_src), proxy_protocol)),
+        _ => Err(invalid(
+            proxy,
+            "proxy requires an upstream or dynamic a source",
+        )),
+    }
+}
+
+fn parse_dynamic_a(source: &Directive) -> Result<Layer4Dynamic> {
     let mut seen = std::collections::HashSet::new();
     let mut config = Layer4Dns {
         name: String::new(),
@@ -75,5 +131,5 @@ pub(super) fn source(proxy: &Directive) -> Result<(String, Option<Layer4Dynamic>
     if !seen.contains("name") || !seen.contains("port") {
         return Err(invalid(source, "dynamic a requires name and port"));
     }
-    Ok((String::new(), Some(Layer4Dynamic::A(config))))
+    Ok(Layer4Dynamic::A(config))
 }

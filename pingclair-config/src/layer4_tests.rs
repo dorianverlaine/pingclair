@@ -2,7 +2,9 @@
 // Copyright 2026 Dorian Verlaine
 
 use super::*;
-use pingclair_core::config::{Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher};
+use pingclair_core::config::{
+    Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
+};
 
 const SOURCE: &str = r#"{
     layer4 {
@@ -55,11 +57,13 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                     remote_ip: vec!["192.0.2.0/24".into(), "::1".into()],
                 }],
                 upstream: "backend.example:443".into(),
+                proxy_protocol: None,
             },
             Layer4Route {
                 dynamic: None,
                 matches: vec![],
                 upstream: "127.0.0.1:8443".into(),
+                proxy_protocol: None,
             },
         ],
     };
@@ -412,5 +416,77 @@ fn layer4_normalizes_unicode_sni_and_upstream_to_a_labels_and_rejects_wildcards(
             crate::compile(&source.replace("例子.测试 例え.テスト.", bad_sni)).is_err(),
             "L4 SNI must reject `{bad_sni}`"
         );
+    }
+}
+
+#[test]
+fn layer4_proxy_block_accepts_upstream_and_proxy_protocol_and_fails_closed() {
+    let stalwart = r#"{
+        layer4 {
+            0.0.0.0:25 {
+                route {
+                    proxy {
+                        proxy_protocol v2
+                        upstream 127.0.0.1:10025
+                    }
+                }
+            }
+            0.0.0.0:465 {
+                route {
+                    proxy 127.0.0.1:10465 {
+                        proxy_protocol v1
+                    }
+                }
+            }
+            0.0.0.0:993 {
+                route {
+                    proxy {
+                        proxy_protocol v2
+                        dynamic a {
+                            name mail.example.test
+                            port 10993
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(stalwart).expect("Stalwart proxy_protocol config compiles");
+    assert_eq!(config.layer4.len(), 3);
+    assert_eq!(config.layer4[0].routes[0].upstream, "127.0.0.1:10025");
+    assert_eq!(
+        config.layer4[0].routes[0].proxy_protocol,
+        Some(ProxyProtocolVersion::V2)
+    );
+    assert_eq!(
+        config.layer4[1].routes[0].proxy_protocol,
+        Some(ProxyProtocolVersion::V1)
+    );
+    assert_eq!(
+        config.layer4[2].routes[0].proxy_protocol,
+        Some(ProxyProtocolVersion::V2)
+    );
+
+    let json = serde_json::to_value(&config).unwrap();
+    assert_eq!(json["layer4"][0]["routes"][0]["proxy_protocol"], "v2");
+    assert_eq!(json["layer4"][1]["routes"][0]["proxy_protocol"], "v1");
+    let round_trip: PingclairConfig = serde_json::from_value(json.clone()).unwrap();
+    crate::compiler::validate_config(&round_trip).unwrap();
+    assert_eq!(round_trip.layer4, config.layer4);
+
+    // 🚫 JSON rejects unknown `proxy_protocol` strings.
+    let mut bad_json = json;
+    bad_json["layer4"][0]["routes"][0]["proxy_protocol"] = serde_json::json!("v3");
+    assert!(serde_json::from_value::<PingclairConfig>(bad_json).is_err());
+
+    // 🛡️ DSL rejects invalid versions, missing sources, duplicates, and double upstreams.
+    for bad in [
+        "{ layer4 { :25 { route { proxy { proxy_protocol v3\n upstream 127.0.0.1:10025 } } } } }",
+        "{ layer4 { :25 { route { proxy { proxy_protocol } } } } }",
+        "{ layer4 { :25 { route { proxy { proxy_protocol v2 } } } } }",
+        "{ layer4 { :25 { route { proxy 127.0.0.1:25 { upstream 127.0.0.1:10025 } } } } }",
+        "{ layer4 { :25 { route { proxy { proxy_protocol v1\n proxy_protocol v2\n upstream 127.0.0.1:10025 } } } } }",
+    ] {
+        assert!(crate::compile(bad).is_err(), "accepted invalid L4: {bad}");
     }
 }

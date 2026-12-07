@@ -493,7 +493,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
         "layer4",
         "github.com/mholt/caddy-l4",
         "layer4",
-        "Pingclair provides bounded TCP routing in the global `layer4` block (SNI, ALPN, and source-IP matching with `proxy`); other `caddy-l4` matchers and handlers are outside this subset.",
+        "Pingclair provides bounded TCP routing in the global `layer4` block (SNI, ALPN, and source-IP matching with `proxy`, `upstream`, `dynamic a`, and outbound `proxy_protocol v1|v2`); other `caddy-l4` matchers and handlers are outside this subset.",
     ),
     implemented("local_certs"),
     implemented("log"),

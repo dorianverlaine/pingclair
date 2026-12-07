@@ -38,6 +38,7 @@ fn config(address: SocketAddr) -> Layer4Server {
             remote_ip: vec!["127.0.0.0/8".into()],
         }],
         upstream: address.to_string(),
+        proxy_protocol: None,
     });
     config
 }
@@ -78,6 +79,7 @@ async fn plain_input_reaches_only_the_fallback_route() {
         dynamic: None,
         matches: vec![],
         upstream: origin.local_addr().unwrap().to_string(),
+        proxy_protocol: None,
     });
     let prepared = PreparedListener::prepare(&cfg, &[]).unwrap();
     let (mut client, stream) = duplex(32);
@@ -107,6 +109,7 @@ async fn timeout_and_overflow_do_not_dial_the_fallback() {
             dynamic: None,
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
+            proxy_protocol: None,
         });
         let prepared = PreparedListener::prepare(&cfg, &[]).unwrap();
         let (mut client, stream) = duplex(32);
@@ -190,4 +193,183 @@ async fn an_established_relay_releases_its_route_generation() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_protocol_header_precedes_payload_and_excludes_header_bytes_from_metrics() {
+    use tokio::io::AsyncReadExt;
+
+    timeout(Duration::from_secs(5), async {
+        pingclair_runtime::metrics::configure(true);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("l4-proxy.jsonl");
+
+        let mut cfg = Layer4Server::new("127.0.0.1:2525".into());
+        cfg.proxy_half_close = true;
+        cfg.log = Some(
+            serde_json::from_value(serde_json::json!({
+                "output": {"file": log_path},
+                "format": "json",
+                "level": null
+            }))
+            .unwrap(),
+        );
+        cfg.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: origin_addr.to_string(),
+            proxy_protocol: Some(ProxyProtocolVersion::V2),
+        });
+        let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
+        let before_written = prepared.policy.metrics.to_upstream.get();
+
+        let (mut client, stream) = duplex(64);
+        let peer: SocketAddr = "198.51.100.44:51234".parse().unwrap();
+        let local: SocketAddr = "203.0.113.9:25".parse().unwrap();
+        let logger = prepared.policy.logger.clone().unwrap();
+        let metric_counter = prepared.policy.metrics.to_upstream.clone();
+
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut got = Vec::new();
+            socket.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let session = tokio::spawn(async move {
+            prepared
+                .serve_with_local_addr(stream, peer, Some(local))
+                .await
+        });
+
+        client
+            .write_all(b"EHLO mail.example.test\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        session.await.unwrap().unwrap();
+        let received = backend.await.unwrap();
+        let expected_hdr = pingclair_runtime::proxy_protocol::encode_proxy_protocol_header(
+            ProxyProtocolVersion::V2,
+            peer,
+            local,
+        );
+        assert!(received.starts_with(expected_hdr.as_slice()));
+        assert_eq!(
+            &received[expected_hdr.as_slice().len()..],
+            b"EHLO mail.example.test\r\n"
+        );
+        assert_eq!(metric_counter.get() - before_written, 24);
+
+        logger.flush();
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
+        assert_eq!(entry["outcome"], "completed");
+        assert_eq!(entry["upstream_bytes_sent"], 24);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
+    timeout(Duration::from_secs(5), async {
+        // ⏱️ A zero-capacity stalled stream triggers `TimedOut` without blocking beyond the deadline.
+        let peer: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+        let dest: SocketAddr = "203.0.113.1:25".parse().unwrap();
+        let (mut stalled_writer, _stalled_reader) = duplex(0);
+        let err = write_proxy_protocol_header(
+            &mut stalled_writer,
+            ProxyProtocolVersion::V2,
+            peer,
+            dest,
+            Instant::now() + Duration::from_millis(25),
+        )
+        .await
+        .expect_err("stalled upstream must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 🚫 A peer that closes before accepting the header returns an immediate write error.
+        let (mut closed_writer, closed_reader) = duplex(0);
+        drop(closed_reader);
+        let write_err = write_proxy_protocol_header(
+            &mut closed_writer,
+            ProxyProtocolVersion::V1,
+            peer,
+            dest,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .expect_err("dropped reader must fail PROXY header write");
+        assert!(
+            matches!(
+                write_err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::WriteZero
+                    | io::ErrorKind::ConnectionReset
+            ),
+            "unexpected write error kind: {write_err}"
+        );
+
+        // 📊 Connect-phase errors map to `502`, record zero payload bytes, and increment connect failures.
+        pingclair_runtime::metrics::configure(true);
+        let refused_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("l4-connect-fail.jsonl");
+
+        let mut cfg = Layer4Server::new("127.0.0.1:2526".into());
+        cfg.proxy_connect_timeout_ms = 200;
+        cfg.log = Some(
+            serde_json::from_value(serde_json::json!({
+                "output": {"file": log_path},
+                "format": "json",
+                "level": null
+            }))
+            .unwrap(),
+        );
+        cfg.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: refused_port.to_string(),
+            proxy_protocol: Some(ProxyProtocolVersion::V2),
+        });
+        let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
+        let logger = prepared.policy.logger.clone().unwrap();
+
+        let (_client, stream) = duplex(16);
+        let err = prepared
+            .clone()
+            .serve_with_local_addr(stream, peer, Some(dest))
+            .await
+            .expect_err("refused upstream must fail connect phase");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        logger.flush();
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
+        assert_eq!(entry["outcome"], "connect_error", "{entry}");
+        assert_eq!(entry["status"], 502, "{entry}");
+        assert_eq!(entry["upstream_bytes_sent"], 0, "{entry}");
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn connect_phase_timeout_classification_maps_to_connect_timeout_502() {
+    pingclair_runtime::metrics::configure(true);
+    let metrics = Metrics::prepare("127.0.0.1:2527", 1);
+    let mut obs = Observation::new(&metrics, false);
+    obs.phase = Phase::Connect;
+    obs.finish(&Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "proxy header timeout",
+    )));
+    assert_eq!(obs.outcome.unwrap().name(), "connect_timeout");
+    drop(obs);
 }

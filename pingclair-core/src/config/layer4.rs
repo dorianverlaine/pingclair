@@ -5,6 +5,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 🪪 Outbound HAProxy PROXY protocol wire version (#345, #346).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProxyProtocolVersion {
+    #[serde(rename = "v1")]
+    V1,
+    #[serde(rename = "v2")]
+    V2,
+}
+
 /// 🔌 One plain TCP listener; TLS belongs to the selected upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +61,9 @@ pub struct Layer4Route {
     /// 🌐 An opt-in DNS source, mutually exclusive with a static upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<super::Layer4Dynamic>,
+    /// 🪪 Optional outbound HAProxy PROXY protocol header version (#345).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<ProxyProtocolVersion>,
 }
 
 /// 🔎 Conditions within a set are ANDed; values within a condition are ORed.
