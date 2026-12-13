@@ -1,0 +1,34 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index c6b256bc..b8ea7dcc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -567,0 +568,7 @@ use pingora_core::protocols::http::compression::ResponseCompressionCtx;
++/// 🪝 Pre-module hook for inspecting or deferring downstream response tasks
++/// before downstream `HttpModule` filters and socket writes run (#360).
++pub trait DownstreamTaskFilter: Send + Sync {
++    /// 🔍 Inspects or rewrites a batch of outgoing response tasks in place.
++    fn filter(&mut self, tasks: &mut Vec<HttpTask>);
++}
++
+@@ -605,0 +613,2 @@ pub struct Session {
++    /// 🪝 Optional pre-module task filter installed per session (`replace_status`, #360).
++    downstream_task_filter: Option<Box<dyn DownstreamTaskFilter>>,
+@@ -634,0 +644 @@ impl Session {
++            downstream_task_filter: None,
+@@ -898,0 +909,9 @@ impl Session {
++    /// 🪝 Installs a pre-module downstream task filter for this session (#360).
++    ///
++    /// Disables the cancel-safe proxy task path so response headers and body
++    /// chunks flow through [`Self::write_response_tasks`] in order.
++    pub fn set_downstream_task_filter(&mut self, filter: Box<dyn DownstreamTaskFilter>) {
++        self.downstream_task_filter = Some(filter);
++        self.downstream_session.set_proxy_tasks_enabled(false);
++    }
++
+@@ -899,0 +919,6 @@ impl Session {
++        if let Some(filter) = self.downstream_task_filter.as_mut() {
++            filter.filter(&mut tasks);
++            if tasks.is_empty() {
++                return Ok(false);
++            }
++        }

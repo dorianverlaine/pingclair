@@ -299,6 +299,13 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     ),
     implemented("redir"),
     implemented("redirect"),
+    native_plugin(
+        "replace",
+        "github.com/caddyserver/replace-response",
+        "replace",
+        "Pingclair implements streaming response body replacement natively via `replace` and body-matched status rewriting via `replace_status`.",
+    ),
+    implemented("replace_status"),
     implemented("request_body"),
     implemented("request_header"),
     implemented("respond"),
@@ -423,7 +430,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "trusted_proxies",
         "Client IP extraction is configured globally with `trusted_proxies` (including `trusted_proxies cloudflare`) and `client_ip_headers`.",
     ),
-    plugin_tracked("replace", "github.com/caddyserver/replace-response", 360),
     plugin_tracked(
         "s3browser",
         "github.com/techknowlogick/caddy-s3browser",
@@ -981,6 +987,8 @@ mod tests {
             ("error", "error 404"),
             ("redir", "redir /a /b"),
             ("redirect", "redirect /a /b"),
+            ("replace", "replace \"old\" \"new\""),
+            ("replace_status", "replace_status \"err\" 500"),
             ("handle_errors", "handle_errors {\n respond \"x\"\n }"),
             ("respond", "respond \"x\""),
             ("reverse_proxy", "reverse_proxy 127.0.0.1:9000"),
@@ -1300,12 +1308,15 @@ mod tests {
         assert!(expires_err.contains("github.com/caddy-plugins/caddy-expires"));
         assert!(expires_err.contains("natively via `header`"));
 
+        crate::compile("example.com {\n    replace \"old\" \"new\"\n    respond \"ok\"\n}")
+            .expect("replace must compile");
+
         // 2. Tracked: names the package and tracking issue.
-        let replace_err = crate::compile("example.com {\n    replace \"old\" \"new\"\n}")
-            .expect_err("replace must fail")
+        let s3_err = crate::compile("example.com {\n    s3browser\n}")
+            .expect_err("s3browser must fail")
             .to_string();
-        assert!(replace_err.contains("github.com/caddyserver/replace-response"));
-        assert!(replace_err.contains("#360"));
+        assert!(s3_err.contains("github.com/techknowlogick/caddy-s3browser"));
+        assert!(s3_err.contains("#367"));
 
         // 3. OutOfProcess: renders the actionable recipe for `security`,
         // `vulcain`, and `sablier`.

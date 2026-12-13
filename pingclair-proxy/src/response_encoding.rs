@@ -21,26 +21,98 @@
 //! decision on the final response header, rewrites that header, and installs
 //! the encoder here through [`install`]; the module only drives it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use bytes::Bytes;
+use pingclair_core::config::Encoding;
 use pingora_core::modules::http::{HttpModule, HttpModuleBuilder, HttpModuleCtx, Module};
+use pingora_core::{Error, ErrorType};
 use pingora_http::ResponseHeader;
 use tokio_quiche::quiche;
 use tokio_quiche::quiche::h3::NameValue;
 
 use crate::encoding::{ResponseEncoder, stream_chunk};
+use crate::http_policy::ResponseContent;
+use crate::response_replace::{
+    CompiledResponseReplace, ReplaceEligibility, ResponseBodyRewriter,
+    evaluate_response_eligibility,
+};
+
+/// 🧭 Deferred header-phase replacement + compression plan evaluated after `replace_status`
+/// settles the final status code inside `StatusMatchTaskFilter` (#360).
+pub(crate) struct DeferredResponsePolicy {
+    pub(crate) method: http::Method,
+    pub(crate) http_version: http::Version,
+    pub(crate) plans: Vec<Arc<CompiledResponseReplace>>,
+    pub(crate) negotiated_encoding: Option<Encoding>,
+    pub(crate) request_allows_encoding: bool,
+    pub(crate) streaming_response: bool,
+    pub(crate) intercept_blocks_encode: bool,
+    pub(crate) state: Arc<crate::server::ProxyState>,
+    pub(crate) rewritten_bytes: Arc<AtomicU64>,
+    pub(crate) rewritten_active: Arc<AtomicBool>,
+}
 
 /// 🏗️ Registers one [`ResponseEncodingModule`] per downstream request.
 pub struct ResponseEncodingModuleBuilder;
 
 impl HttpModuleBuilder for ResponseEncodingModuleBuilder {
     fn init(&self) -> Module {
-        Box::new(ResponseEncodingModule { encoder: None })
+        Box::new(ResponseEncodingModule {
+            rewriter: None,
+            rewritten_bytes: None,
+            rewrote: false,
+            rewrote_flag: None,
+            deferred: None,
+            encoder: None,
+        })
     }
 }
 
-/// 🌊 Holds the encoder the current response's header announced, if any.
+/// 🌊 Holds the streaming body rewriter and compressor for one downstream response.
+///
+/// Rewriting runs before encoding inside this module so trailing carry bytes
+/// are flushed into the compressor ahead of gzip/zstd trailers when the body
+/// ends via `Body(_, true)`, `Trailer`, or `Done`.
 pub struct ResponseEncodingModule {
+    rewriter: Option<ResponseBodyRewriter>,
+    rewritten_bytes: Option<Arc<AtomicU64>>,
+    rewrote: bool,
+    rewrote_flag: Option<Arc<AtomicBool>>,
+    deferred: Option<DeferredResponsePolicy>,
     encoder: Option<ResponseEncoder>,
+}
+
+/// 🌊 Installs a streaming response-body rewriter ahead of compression (#360).
+pub(crate) fn install_rewriter(
+    modules: &mut HttpModuleCtx,
+    rewriter: ResponseBodyRewriter,
+    rewritten_bytes: Arc<AtomicU64>,
+) -> bool {
+    match modules.get_mut::<ResponseEncodingModule>() {
+        Some(module) => {
+            module.rewriter = Some(rewriter);
+            module.rewritten_bytes = Some(rewritten_bytes);
+            module.rewrote = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// 🧭 Defers `replace` and `encode` evaluation until `StatusMatchTaskFilter` settles `:status` (#360).
+pub(crate) fn install_deferred(
+    modules: &mut HttpModuleCtx,
+    policy: DeferredResponsePolicy,
+) -> bool {
+    match modules.get_mut::<ResponseEncodingModule>() {
+        Some(module) => {
+            module.deferred = Some(policy);
+            true
+        }
+        None => false,
+    }
 }
 
 /// 🗜️ Hands `encoder` to this request's module, which compresses every body
@@ -398,6 +470,42 @@ pub(crate) fn weaken_etag(response: &mut ResponseHeader) -> pingora_core::Result
 /// the check off. `Repr-Digest` goes too, because the selected
 /// representation now includes the new content coding. The proxy cannot
 /// compute replacements without buffering the whole body, so it drops them.
+/// 🧹 Removes fields that vouch for exact bytes, and drops `Content-Length` when rewriting
+/// may alter the response length (#360).
+pub(crate) fn prepare_rewritten_headers(
+    response: &mut ResponseHeader,
+    length_preserving: bool,
+) -> pingora_core::Result<()> {
+    if !length_preserving {
+        let _ = response.remove_header("Content-Length");
+    }
+    drop_integrity_fields(response);
+    weaken_etag(response)
+}
+
+/// 🧹 H3 twin of [`prepare_rewritten_headers`]: strips stale digests and length before sending (#360).
+pub(crate) fn prepare_rewritten_h3_headers(
+    headers: &mut Vec<quiche::h3::Header>,
+    length_preserving: bool,
+) {
+    headers.retain(|header| {
+        let name = header.name();
+        if !length_preserving && name.eq_ignore_ascii_case(b"content-length") {
+            return false;
+        }
+        !["content-digest", "repr-digest", "digest", "content-md5"]
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped.as_bytes()))
+    });
+    for header in headers.iter_mut() {
+        if header.name().eq_ignore_ascii_case(b"etag")
+            && let Some(weak) = weak_etag(header.value())
+        {
+            *header = quiche::h3::Header::new(b"etag", weak.as_bytes());
+        }
+    }
+}
+
 pub(crate) fn drop_integrity_fields(header: &mut ResponseHeader) {
     for name in ["content-digest", "repr-digest", "digest", "content-md5"] {
         let _ = header.remove_header(name);
@@ -406,11 +514,135 @@ pub(crate) fn drop_integrity_fields(header: &mut ResponseHeader) {
 
 #[async_trait::async_trait]
 impl HttpModule for ResponseEncodingModule {
+    async fn response_header_filter(
+        &mut self,
+        response: &mut ResponseHeader,
+        _end_of_stream: bool,
+    ) -> pingora_core::Result<()> {
+        let Some(policy) = self.deferred.take() else {
+            return Ok(());
+        };
+        if response.status.is_informational() {
+            self.deferred = Some(policy);
+            return Ok(());
+        }
+        let status = response.status.as_u16();
+        let body_is_coming =
+            policy.method != http::Method::HEAD && ResponseContent::for_status(status).has_body();
+        if !policy.plans.is_empty() {
+            let mut eligible_plans = Vec::new();
+            for plan in &policy.plans {
+                match evaluate_response_eligibility(
+                    &policy.method,
+                    status,
+                    &response.headers,
+                    plan.matcher.as_ref(),
+                    plan.on_compressed,
+                    false,
+                ) {
+                    ReplaceEligibility::Eligible => eligible_plans.push(Arc::clone(plan)),
+                    ReplaceEligibility::Skip => {}
+                    ReplaceEligibility::RefuseCompressed => {
+                        return Error::e_explain(
+                            ErrorType::HTTPStatus(502),
+                            "refusing pre-compressed response for replace",
+                        );
+                    }
+                }
+            }
+            if body_is_coming && !eligible_plans.is_empty() {
+                let is_sse = response
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(crate::server::is_streaming_content_type);
+                if let Some(rewriter) = ResponseBodyRewriter::new(&eligible_plans, is_sse) {
+                    let length_preserving = rewriter.is_length_preserving();
+                    self.rewriter = Some(rewriter);
+                    self.rewritten_bytes = Some(Arc::clone(&policy.rewritten_bytes));
+                    policy.rewritten_active.store(true, Ordering::Relaxed);
+                    self.rewrote_flag = Some(Arc::clone(&policy.rewritten_active));
+                    self.rewrote = true;
+                    prepare_rewritten_headers(response, length_preserving)?;
+                    if !length_preserving && policy.http_version == http::Version::HTTP_11 {
+                        response.insert_header("Transfer-Encoding", "chunked")?;
+                    }
+                }
+            }
+        }
+
+        if let Some(encoding) = policy.negotiated_encoding
+            && policy.request_allows_encoding
+            && !policy.streaming_response
+            && !policy.intercept_blocks_encode
+            && eligible(&policy.state.config, &policy.state.encode_policy, response)
+        {
+            let encodes_body = encodes_a_body(&policy.method, response) && body_is_coming;
+            let token = encoding.token();
+            let ready = if encodes_body {
+                match ResponseEncoder::at_gzip_level(
+                    encoding,
+                    policy.state.config.encode.gzip_level,
+                ) {
+                    Ok(encoder) => {
+                        self.encoder = Some(encoder);
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "⚠️ Could not initialize {} encoder, serving identity: {}",
+                            encoding.token(),
+                            e
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if ready {
+                response.insert_header("Content-Encoding", token)?;
+                let _ = response.remove_header("Content-Length");
+                drop_integrity_fields(response);
+                weaken_etag(response)?;
+                if encodes_body && policy.http_version == http::Version::HTTP_11 {
+                    response.insert_header("Transfer-Encoding", "chunked")?;
+                }
+                vary_on_accept_encoding(response)?;
+            }
+        }
+        Ok(())
+    }
+
     fn response_body_filter(
         &mut self,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> pingora_core::Result<()> {
+        if end_of_stream {
+            if let Some(mut rewriter) = self.rewriter.take() {
+                let input = body.take().unwrap_or_default();
+                let out = rewriter.feed(input, true);
+                if let Some(counter) = &self.rewritten_bytes {
+                    counter.fetch_add(out.len() as u64, Ordering::Relaxed);
+                }
+                *body = (!out.is_empty()).then_some(out);
+            }
+        } else if let Some(rewriter) = self.rewriter.as_mut() {
+            if let Some(chunk) = body.take()
+                && !chunk.is_empty()
+            {
+                let out = rewriter.feed(chunk, false);
+                if let Some(counter) = &self.rewritten_bytes {
+                    counter.fetch_add(out.len() as u64, Ordering::Relaxed);
+                }
+                *body = (!out.is_empty()).then_some(out);
+            }
+            if body.is_none() {
+                // 🌊 Hold mid-stream boundary carry silently without triggering an empty flush.
+                return Ok(());
+            }
+        }
         stream_chunk(&mut self.encoder, body, end_of_stream).map_err(abandon)
     }
 
@@ -429,8 +661,15 @@ impl HttpModule for ResponseEncodingModule {
     /// return `None` and keep their trailers untouched.
     fn response_trailer_filter(
         &mut self,
-        _trailers: &mut Option<Box<http::HeaderMap>>,
+        trailers: &mut Option<Box<http::HeaderMap>>,
     ) -> pingora_core::Result<Option<Bytes>> {
+        if (self.rewrote || self.encoder.is_some())
+            && let Some(map) = trailers.as_mut()
+        {
+            for name in ["content-digest", "repr-digest", "digest", "content-md5"] {
+                map.remove(name);
+            }
+        }
         self.finish()
     }
 
@@ -450,15 +689,23 @@ impl HttpModule for ResponseEncodingModule {
 }
 
 impl ResponseEncodingModule {
-    /// 🏁 Finalizes the coding and returns its trailing bytes, if any.
+    /// 🏁 Finalizes rewriting first, then the coding, and returns trailing bytes, if any.
     ///
-    /// Both end-of-body tasks funnel through here: the coder is taken out of
-    /// the slot, so whichever task arrives first finalizes once and a later
-    /// one writes nothing.
+    /// Both end-of-body tasks funnel through here: the rewriter and coder are
+    /// each taken out of their slots, so whichever task arrives first finalizes
+    /// once and a later one writes nothing.
     fn finish(&mut self) -> pingora_core::Result<Option<Bytes>> {
-        let mut tail = None;
+        let mut tail = if let Some(mut rewriter) = self.rewriter.take() {
+            let flushed = rewriter.finish();
+            if let Some(counter) = &self.rewritten_bytes {
+                counter.fetch_add(flushed.len() as u64, Ordering::Relaxed);
+            }
+            (!flushed.is_empty()).then_some(flushed)
+        } else {
+            None
+        };
         stream_chunk(&mut self.encoder, &mut tail, true).map_err(abandon)?;
-        Ok(tail)
+        Ok(tail.filter(|bytes| !bytes.is_empty()))
     }
 }
 

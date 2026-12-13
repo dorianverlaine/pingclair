@@ -801,6 +801,8 @@ pub(super) fn handler_directive_name(handler: &Handler) -> &'static str {
         Handler::BasicAuth(_) => "basic_auth",
         Handler::Jwt(_) => "jwt",
         Handler::Trace(_) => "trace",
+        Handler::ResponseReplace(_) => "replace",
+        Handler::ResponseStatusReplace(_) => "replace_status",
         Handler::Templates => "templates",
         Handler::Handle(_) | Handler::HandleGroup(_) => "handle",
         // 🛣️ `handle_path` is `handle` with the matched prefix stripped, and
@@ -883,6 +885,8 @@ pub(super) fn handler_has_terminal(handler: &Handler) -> bool {
         | Handler::BasicAuth(_)
         | Handler::Jwt(_)
         | Handler::Trace(_)
+        | Handler::ResponseReplace(_)
+        | Handler::ResponseStatusReplace(_)
         | Handler::RateLimit(_)
         | Handler::Rewrite(_)
         | Handler::TryFiles(_)

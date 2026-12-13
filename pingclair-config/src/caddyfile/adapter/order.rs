@@ -123,6 +123,12 @@ impl DirectiveOrder {
             .or_else(|| (directive == "jwt").then(|| self.rank("basic_auth")))
             // 🔬 `trace` runs at the front of the pipeline unless `order` moves it.
             .or_else(|| (directive == "trace").then(|| self.rank("tracing")))
+            // 🌊 `replace` and `replace_status` wrap responses just like
+            // `intercept` (explicitly after `encode`) so response-body matching
+            // runs on identity bytes before compression.
+            .or_else(|| {
+                matches!(directive, "replace" | "replace_status").then(|| self.rank("intercept"))
+            })
             .unwrap_or(self.names.len())
     }
 
@@ -195,6 +201,11 @@ impl DirectiveOrder {
                             .then(|| self.names.iter().position(|name| name == "tracing"))
                             .flatten()
                     })
+                    .or_else(|| {
+                        matches!(other.as_str(), "replace" | "replace_status")
+                            .then(|| self.names.iter().position(|name| name == "intercept"))
+                            .flatten()
+                    })
                 else {
                     return Err(AdapterError::InvalidArgument(
                         "order".into(),
@@ -210,6 +221,34 @@ impl DirectiveOrder {
             }
         }
 
+        // 🗜️ Body rewriting is meaningless over compressed bytes, so any explicit
+        // `order` declaration that moves `replace` or `replace_status` ahead of
+        // `encode` is refused at load time without rejecting unrelated `order intercept`
+        // configurations that do not use `replace`.
+        if matches!(directive.as_str(), "replace" | "replace_status")
+            || self
+                .names
+                .iter()
+                .any(|name| matches!(name.as_str(), "replace" | "replace_status"))
+        {
+            self.validate_replace_after_encode()?;
+        }
+
+        Ok(())
+    }
+
+    /// 🛡️ Ensures neither `replace` nor `replace_status` is ordered ahead of `encode`.
+    pub(super) fn validate_replace_after_encode(&self) -> Result<(), AdapterError> {
+        if self.rank("replace") < self.rank("encode")
+            || self.rank("replace_status") < self.rank("encode")
+        {
+            return Err(AdapterError::InvalidArgument(
+                "order".into(),
+                "`replace` and `replace_status` must run after `encode` in directive order so \
+                 body matching executes on uncompressed bytes before compression"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -301,5 +340,34 @@ mod tests {
                 args.join(" ")
             );
         }
+    }
+
+    #[test]
+    fn order_intercept_before_encode_is_allowed_without_replace() {
+        crate::compile(
+            r#"
+            {
+                order intercept before encode
+            }
+            :8080 {
+                respond "ok"
+            }
+            "#,
+        )
+        .expect("order intercept before encode must work when replace is unused");
+
+        let err = crate::compile(
+            r#"
+            {
+                order encode last
+            }
+            :8080 {
+                replace "a" "b"
+                respond "a"
+            }
+            "#,
+        )
+        .expect_err("order encode last must fail when replace is present");
+        assert!(err.to_string().contains("encode"));
     }
 }

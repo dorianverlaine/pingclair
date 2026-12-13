@@ -565,6 +565,13 @@ where
 use pingora_cache::HttpCache;
 use pingora_core::protocols::http::compression::ResponseCompressionCtx;
 
+/// 🪝 Pre-module hook for inspecting or deferring downstream response tasks
+/// before downstream `HttpModule` filters and socket writes run (#360).
+pub trait DownstreamTaskFilter: Send + Sync {
+    /// 🔍 Inspects or rewrites a batch of outgoing response tasks in place.
+    fn filter(&mut self, tasks: &mut Vec<HttpTask>);
+}
+
 /// The established HTTP session
 ///
 /// This object is what users interact with in order to access the request itself or change the proxy
@@ -603,6 +610,8 @@ pub struct Session {
     upstream_body_bytes_sent: Option<usize>,
     /// Whether proxy task filtering has seen a downstream 101 upgrade header.
     downstream_task_seen_upgraded: bool,
+    /// 🪝 Optional pre-module task filter installed per session (`replace_status`, #360).
+    downstream_task_filter: Option<Box<dyn DownstreamTaskFilter>>,
     /// Upstream write pending time. Set by proxy layer (HTTP/1.x only).
     upstream_write_pending_time: Duration,
     /// Flag that is set when the shutdown process has begun.
@@ -632,6 +641,7 @@ impl Session {
             upstream_body_bytes_received: 0,
             upstream_body_bytes_sent: None,
             downstream_task_seen_upgraded: false,
+            downstream_task_filter: None,
             upstream_write_pending_time: Duration::ZERO,
             shutdown_flag,
         }
@@ -896,7 +906,22 @@ impl Session {
         }
     }
 
+    /// 🪝 Installs a pre-module downstream task filter for this session (#360).
+    ///
+    /// Disables the cancel-safe proxy task path so response headers and body
+    /// chunks flow through [`Self::write_response_tasks`] in order.
+    pub fn set_downstream_task_filter(&mut self, filter: Box<dyn DownstreamTaskFilter>) {
+        self.downstream_task_filter = Some(filter);
+        self.downstream_session.set_proxy_tasks_enabled(false);
+    }
+
     pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
+        if let Some(filter) = self.downstream_task_filter.as_mut() {
+            filter.filter(&mut tasks);
+            if tasks.is_empty() {
+                return Ok(false);
+            }
+        }
         let mut seen_upgraded = self.downstream_task_seen_upgraded || self.was_upgraded();
         for task in tasks.iter_mut() {
             self.downstream_response_task_filter(task, &mut seen_upgraded)

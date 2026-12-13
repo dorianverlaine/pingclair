@@ -345,6 +345,15 @@ pub struct RequestContext {
     preadmitted_upstream: Option<(Upstream, Option<UpstreamAdmission>)>,
     /// 🔬 Matcher-scoped request/response inspector (`trace` directive, #363).
     trace_inspector: crate::trace_inspector::TraceCapture,
+    /// 🌊 Active `replace` streaming plans collected in handler order (#360).
+    active_response_replace: Vec<Arc<crate::response_replace::CompiledResponseReplace>>,
+    /// 🔢 Active `replace_status` body-matcher plans collected in handler order (#360).
+    active_status_replace: Vec<Arc<crate::response_replace::CompiledStatusReplace>>,
+    /// 📏 Rewritten identity response bytes emitted by `ResponseBodyRewriter` (#360).
+    rewritten_response_bytes: Option<(
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
 }
 
 impl Default for RequestContext {
@@ -419,6 +428,9 @@ impl Default for RequestContext {
             upstream_admission: None,
             preadmitted_upstream: None,
             trace_inspector: crate::trace_inspector::TraceCapture::default(),
+            active_response_replace: Vec::new(),
+            active_status_replace: Vec::new(),
+            rewritten_response_bytes: None,
         }
     }
 }
@@ -644,6 +656,10 @@ pub struct ProxyState {
     map_plans: HashMap<usize, Arc<MapPlan>>,
     /// 🔐 Precompiled in-process `jwt` verifier plans, keyed by config address.
     jwt_plans: HashMap<usize, Arc<crate::jwt_auth::JwtPlan>>,
+    /// 🌊 Precompiled streaming `replace` plans, keyed by config address (#360).
+    response_replace_plans: HashMap<usize, Arc<crate::response_replace::CompiledResponseReplace>>,
+    /// 🔢 Precompiled `replace_status` body-matcher plans, keyed by config address (#360).
+    status_replace_plans: HashMap<usize, Arc<crate::response_replace::CompiledStatusReplace>>,
     /// 🧭 Per-route dial templates with request placeholders, parallel to
     /// `load_balancers`; `None` means the route dials only static peers.
     pub dynamic_dials: Vec<Option<Arc<DynamicDialPlan>>>,
@@ -876,6 +892,24 @@ impl ProxyState {
     /// ☁️ Iterates every live JWKS feed owned by routes in this site state.
     pub(crate) fn jwks_feeds(&self) -> impl Iterator<Item = &Arc<pingclair_tls::jwt::JwksFeed>> {
         self.jwt_plans.values().filter_map(|plan| plan.jwks_feed())
+    }
+
+    /// 🌊 The precompiled streaming `replace` plan for a matched handler (#360).
+    pub(crate) fn response_replace_plan_for(
+        &self,
+        config: &pingclair_core::config::ResponseReplaceConfig,
+    ) -> Option<&Arc<crate::response_replace::CompiledResponseReplace>> {
+        self.response_replace_plans
+            .get(&(config as *const pingclair_core::config::ResponseReplaceConfig as usize))
+    }
+
+    /// 🔢 The precompiled `replace_status` plan for a matched handler (#360).
+    pub(crate) fn status_replace_plan_for(
+        &self,
+        config: &pingclair_core::config::ResponseStatusReplaceConfig,
+    ) -> Option<&Arc<crate::response_replace::CompiledStatusReplace>> {
+        self.status_replace_plans
+            .get(&(config as *const pingclair_core::config::ResponseStatusReplaceConfig as usize))
     }
 
     /// 🚨 The first error route matching `status` that owns a reverse proxy.
@@ -1301,6 +1335,22 @@ impl ProxyState {
         }
         for prepared in error_routes.iter() {
             collect_jwt_plans(&prepared.pipeline, &mut reusable_jwks_feeds, &mut jwt_plans);
+        }
+        let mut response_replace_plans = HashMap::new();
+        let mut status_replace_plans = HashMap::new();
+        for route in &config.routes {
+            collect_response_replace_plans(
+                &route.handler,
+                &mut response_replace_plans,
+                &mut status_replace_plans,
+            );
+        }
+        for prepared in error_routes.iter() {
+            collect_response_replace_plans(
+                &prepared.pipeline,
+                &mut response_replace_plans,
+                &mut status_replace_plans,
+            );
         }
         let vars_precompiles = config
             .vars_routes
@@ -1848,6 +1898,8 @@ impl ProxyState {
             route_proxy_slots,
             map_plans,
             jwt_plans,
+            response_replace_plans,
+            status_replace_plans,
             dynamic_dials,
             subrequests,
             health_checkers,
@@ -3663,24 +3715,57 @@ impl PingclairProxy {
             response.remove_header(header);
         }
         response.remove_header("transfer-encoding");
+        let (prefetched_chunks, upstream_eof) = match replace::probe_subrequest_status(
+            &session.req_header().method,
+            &mut response,
+            &ctx.active_status_replace,
+            &mut rejected.session,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(status) => {
+                rejected.session.shutdown().await;
+                ctx.error_status = Some(status);
+                return Ok(true);
+            }
+        };
+        let body_is_coming = session.req_header().method != http::Method::HEAD
+            && ResponseContent::for_status(response.status.as_u16()).has_body();
+        if let Err(status) =
+            replace::arm_response_rewriter(session, ctx, &mut response, body_is_coming, false)
+        {
+            rejected.session.shutdown().await;
+            ctx.error_status = Some(status);
+            return Ok(true);
+        }
         ctx.response_status = response.status.as_u16();
         Self::apply_local_response_headers(&mut response, ctx)?;
         session
             .write_response_header(Box::new(response), false)
             .await?;
         let mut clean = true;
-        loop {
-            match rejected.session.read_response_body().await {
-                Ok(Some(bytes)) => {
-                    ctx.trace_inspector.record_response_chunk(&bytes);
-                    ctx.response_bytes += bytes.len() as u64;
-                    session.write_response_body(Some(bytes), false).await?;
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::debug!(%error, "🔌 Subrequest response stream failed");
-                    clean = false;
-                    break;
+        if body_is_coming {
+            for chunk in prefetched_chunks {
+                ctx.trace_inspector.record_response_chunk(&chunk);
+                ctx.response_bytes += chunk.len() as u64;
+                session.write_response_body(Some(chunk), false).await?;
+            }
+            if !upstream_eof {
+                loop {
+                    match rejected.session.read_response_body().await {
+                        Ok(Some(bytes)) => {
+                            ctx.trace_inspector.record_response_chunk(&bytes);
+                            ctx.response_bytes += bytes.len() as u64;
+                            session.write_response_body(Some(bytes), false).await?;
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::debug!(%error, "🔌 Subrequest response stream failed");
+                            clean = false;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -4007,6 +4092,42 @@ impl PingclairProxy {
             exchange.abort().await;
             return Ok(true);
         }
+        let mut response_buffer = ctx.response_buffer.take();
+        let (prefetched_chunks, mut fastcgi_eof) =
+            if ctx.intercepted_file.is_none() && ctx.intercepted_response.is_none() {
+                match replace::probe_fastcgi_status(
+                    &session.req_header().method,
+                    &mut response,
+                    &ctx.active_status_replace,
+                    &mut exchange,
+                    &mut response_buffer,
+                )
+                .await
+                .map_err(protocol_error)?
+                {
+                    Ok(result) => result,
+                    Err(status) => {
+                        ctx.error_status = Some(status);
+                        exchange.abort().await;
+                        return Ok(true);
+                    }
+                }
+            } else {
+                (Vec::new(), false)
+            };
+        ctx.response_status = response.status.as_u16();
+        let fcgi_has_body = session.req_header().method != http::Method::HEAD
+            && ResponseContent::for_status(response.status.as_u16()).has_body();
+        if !fcgi_has_body {
+            fastcgi_eof = true;
+        }
+        if let Err(status) =
+            replace::arm_response_rewriter(session, ctx, &mut response, fcgi_has_body, false)
+        {
+            ctx.error_status = Some(status);
+            exchange.abort().await;
+            return Ok(true);
+        }
         Self::apply_local_response_headers(&mut response, ctx)?;
 
         // 🌊 A lengthless HTTP/1.1 body needs chunked framing: otherwise a
@@ -4059,40 +4180,51 @@ impl PingclairProxy {
         // 🧱 With `response_buffers`, records are held until the responder
         // finishes or the ceiling is reached, so a slow reader stops pinning
         // the php-fpm worker. What is held is released at end of stream.
-        let mut response_buffer = ctx.response_buffer.take();
         session
             .write_response_header(Box::new(response), false)
             .await?;
-        loop {
-            let read = match exchange.read_body_chunk().await {
-                Ok(Some(chunk)) => match response_buffer.as_mut() {
-                    Some(buffer) => match buffer.offer_reporting(chunk, "response") {
-                        Some(released) => Ok(Some(released)),
-                        None => continue,
+        if fcgi_has_body {
+            for chunk in prefetched_chunks {
+                if let Err(error) = Self::write_local_body(session, ctx, chunk, false).await {
+                    exchange.abort().await;
+                    return Err(error);
+                }
+            }
+        }
+        if !fastcgi_eof {
+            loop {
+                let read = match exchange.read_body_chunk().await {
+                    Ok(Some(chunk)) => match response_buffer.as_mut() {
+                        Some(buffer) => match buffer.offer_reporting(chunk, "response") {
+                            Some(released) => Ok(Some(released)),
+                            None => continue,
+                        },
+                        None => Ok(Some(chunk)),
                     },
-                    None => Ok(Some(chunk)),
-                },
-                other => other,
-            };
-            match read {
-                Ok(Some(chunk)) => {
-                    if let Err(error) = Self::write_local_body(session, ctx, chunk, false).await {
-                        exchange.abort().await;
-                        return Err(error);
+                    other => other,
+                };
+                match read {
+                    Ok(Some(chunk)) => {
+                        if let Err(error) = Self::write_local_body(session, ctx, chunk, false).await
+                        {
+                            exchange.abort().await;
+                            return Err(error);
+                        }
                     }
-                }
-                Ok(None) => {
-                    // 📤 End of stream releases whatever is still held.
-                    if let Some(held) = response_buffer.as_mut().and_then(|buffer| buffer.finish())
-                    {
-                        Self::write_local_body(session, ctx, held, false).await?;
+                    Ok(None) => {
+                        // 📤 End of stream releases whatever is still held.
+                        if let Some(held) =
+                            response_buffer.as_mut().and_then(|buffer| buffer.finish())
+                        {
+                            Self::write_local_body(session, ctx, held, false).await?;
+                        }
+                        break;
                     }
-                    break;
-                }
-                Err(error) => {
-                    // 🔪 Propagate the failure so `fail_to_proxy` abandons the
-                    // committed response instead of declaring it complete.
-                    return Err(protocol_error(error));
+                    Err(error) => {
+                        // 🔪 Propagate the failure so `fail_to_proxy` abandons the
+                        // committed response instead of declaring it complete.
+                        return Err(protocol_error(error));
+                    }
                 }
             }
         }
@@ -4302,7 +4434,7 @@ impl PingclairProxy {
             return Ok(false);
         }
 
-        let body = if let Some(stream) = ctx.intercepted_file.take() {
+        let mut body = if let Some(stream) = ctx.intercepted_file.take() {
             LocalResponseBody::File(Box::new(stream))
         } else if let Some(replacement) = ctx.intercepted_response.take() {
             LocalResponseBody::Bytes(Bytes::from(replacement.body))
@@ -4310,11 +4442,58 @@ impl PingclairProxy {
             original_body
         };
         ctx.intercepted_body_emitted = false;
+        let mut prefetched_file_chunks: Vec<Bytes> = Vec::new();
+        let mut file_eof = false;
+        match &mut body {
+            LocalResponseBody::Empty => {}
+            LocalResponseBody::Bytes(bytes) => {
+                match replace::build_status_matcher(
+                    &session.req_header().method,
+                    &response,
+                    &ctx.active_status_replace,
+                ) {
+                    Ok(Some(mut matcher)) => {
+                        if let crate::response_replace::StatusMatchVerdict::Decided {
+                            status_override: Some(code),
+                            ..
+                        } = matcher.offer(bytes.clone(), true)
+                        {
+                            let _ = response.set_status(code);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(status) => {
+                        ctx.error_status = Some(status);
+                        return Ok(true);
+                    }
+                }
+            }
+            LocalResponseBody::File(stream) => {
+                match replace::probe_streaming_file_status(
+                    &session.req_header().method,
+                    &mut response,
+                    &ctx.active_status_replace,
+                    stream,
+                )? {
+                    Ok((buffered, eof)) => {
+                        prefetched_file_chunks = buffered;
+                        file_eof = eof;
+                    }
+                    Err(status) => {
+                        ctx.error_status = Some(status);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         ctx.response_status = response.status.as_u16();
         // 🧾 HTTP/1.0 clients receive their own protocol version even when a
         // local handler constructs a header with the HTTP/1.1 default.
         if session.req_header().version == http::Version::HTTP_10 {
             response.set_version(http::Version::HTTP_10);
+        }
+        if !ResponseContent::for_status(response.status.as_u16()).has_body() {
+            body = LocalResponseBody::Empty;
         }
         // 📏 The body chosen here is the one that will be written, so it is the
         // only correct source for `Content-Length`. An empty body declares zero
@@ -4328,6 +4507,19 @@ impl PingclairProxy {
             response.insert_header("Content-Length", "0")?;
         }
         Self::apply_local_response_headers(&mut response, ctx)?;
+        let has_rewritable_body = session.req_header().method != http::Method::HEAD
+            && ResponseContent::for_status(response.status.as_u16()).has_body()
+            && match &body {
+                LocalResponseBody::Empty => false,
+                LocalResponseBody::Bytes(bytes) => !bytes.is_empty(),
+                LocalResponseBody::File(_) => true,
+            };
+        if let Err(status) =
+            replace::arm_response_rewriter(session, ctx, &mut response, has_rewritable_body, true)
+        {
+            ctx.error_status = Some(status);
+            return Ok(true);
+        }
 
         match body {
             LocalResponseBody::Empty => {
@@ -4354,19 +4546,27 @@ impl PingclairProxy {
                     session.write_response_body(None, true).await?;
                     return Ok(true);
                 }
-                let mut wrote = false;
-                while let Some(chunk) = stream.read_chunk().map_err(|error| {
-                    pingora_core::Error::because(
-                        pingora_core::ErrorType::ReadError,
-                        "streaming intercepted file body",
-                        error,
-                    )
-                })? {
-                    wrote = true;
-                    let last = stream.is_complete();
-                    Self::write_local_body(session, ctx, Bytes::from(chunk), last).await?;
+                let mut fin_sent = false;
+                let prefetched_len = prefetched_file_chunks.len();
+                for (idx, chunk) in prefetched_file_chunks.into_iter().enumerate() {
+                    let last = file_eof && idx + 1 == prefetched_len;
+                    fin_sent = last;
+                    Self::write_local_body(session, ctx, chunk, last).await?;
                 }
-                if !wrote {
+                if !file_eof {
+                    while let Some(chunk) = stream.read_chunk().map_err(|error| {
+                        pingora_core::Error::because(
+                            pingora_core::ErrorType::ReadError,
+                            "streaming intercepted file body",
+                            error,
+                        )
+                    })? {
+                        let last = stream.is_complete();
+                        fin_sent = last;
+                        Self::write_local_body(session, ctx, Bytes::from(chunk), last).await?;
+                    }
+                }
+                if !fin_sent {
                     session.write_response_body(None, true).await?;
                 }
             }
@@ -4866,6 +5066,9 @@ impl PingclairProxy {
         status: u16,
     ) -> PingoraResult<()> {
         ctx.defer_error_proxy = false;
+        ctx.active_response_replace.clear();
+        ctx.active_status_replace.clear();
+        ctx.rewritten_response_bytes = None;
         let message = ctx.error_message.take();
         // 🚨 Published before the routes run, so a `respond "err={err.status_code}"`
         // inside `handle_errors` renders the status that was raised rather than
@@ -5315,11 +5518,17 @@ impl PingclairProxy {
                         ),
                     }
                     .with_response_policy(&encode_policy);
-                    let accept_encoding = session
-                        .req_header()
-                        .headers
-                        .get("Accept-Encoding")
-                        .and_then(|v| v.to_str().ok());
+                    let bypass_static_encoding = !ctx.active_response_replace.is_empty()
+                        || !ctx.active_status_replace.is_empty();
+                    let accept_encoding = if bypass_static_encoding {
+                        None
+                    } else {
+                        session
+                            .req_header()
+                            .headers
+                            .get("Accept-Encoding")
+                            .and_then(|v| v.to_str().ok())
+                    };
 
                     // serve_auto makes the buffered-vs-streaming call in one
                     // pass (single resolve + stat per request): large,
@@ -5804,6 +6013,22 @@ impl PingclairProxy {
             }
             HandlerConfig::Trace(trace) => {
                 ctx.trace_inspector.arm(trace);
+                Ok(false)
+            }
+            HandlerConfig::ResponseReplace(config) => {
+                if let Some(state) = &ctx.state
+                    && let Some(plan) = state.response_replace_plan_for(config)
+                {
+                    ctx.active_response_replace.push(Arc::clone(plan));
+                }
+                Ok(false)
+            }
+            HandlerConfig::ResponseStatusReplace(config) => {
+                if let Some(state) = &ctx.state
+                    && let Some(plan) = state.status_replace_plan_for(config)
+                {
+                    ctx.active_status_replace.push(Arc::clone(plan));
+                }
                 Ok(false)
             }
             HandlerConfig::Headers {
@@ -7413,6 +7638,13 @@ impl ProxyHttp for PingclairProxy {
         // a performance choice rather than a reason to ignore admission policy.
         if ctx.download_pacer.is_some() {
             tracing::debug!("🗄️ Cache bypassed because this route has a downstream download limit");
+            return Ok(());
+        }
+
+        if !ctx.active_status_replace.is_empty() {
+            tracing::debug!(
+                "🗄️ Cache bypassed because replace_status requires pre-header body inspection"
+            );
             return Ok(());
         }
 
@@ -9499,6 +9731,21 @@ impl ProxyHttp for PingclairProxy {
         // replacement can contain arbitrarily many chunks.
         if let Some(mut stream) = ctx.intercepted_file.take() {
             let mut response = upstream_response.clone();
+            let (prefetched, file_eof) = match replace::prepare_intercepted_file_takeover(
+                self,
+                session,
+                ctx,
+                &mut response,
+                &mut stream,
+            )? {
+                Ok(res) => res,
+                Err(status) => {
+                    return pingora_core::Error::e_explain(
+                        pingora_core::ErrorType::HTTPStatus(status),
+                        "refusing pre-compressed response for replace",
+                    );
+                }
+            };
             if session.req_header().version == http::Version::HTTP_2 {
                 // 🧭 Pingora's HTTP/2 writer expects the same HTTP/1.1
                 // compatibility version that its normal response path applies
@@ -9510,22 +9757,30 @@ impl ProxyHttp for PingclairProxy {
                 .await?;
             // 🤐 Nothing to read for a `HEAD` or a status without content:
             // the file is never read, and only the end of stream goes out.
-            let mut wrote = false;
+            let mut fin_sent = false;
             let has_body = Self::written_response_content(session).has_body();
-            while has_body
-                && let Some(chunk) = stream.read_chunk().map_err(|error| {
-                    pingora_core::Error::because(
-                        pingora_core::ErrorType::ReadError,
-                        "streaming intercepted proxy response file",
-                        error,
-                    )
-                })?
-            {
-                wrote = true;
-                let last = stream.is_complete();
-                Self::write_local_body(session, ctx, Bytes::from(chunk), last).await?;
+            if has_body {
+                let prefetched_len = prefetched.len();
+                for (idx, chunk) in prefetched.into_iter().enumerate() {
+                    let last = file_eof && idx + 1 == prefetched_len;
+                    fin_sent = last;
+                    Self::write_local_body(session, ctx, chunk, last).await?;
+                }
+                while !file_eof
+                    && let Some(chunk) = stream.read_chunk().map_err(|error| {
+                        pingora_core::Error::because(
+                            pingora_core::ErrorType::ReadError,
+                            "streaming intercepted proxy response file",
+                            error,
+                        )
+                    })?
+                {
+                    let last = stream.is_complete();
+                    fin_sent = last;
+                    Self::write_local_body(session, ctx, Bytes::from(chunk), last).await?;
+                }
             }
-            if !wrote {
+            if !fin_sent {
                 session.write_response_body(None, true).await?;
             }
             ctx.response_takeover_complete = true;
@@ -9534,6 +9789,23 @@ impl ProxyHttp for PingclairProxy {
                 "response interception takeover completed",
             );
         }
+
+        // 🌊 Defer final headers for `replace_status` (evaluating `replace` & `encode` after
+        // status settles) or install `ResponseBodyRewriter` immediately ahead of `encode` (#360).
+        let deferred_encode = match replace::arm_proxied_replace_pipeline(
+            session,
+            ctx,
+            upstream_response,
+            body_is_coming,
+        ) {
+            Ok(deferred) => deferred,
+            Err(status) => {
+                return pingora_core::Error::e_explain(
+                    pingora_core::ErrorType::HTTPStatus(status),
+                    "refusing pre-compressed response for replace",
+                );
+            }
+        };
 
         if ctx.state.as_ref().is_some_and(|state| {
             crate::response_encoding::should_vary(&state.config, upstream_response.status.as_u16())
@@ -9551,7 +9823,8 @@ impl ProxyHttp for PingclairProxy {
         // 📐 Partial and bodiless responses are excluded by
         // `is_full_representation`: a re-encoded `206` would keep a
         // `Content-Range` counted in identity bytes.
-        if let Some(encoding) = ctx.negotiated_encoding
+        if !deferred_encode
+            && let Some(encoding) = ctx.negotiated_encoding
             && pingclair_core::encoding::request_allows_encoding(&session.req_header().headers)
             && let Some(state) = &ctx.state
             && crate::response_encoding::eligible(
@@ -10174,7 +10447,11 @@ impl ProxyHttp for PingclairProxy {
         // use it so the access log and the response-size metric do not report
         // a successful transfer as zero bytes. Chunked hot entries without a
         // declared length keep the counter they have.
-        if ctx.response_bytes == 0
+        if let Some((counter, active)) = &ctx.rewritten_response_bytes
+            && active.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ctx.response_bytes = counter.load(std::sync::atomic::Ordering::Relaxed);
+        } else if ctx.response_bytes == 0
             && matches!(session.cache.phase(), pingora_cache::CachePhase::Hit)
             && let Some(length) = session
                 .response_written()
@@ -10518,6 +10795,7 @@ impl ProxyHttp for PingclairProxy {
 
 // MARK: - Helper Functions
 
+mod replace;
 mod route_collectors;
 pub(crate) use route_collectors::{
     RouteBodyTimeouts, build_file_server, collect_route_regexes, compiled_header_replacement,
@@ -10526,8 +10804,8 @@ pub(crate) use route_collectors::{
 use route_collectors::{
     build_extra_proxy_slot, build_weighted_upstreams, collect_access_control_guards,
     collect_jwt_plans, collect_map_plans, collect_rate_limit_guards, collect_request_body_ceiling,
-    collect_request_body_timeouts, collect_reverse_proxies, collect_subrequest_plans,
-    guard_matcher_request,
+    collect_request_body_timeouts, collect_response_replace_plans, collect_reverse_proxies,
+    collect_subrequest_plans, guard_matcher_request,
 };
 #[cfg(test)]
 use route_collectors::{go_layout_to_chrono, normalize_filter_calls};

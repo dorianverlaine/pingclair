@@ -138,6 +138,64 @@ pub(super) fn collect_jwt_plans(
     }
 }
 
+/// 🌊 Precompiles every `replace` and `replace_status` handler in one route tree (#360).
+pub(super) fn collect_response_replace_plans(
+    handler: &HandlerConfig,
+    replace_out: &mut HashMap<usize, Arc<crate::response_replace::CompiledResponseReplace>>,
+    status_out: &mut HashMap<usize, Arc<crate::response_replace::CompiledStatusReplace>>,
+) {
+    match handler {
+        HandlerConfig::ResponseReplace(config) => {
+            match crate::response_replace::CompiledResponseReplace::compile(config) {
+                Ok(plan) => {
+                    replace_out.insert(
+                        config as *const pingclair_core::config::ResponseReplaceConfig as usize,
+                        Arc::new(plan),
+                    );
+                }
+                Err(error) => tracing::error!(
+                    %error,
+                    "🚫 A replace handler reached runtime with an invalid configuration"
+                ),
+            }
+        }
+        HandlerConfig::ResponseStatusReplace(config) => {
+            match crate::response_replace::CompiledStatusReplace::compile(config) {
+                Ok(plan) => {
+                    status_out.insert(
+                        config as *const pingclair_core::config::ResponseStatusReplaceConfig
+                            as usize,
+                        Arc::new(plan),
+                    );
+                }
+                Err(error) => tracing::error!(
+                    %error,
+                    "🚫 A replace_status handler reached runtime with an invalid configuration"
+                ),
+            }
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                collect_response_replace_plans(&element.handler, replace_out, status_out);
+            }
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    collect_response_replace_plans(inner, replace_out, status_out);
+                }
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => collect_response_replace_plans(fallback, replace_out, status_out),
+        _ => {}
+    }
+}
+
 /// 🧩 Builds the runtime policy for a proxy after the route's first one.
 ///
 /// The first proxy reuses the route-level construction above, including its

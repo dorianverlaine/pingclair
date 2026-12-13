@@ -78,6 +78,14 @@ pub(super) fn adapt_handler(
         "intercept" => adapt_intercept(d),
         "forward_auth" => adapt_forward_auth(d),
         "jwt" => super::jwt::adapt_jwt_directive(d),
+        "replace" => {
+            order.validate_replace_after_encode()?;
+            super::replace::adapt_replace_directive(d)
+        }
+        "replace_status" => {
+            order.validate_replace_after_encode()?;
+            super::replace::adapt_replace_status_directive(d)
+        }
         "trace" => super::trace::adapt_trace_directive(d),
         "respond" => adapt_respond(d),
         "metrics" => adapt_metrics_directive(&d),

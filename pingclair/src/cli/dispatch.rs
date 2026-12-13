@@ -63,7 +63,7 @@ struct HandlerModule {
 /// Pingclairfile containing `try_files` was refused. Someone checking what
 /// their binary supports would have been told yes by the tool and no by the
 /// parser, which is worse than either answer alone.
-const HANDLER_MODULES: [HandlerModule; 19] = [
+const HANDLER_MODULES: [HandlerModule; 21] = [
     HandlerModule {
         directive: "access_control",
         // 🧩 An extension: Caddy has no access-control handler module.
@@ -109,6 +109,14 @@ const HANDLER_MODULES: [HandlerModule; 19] = [
         directive: "redir",
         // 🔁 `redir` and `respond` both compile to a static response upstream.
         caddy_module: Some("static_response"),
+    },
+    HandlerModule {
+        directive: "replace",
+        caddy_module: None,
+    },
+    HandlerModule {
+        directive: "replace_status",
+        caddy_module: None,
     },
     HandlerModule {
         directive: "respond",
@@ -314,6 +322,7 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.jwt" => Some("jwt"),
         "pingclair.handlers.rate_limit" => Some("rate_limit"),
+        "pingclair.handlers.replace" => Some("replace"),
         "pingclair.handlers.trace" => Some("trace"),
         "pingclair.layer4" => Some("layer4"),
         "pingclair.logging.encoders.transform" => Some("format transform"),
@@ -1526,6 +1535,10 @@ mod tests {
         assert_eq!(
             super::caddy_module("pingclair.handlers.trace"),
             Some("github.com/greenpau/caddy-trace")
+        );
+        assert_eq!(
+            super::caddy_module("pingclair.handlers.replace"),
+            Some("github.com/caddyserver/replace-response")
         );
         assert_eq!(
             super::caddy_module("pingclair.logging.encoders.transform"),

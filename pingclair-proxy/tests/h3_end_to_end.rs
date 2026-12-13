@@ -33,6 +33,10 @@ mod jwt_auth;
 #[path = "h3_end_to_end/observability_363.rs"]
 mod observability_363;
 
+// 🌊 Streaming `replace` and `replace_status` parity over QUIC/H3 (#360).
+#[path = "h3_end_to_end/response_replace.rs"]
+mod response_replace;
+
 // 🔪 Responses that fail after they started. A sibling file rather than more
 // of this one, which is already a high-touch file.
 #[path = "h3_end_to_end/truncation.rs"]

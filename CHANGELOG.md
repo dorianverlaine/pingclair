@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 🌊 Streaming response-body replacement (`replace` and `replace_status`)
+
+Added native streaming response-body rewriting (`github.com/caddyserver/replace-response`) across HTTP/1.1, HTTP/2, and HTTP/3 (#360):
+
+- **Bounded-memory streaming `replace` & `replace_status` DSL:** compiles literal and regular-expression search/replace rules (`replace [stream] [re] <search> <replacement>` and block rules) alongside body-matched status overrides (`replace_status [re] <search> <code>`) with response `match` blocks, per-handler `max_size` abandon ceilings, explicit `compressed <before_encode|skip|refuse>` handling, and load-time `order` enforcement forbidding placement ahead of `encode`.
+- **Pre-compression streaming fusion & transport parity:** fuses `ResponseBodyRewriter` ahead of `ResponseEncoder` inside `ResponseEncodingModule` (and the H3 streaming pipeline) so carry bytes flush before gzip/zstd trailers without full-body buffering, flushes non-multiline SSE event frames immediately, strips stale `Content-Length` / digest validators while weakening `ETag`, bypasses static pre-compressed sidecars so `file_server` rewrites plaintext before re-compressing, and scans bounded `replace_status` prefixes pre-header via `DownstreamTaskFilter` (`vendor/pingora-proxy/downstream-task-filter.patch`).
+- **CLI diagnostics parity:** promotes `replace` (`github.com/caddyserver/replace-response`) to a native plugin (`pingclair.handlers.replace` and `pingclair.handlers.replace_status`) in `pingclair list-modules` and `pingclair adapt --report`.
+
 ### 🪪 HTTP `reverse_proxy` outbound `proxy_protocol` v1/v2 (`transport http`)
 
 Added outbound HAProxy PROXY protocol v1 and v2 headers on `reverse_proxy` HTTP transports (`transport http { proxy_protocol v1|v2 }`), completing Stalwart Mail Server's HTTPS proxy leg (#346):

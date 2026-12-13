@@ -316,6 +316,8 @@ fn normalize_handler(handler: &mut HandlerConfig) {
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::Jwt(_)
         | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::TryFiles { fallback: None, .. } => {}
     }
@@ -610,6 +612,8 @@ fn validate_handler(site_label: &str, handler: &HandlerConfig) -> CompileResult<
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::Jwt(_)
         | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::TryFiles { fallback: None, .. } => Ok(()),
     }

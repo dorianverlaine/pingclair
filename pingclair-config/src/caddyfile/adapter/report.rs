@@ -647,7 +647,7 @@ mod tests {
 }
 
 example.com {
-    replace "old" "new"
+    s3browser
     rate_limit 20 1m
     security {
         local identity store localdb
@@ -674,7 +674,7 @@ example.com {
         assert!(rendered.contains("2 native, 1 tracked, 1 out-of-process, 1 refused"));
         assert!(rendered.contains("github.com/mholt/caddy-l4"));
         assert!(rendered.contains("github.com/mholt/caddy-ratelimit"));
-        assert!(rendered.contains("github.com/caddyserver/replace-response"));
+        assert!(rendered.contains("github.com/techknowlogick/caddy-s3browser"));
         assert!(rendered.contains("github.com/greenpau/caddy-security"));
         assert!(rendered.contains("github.com/corazawaf/coraza-caddy/v2"));
         assert!(rendered.contains("Refused:"));
@@ -698,15 +698,21 @@ example.com {
 
 example.com {
     rate_limit 10 1m
+    replace "old" "new"
     respond "ok"
 }
 "#;
         let report = report_source(source, None).expect("report succeeds");
-        assert_eq!(report.total_occurrences(), 2);
-        assert_eq!(report.native_count(), 2);
+        assert_eq!(report.total_occurrences(), 3);
+        assert_eq!(report.native_count(), 3);
         assert_eq!(report.blocking_count(), 0);
         assert!(!report.has_blockers());
         assert!(report.adapted.is_some());
+        assert!(
+            report
+                .render()
+                .contains("github.com/caddyserver/replace-response")
+        );
         assert!(report.render().contains("Result: ready to adapt."));
     }
 

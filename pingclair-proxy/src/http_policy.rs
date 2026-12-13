@@ -66,6 +66,10 @@ pub struct RequestVars {
     auth_claims: Option<Arc<pingclair_tls::jwt::JwtClaims>>,
     /// 🔬 `trace` inspectors armed for this request on H3.
     traces: Vec<pingclair_core::config::TraceConfig>,
+    /// 🌊 `replace` plans armed for this request on H3 (#360).
+    response_replaces: Vec<Arc<crate::response_replace::CompiledResponseReplace>>,
+    /// 🔢 `replace_status` plans armed for this request on H3 (#360).
+    status_replaces: Vec<Arc<crate::response_replace::CompiledStatusReplace>>,
 }
 
 impl RequestVars {
@@ -180,6 +184,40 @@ impl RequestVars {
     /// 🔬 Returns all `trace` inspectors armed for this request.
     pub(crate) fn traces(&self) -> &[pingclair_core::config::TraceConfig] {
         &self.traces
+    }
+
+    /// 🌊 Arms a streaming `replace` plan on this H3 request (#360).
+    pub(crate) fn arm_response_replace(
+        &mut self,
+        plan: Arc<crate::response_replace::CompiledResponseReplace>,
+    ) {
+        self.response_replaces.push(plan);
+    }
+
+    /// 🌊 Active `replace` plans for this H3 request (#360).
+    pub(crate) fn response_replaces(
+        &self,
+    ) -> &[Arc<crate::response_replace::CompiledResponseReplace>] {
+        &self.response_replaces
+    }
+
+    /// 🔢 Arms a `replace_status` plan on this H3 request (#360).
+    pub(crate) fn arm_status_replace(
+        &mut self,
+        plan: Arc<crate::response_replace::CompiledStatusReplace>,
+    ) {
+        self.status_replaces.push(plan);
+    }
+
+    /// 🔢 Active `replace_status` plans for this H3 request (#360).
+    pub(crate) fn status_replaces(&self) -> &[Arc<crate::response_replace::CompiledStatusReplace>] {
+        &self.status_replaces
+    }
+
+    /// 🧹 Clears route-level body-rewrite state when entering an error route (#360).
+    pub(crate) fn clear_response_replacements(&mut self) {
+        self.response_replaces.clear();
+        self.status_replaces.clear();
     }
 
     /// 🌍 Binds compiled `geoip2_vars` readers and lookup IP without performing I/O.
@@ -359,6 +397,8 @@ pub fn evaluate_response_handlers(
             // has to be thought about here instead of silently doing nothing.
             HandlerConfig::RequestHeaders { .. }
             | HandlerConfig::RequestBody { .. }
+            | HandlerConfig::ResponseReplace(_)
+            | HandlerConfig::ResponseStatusReplace(_)
             | HandlerConfig::Map(_)
             | HandlerConfig::LogAppend(_)
             | HandlerConfig::LogName { .. }
@@ -528,13 +568,42 @@ pub(crate) fn response_matcher_matches(
             .filter_map(|value| value.to_str().ok())
             .collect();
         !values.is_empty()
-            && patterns.iter().all(|pattern| {
+            && patterns.iter().any(|pattern| {
                 values
                     .iter()
-                    .any(|value| pattern == "*" || pattern == value)
+                    .any(|value| wildcard_header_match(pattern, value))
             })
     });
     status_ok && headers_ok
+}
+
+/// 🔍 Matches Caddy-style header value patterns (`*`, `prefix*`, `*suffix`, `*sub*`, or exact).
+fn wildcard_header_match(pattern: &str, value: &str) -> bool {
+    let p = pattern.as_bytes();
+    let v = value.as_bytes();
+    if !p.contains(&b'*') {
+        return p == v;
+    }
+    let parts: Vec<&[u8]> = p.split(|&b| b == b'*').collect();
+    let mut pos = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !v[pos..].starts_with(part) {
+                return false;
+            }
+            pos += part.len();
+        } else if idx + 1 == parts.len() {
+            return v[pos..].ends_with(part);
+        } else if let Some(found) = v[pos..].windows(part.len()).position(|w| w == *part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// 🧾 Collects the upstream headers a `copy_response_headers` entry wants on
