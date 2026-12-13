@@ -1955,6 +1955,12 @@ pub enum HandlerConfig {
     /// 🔬 Matcher-scoped request/response inspector (`trace` directive, #363).
     Trace(crate::config::observability::TraceConfig),
 
+    /// 🌊 Streaming literal or regex text replacement on response bodies (`replace`, #360).
+    ResponseReplace(ResponseReplaceConfig),
+
+    /// 🔢 Rewrites the response status code when a response body matches (`replace_status`, #360).
+    ResponseStatusReplace(ResponseStatusReplaceConfig),
+
     /// Redirect
     Redirect {
         to: ConfigText,
@@ -2877,6 +2883,94 @@ pub struct ResponseMatcher {
     /// Header name → value patterns (`*` means "header present").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, Vec<String>>,
+}
+
+/// 📏 Default pre-header body scan cap for `replace_status` (64 KiB, #360).
+pub const DEFAULT_REPLACE_STATUS_MAX_SIZE: u64 = 64 * 1024;
+/// 🧱 Hard upper bound for pre-header `replace_status` scanning (8 MiB, #360).
+pub const MAX_REPLACE_STATUS_BUFFER_BYTES: u64 = 8 * 1024 * 1024;
+/// 🧱 Maximum literal `<search>` pattern length so carry memory stays bounded (#360).
+pub const MAX_LITERAL_SEARCH_BYTES: usize = 64 * 1024;
+
+fn default_replace_status_max_size() -> u64 {
+    DEFAULT_REPLACE_STATUS_MAX_SIZE
+}
+
+/// 🗜️ Policy governing already-compressed origin responses under `replace` / `replace_status` (#360).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressedResponsePolicy {
+    /// 🌊 Execute before server `encode`; pass pre-compressed origin responses through untouched.
+    #[default]
+    BeforeEncode,
+    /// 🚫 Execute before server `encode`; fail closed with `502` on non-identity `Content-Encoding`.
+    Refuse,
+}
+
+/// 🔤 One literal or regular-expression search/replace rule for streaming response rewriting (#360).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceRuleConfig {
+    /// 🔍 Substring or regular expression pattern to match.
+    pub search: String,
+    /// ✏️ Replacement text (supports regex capture expansions such as `$1` when `regex` is true).
+    pub replace: String,
+    /// 🧭 When true, interpret `search` as a regular expression; otherwise literal bytes.
+    #[serde(default)]
+    pub regex: bool,
+}
+
+/// 🌊 Configuration for a route-level streaming response body rewriter (`replace`, #360).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseReplaceConfig {
+    /// 📋 Ordered search/replace rules applied incrementally as the body streams.
+    #[serde(default)]
+    pub replacements: Vec<ReplaceRuleConfig>,
+    /// 🛡️ Optional status/header response gate evaluated before any body byte leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<ResponseMatcher>,
+    /// 📏 Maximum body bytes processed before abandoning replacement and streaming the rest raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u64>,
+    /// 🗜️ Explicit interaction policy when the incoming response already carries `Content-Encoding`.
+    #[serde(default)]
+    pub on_compressed: CompressedResponsePolicy,
+}
+
+/// 🔢 Configuration for body-matched status rewriting (`replace_status`, #360).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseStatusReplaceConfig {
+    /// 🔍 Substring or regular expression searched inside the bounded prefix before headers commit.
+    pub search: String,
+    /// 🧭 When true, interpret `search` as a regular expression; otherwise literal bytes.
+    #[serde(default)]
+    pub regex: bool,
+    /// 🔢 Target status code (`200..=599`) emitted if `search` matches within `max_size`.
+    pub status_code: u16,
+    /// 🛡️ Optional status/header response gate evaluated before scanning body chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<ResponseMatcher>,
+    /// 🧱 Maximum prefix bytes inspected while holding headers before abandoning and flushing.
+    #[serde(default = "default_replace_status_max_size")]
+    pub max_size: u64,
+    /// 🗜️ Explicit interaction policy when the incoming response already carries `Content-Encoding`.
+    #[serde(default)]
+    pub on_compressed: CompressedResponsePolicy,
+}
+
+impl Default for ResponseStatusReplaceConfig {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            regex: false,
+            status_code: 500,
+            matcher: None,
+            max_size: DEFAULT_REPLACE_STATUS_MAX_SIZE,
+            on_compressed: CompressedResponsePolicy::BeforeEncode,
+        }
+    }
 }
 
 /// One ordered `handle_response` entry.
@@ -4981,5 +5075,78 @@ mod tests {
                 db_paths: vec!["/var/lib/geoip/GeoLite2-City.mmdb".into()],
             },
         );
+    }
+
+    #[test]
+    fn response_replace_and_status_replace_round_trip_and_deny_unknown_fields() {
+        let replace_handler = HandlerConfig::ResponseReplace(ResponseReplaceConfig {
+            replacements: vec![
+                ReplaceRuleConfig {
+                    search: "http://origin".into(),
+                    replace: "https://edge".into(),
+                    regex: false,
+                },
+                ReplaceRuleConfig {
+                    search: r"foo([0-9]+)".into(),
+                    replace: "bar-$1".into(),
+                    regex: true,
+                },
+            ],
+            matcher: Some(ResponseMatcher {
+                status_codes: vec![200],
+                headers: BTreeMap::from([("Content-Type".into(), vec!["text/*".into()])]),
+            }),
+            max_size: Some(1_048_576),
+            on_compressed: CompressedResponsePolicy::Refuse,
+        });
+        let json = serde_json::to_string(&replace_handler).unwrap();
+        assert!(json.contains(r#""type":"response_replace""#), "{json}");
+        let back: HandlerConfig = serde_json::from_str(&json).unwrap();
+        let HandlerConfig::ResponseReplace(decoded) = back else {
+            panic!("expected ResponseReplace variant");
+        };
+        assert_eq!(decoded.replacements.len(), 2);
+        assert_eq!(decoded.max_size, Some(1_048_576));
+        assert_eq!(decoded.on_compressed, CompressedResponsePolicy::Refuse);
+
+        let status_handler = HandlerConfig::ResponseStatusReplace(ResponseStatusReplaceConfig {
+            search: "upstream overloaded".into(),
+            regex: false,
+            status_code: 503,
+            matcher: None,
+            max_size: 32 * 1024,
+            on_compressed: CompressedResponsePolicy::BeforeEncode,
+        });
+        let status_json = serde_json::to_string(&status_handler).unwrap();
+        assert!(
+            status_json.contains(r#""type":"response_status_replace""#),
+            "{status_json}"
+        );
+        let back_status: HandlerConfig = serde_json::from_str(&status_json).unwrap();
+        let HandlerConfig::ResponseStatusReplace(decoded_status) = back_status else {
+            panic!("expected ResponseStatusReplace variant");
+        };
+        assert_eq!(decoded_status.status_code, 503);
+        assert_eq!(decoded_status.max_size, 32 * 1024);
+
+        let defaulted: ResponseStatusReplaceConfig =
+            serde_json::from_str(r#"{"search":"err","status_code":429}"#).unwrap();
+        assert_eq!(defaulted.max_size, DEFAULT_REPLACE_STATUS_MAX_SIZE);
+        assert_eq!(
+            defaulted.on_compressed,
+            CompressedResponsePolicy::BeforeEncode
+        );
+
+        for bad_json in [
+            r#"{"type":"response_replace","replacements":[{"search":"a","replace":"b","typo":1}]}"#,
+            r#"{"type":"response_replace","replacements":[{"search":"a","replace":"b"}],"unknown":true}"#,
+            r#"{"type":"response_replace","replacements":[{"search":"a","replace":"b"}],"on_compressed":"defer"}"#,
+            r#"{"type":"response_status_replace","search":"err","status_code":500,"extra":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<HandlerConfig>(bad_json).is_err(),
+                "must fail closed on invalid config: {bad_json}"
+            );
+        }
     }
 }

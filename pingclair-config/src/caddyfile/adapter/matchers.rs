@@ -139,6 +139,23 @@ pub(super) fn first_argument_is_data(d: &Directive) -> bool {
         // something the operator never wrote. `try_files /index.html` alone
         // failed closed with "expected at least one candidate path", which is
         // how this surfaced on 2026-08-11.
+        // 🌊 `replace <search> <replacement>` and `replace_status <search> <code>`
+        // accept leading-slash search literals such as `replace "/v1" "/v2"`.
+        // Treat the first argument as data when there are two positional data
+        // tokens, unless followed by a `stream { <rules...> }` block.
+        "replace" => {
+            let block_is_matcher_stream_form = d.args.get(1).map(String::as_str) == Some("stream")
+                && d.block.as_ref().is_some_and(|block| {
+                    block.directives.iter().any(|sub| {
+                        !matches!(
+                            sub.name.as_str(),
+                            "max_size" | "compressed" | "match" | "stream"
+                        )
+                    })
+                });
+            d.args.len() == 2 && !block_is_matcher_stream_form
+        }
+        "replace_status" => d.args.len() == 2,
         "try_files" => true,
         _ => false,
     }

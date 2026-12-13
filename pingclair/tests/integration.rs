@@ -83,6 +83,10 @@ mod observability_363;
 #[path = "integration/http_proxy_protocol.rs"]
 mod http_proxy_protocol;
 
+// 🌊 Streaming `replace` and `replace_status` response rewriting matrix (#360).
+#[path = "integration/response_replace.rs"]
+mod response_replace;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

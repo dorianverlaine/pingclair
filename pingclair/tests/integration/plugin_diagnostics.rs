@@ -111,6 +111,16 @@ fn cli_list_modules_packages_reads_registry_packages() {
         "expected geoip2_vars package_url and caddy_module in --packages output: {text}"
     );
     assert!(
+        text.contains(
+            "pingclair.handlers.replace pingclair caddy_module=github.com/caddyserver/replace-response"
+        ),
+        "expected replace package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("pingclair.handlers.replace_status pingclair\n"),
+        "expected replace_status package in --packages output: {text}"
+    );
+    assert!(
         text.contains("http.handlers.reverse_proxy pingclair\n"),
         "expected built-in module package in --packages output: {text}"
     );
@@ -142,6 +152,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
         (
             "pingclair.handlers.trace",
             "github.com/greenpau/caddy-trace",
+        ),
+        (
+            "pingclair.handlers.replace",
+            "github.com/caddyserver/replace-response",
         ),
         (
             "pingclair.logging.encoders.transform",

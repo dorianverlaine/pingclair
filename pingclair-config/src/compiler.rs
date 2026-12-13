@@ -1742,6 +1742,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             validate_basic_auth_credentials(&route.handler)?;
             validate_jwt_handler(&route.handler)?;
             validate_trace_handler(&route.handler)?;
+            validate_response_replace_handler(&route.handler)?;
             validate_subrequest_handler(&route.handler)?;
             validate_map_handler(&route.handler)?;
             reject_unimplemented_handler(&route.handler)?;
@@ -1758,6 +1759,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 validate_basic_auth_credentials(&element.handler)?;
                 validate_jwt_handler(&element.handler)?;
                 validate_trace_handler(&element.handler)?;
+                validate_response_replace_handler(&element.handler)?;
                 validate_subrequest_handler(&element.handler)?;
                 validate_map_handler(&element.handler)?;
                 reject_unimplemented_handler(&element.handler)?;
@@ -2217,6 +2219,8 @@ fn reject_unimplemented_handler(handler: &HandlerConfig) -> CompileResult<()> {
         | HandlerConfig::BasicAuth { .. }
         | HandlerConfig::Jwt(_)
         | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
         | HandlerConfig::RateLimit { .. }
         | HandlerConfig::Cors { .. }
         | HandlerConfig::AcmeServer(_)
@@ -2414,6 +2418,8 @@ fn validate_basic_auth_credentials(handler: &HandlerConfig) -> CompileResult<()>
         | HandlerConfig::AccessControl(_)
         | HandlerConfig::Jwt(_)
         | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
         | HandlerConfig::AcmeServer(_)
         | HandlerConfig::Templates { .. } => Ok(()),
     }
@@ -2523,6 +2529,121 @@ fn validate_trace_handler(handler: &HandlerConfig) -> CompileResult<()> {
         } => validate_trace_handler(fallback),
         _ => Ok(()),
     }
+}
+
+/// 🌊 Validates every `replace` and `replace_status` handler, including Admin JSON loads.
+fn validate_response_replace_handler(handler: &HandlerConfig) -> CompileResult<()> {
+    match handler {
+        HandlerConfig::ResponseReplace(config) => {
+            if config.replacements.is_empty() {
+                return Err(CompileError::InvalidRoute {
+                    message: "`replace` requires at least one replacement rule".to_string(),
+                });
+            }
+            if config.max_size == Some(0) {
+                return Err(CompileError::InvalidRoute {
+                    message: "`replace` `max_size` must be greater than zero".to_string(),
+                });
+            }
+            for rule in &config.replacements {
+                validate_replace_pattern("replace", &rule.search, rule.regex)?;
+            }
+            if let Some(matcher) = &config.matcher {
+                validate_inline_response_matcher("replace", matcher)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::ResponseStatusReplace(config) => {
+            validate_replace_pattern("replace_status", &config.search, config.regex)?;
+            if !(200..=599).contains(&config.status_code) {
+                return Err(CompileError::InvalidRoute {
+                    message: format!(
+                        "`replace_status` target status {} must be between 200 and 599",
+                        config.status_code
+                    ),
+                });
+            }
+            if config.max_size == 0
+                || config.max_size > pingclair_core::config::MAX_REPLACE_STATUS_BUFFER_BYTES
+            {
+                return Err(CompileError::InvalidRoute {
+                    message: format!(
+                        "`replace_status` `max_size` {} bytes must be between 1 and {} bytes (8 MiB)",
+                        config.max_size,
+                        pingclair_core::config::MAX_REPLACE_STATUS_BUFFER_BYTES
+                    ),
+                });
+            }
+            if let Some(matcher) = &config.matcher {
+                validate_inline_response_matcher("replace_status", matcher)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_response_replace_handler(&element.handler)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_response_replace_handler(inner)?;
+                }
+            }
+            Ok(())
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => validate_response_replace_handler(fallback),
+        _ => Ok(()),
+    }
+}
+
+fn validate_replace_pattern(directive: &str, search: &str, is_regex: bool) -> CompileResult<()> {
+    if search.is_empty() {
+        return Err(CompileError::InvalidRoute {
+            message: format!("`{directive}` search pattern must not be empty"),
+        });
+    }
+    if is_regex {
+        regex::bytes::Regex::new(search).map_err(|error| CompileError::InvalidRoute {
+            message: format!("invalid `{directive}` regex `{search}`: {error}"),
+        })?;
+    } else if search.len() > pingclair_core::config::MAX_LITERAL_SEARCH_BYTES {
+        return Err(CompileError::InvalidRoute {
+            message: format!(
+                "`{directive}` literal search pattern of {} bytes exceeds safety ceiling of {} bytes",
+                search.len(),
+                pingclair_core::config::MAX_LITERAL_SEARCH_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_inline_response_matcher(
+    directive: &str,
+    matcher: &pingclair_core::config::ResponseMatcher,
+) -> CompileResult<()> {
+    for &code in &matcher.status_codes {
+        if !(1..=5).contains(&code) && !(100..=599).contains(&code) {
+            return Err(CompileError::InvalidRoute {
+                message: format!("`{directive}` response matcher has invalid status code {code}"),
+            });
+        }
+    }
+    for name in matcher.headers.keys() {
+        if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(CompileError::InvalidRoute {
+                message: format!("`{directive}` response matcher has invalid header name `{name}`"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 📝 Validates every `format transform` template across channels, sites, and L4 listeners.
@@ -4577,6 +4698,12 @@ fn compile_handler(
         Handler::Jwt(config) => Ok(HandlerConfig::Jwt(Box::new(config.clone()))),
 
         Handler::Trace(config) => Ok(HandlerConfig::Trace(config.clone())),
+
+        Handler::ResponseReplace(config) => Ok(HandlerConfig::ResponseReplace(config.clone())),
+
+        Handler::ResponseStatusReplace(config) => {
+            Ok(HandlerConfig::ResponseStatusReplace(config.clone()))
+        }
 
         Handler::RateLimit(config) => Ok(HandlerConfig::RateLimit {
             requests: config.requests,

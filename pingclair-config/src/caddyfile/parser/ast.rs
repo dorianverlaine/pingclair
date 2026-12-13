@@ -793,6 +793,12 @@ pub enum Handler {
     /// 🔬 Matcher-scoped request/response inspector (`trace`).
     Trace(pingclair_core::config::TraceConfig),
 
+    /// 🌊 Streaming literal or regex text replacement on response bodies (`replace`, #360).
+    ResponseReplace(pingclair_core::config::ResponseReplaceConfig),
+
+    /// 🔢 Body-matched status code replacement (`replace_status`, #360).
+    ResponseStatusReplace(pingclair_core::config::ResponseStatusReplaceConfig),
+
     /// 🚦 Exact local rate-limit policy.
     RateLimit(RateLimitConfig),
 

@@ -53,6 +53,7 @@ mod options;
 mod order;
 mod ranges;
 pub mod registry;
+mod replace;
 pub mod report;
 mod retry_expr;
 mod reverse_proxy;

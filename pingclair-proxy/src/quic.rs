@@ -3067,6 +3067,7 @@ async fn h3_raise_status(
     request_vars: &mut crate::http_policy::RequestVars,
     response_handlers: &mut Option<Vec<pingclair_core::config::ResponseHandlerConfig>>,
 ) -> Result<H3Plan, HandlerError> {
+    request_vars.clear_response_replacements();
     let raised = HandlerConfig::Error {
         status,
         message: None,
@@ -3736,6 +3737,18 @@ async fn plan_h3_handler_with_connector(
             request_vars.arm_trace(trace);
             Ok(H3Plan::Continue)
         }
+        HandlerConfig::ResponseReplace(config) => {
+            if let Some(plan) = state.response_replace_plan_for(config) {
+                request_vars.arm_response_replace(Arc::clone(plan));
+            }
+            Ok(H3Plan::Continue)
+        }
+        HandlerConfig::ResponseStatusReplace(config) => {
+            if let Some(plan) = state.status_replace_plan_for(config) {
+                request_vars.arm_status_replace(Arc::clone(plan));
+            }
+            Ok(H3Plan::Continue)
+        }
         HandlerConfig::AccessControl(_) | HandlerConfig::RateLimit { .. } => {
             // 🛡️🚦 Hoisted into `ProxyState` and enforced in `handle_request_inner`
             // via `allows_access` / `charge_rate_limits` before handler dispatch,
@@ -3804,6 +3817,7 @@ async fn plan_h3_handler_with_connector(
             // 🚫 Inside an error route a second raise responds directly —
             // routing it again is the infinite recursion this guard stops.
             if error_scope.is_none() {
+                request_vars.clear_response_replacements();
                 for (index, route) in state.config.error_routes.iter().enumerate() {
                     if !route.matches(*status) {
                         continue;
@@ -5096,10 +5110,16 @@ async fn handle_request_inner(
                         None => pingclair_static::FileRequest::new(&header.method, &header.headers),
                     }
                     .with_response_policy(&encode_policy);
-                    let accept_encoding = header
-                        .headers
-                        .get("accept-encoding")
-                        .and_then(|v| v.to_str().ok());
+                    let bypass_static_encoding = !request_vars.response_replaces().is_empty()
+                        || !request_vars.status_replaces().is_empty();
+                    let accept_encoding = if bypass_static_encoding {
+                        None
+                    } else {
+                        header
+                            .headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                    };
 
                     let effective_path = effective_uri.split('?').next().unwrap_or("/");
                     // 🔁 `req.path` is what the client asked for, before any rewrite:
@@ -5733,21 +5753,129 @@ async fn stream_h3_subrequest_response(
         ));
     }
     apply_h3_response_policy(&mut headers, response_policy, request_id, Some(state));
+    let subreq_has_body = request_header.method != http::Method::HEAD
+        && ResponseContent::for_status(status).has_body();
+    let header_view = if !request_vars.status_replaces().is_empty()
+        || !request_vars.response_replaces().is_empty()
+    {
+        Some(h3_headers_to_map(&headers))
+    } else {
+        None
+    };
+    let mut status_matcher = match header_view.as_ref() {
+        Some(view) => {
+            match build_h3_status_matcher(&request_header.method, status, view, request_vars) {
+                Ok(matcher) => matcher,
+                Err(err) => {
+                    response.session.shutdown().await;
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
+    let mut prefetched_chunks: Vec<Bytes> = Vec::new();
+    let mut subreq_eof = false;
+    let mut clean = true;
+    if subreq_has_body && let Some(matcher) = status_matcher.as_mut() {
+        loop {
+            match response.session.read_response_body().await {
+                Ok(Some(chunk)) => match matcher.offer(chunk, false) {
+                    crate::response_replace::StatusMatchVerdict::Pending => continue,
+                    crate::response_replace::StatusMatchVerdict::Decided {
+                        status_override,
+                        buffered,
+                    } => {
+                        if let Some(code) = status_override {
+                            status = code;
+                            set_h3_status(&mut headers, code);
+                        }
+                        prefetched_chunks = buffered;
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    subreq_eof = true;
+                    if let crate::response_replace::StatusMatchVerdict::Decided {
+                        status_override,
+                        buffered,
+                    } = matcher.offer(Bytes::new(), true)
+                    {
+                        if let Some(code) = status_override {
+                            status = code;
+                            set_h3_status(&mut headers, code);
+                        }
+                        prefetched_chunks = buffered;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "🔌 H3 subrequest response stream failed while scanning replace_status");
+                    clean = false;
+                    break;
+                }
+            }
+        }
+    }
+    let effective_has_body = request_header.method != http::Method::HEAD
+        && ResponseContent::for_status(status).has_body();
+    let mut rewriter = match header_view.as_ref() {
+        Some(view) => {
+            match build_h3_rewriter(
+                &request_header.method,
+                status,
+                view,
+                effective_has_body,
+                request_vars,
+            ) {
+                Ok(rewriter) => rewriter,
+                Err(err) => {
+                    response.session.shutdown().await;
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
+    let rewrote = rewriter.is_some();
+    if let Some(active) = rewriter.as_ref() {
+        crate::response_encoding::prepare_rewritten_h3_headers(
+            &mut headers,
+            active.is_length_preserving(),
+        );
+    }
     send_headers(resp_tx, stream_id, headers, false).await;
 
-    let mut clean = true;
-    loop {
-        match response.session.read_response_body().await {
-            Ok(Some(bytes)) => {
-                pace_h3_body(download_pacer, request_deadline, bytes.len()).await?;
-                send_body(resp_tx, stream_id, bytes, false).await;
+    if effective_has_body {
+        for chunk in prefetched_chunks {
+            if let Some(out) = transform_h3_chunk(&mut rewriter, &mut None, Some(chunk), false)? {
+                pace_h3_body(download_pacer, request_deadline, out.len()).await?;
+                send_body(resp_tx, stream_id, out, false).await;
             }
-            Ok(None) => break,
-            Err(error) => {
-                tracing::debug!(%error, "🔌 H3 subrequest response stream failed");
-                clean = false;
-                break;
+        }
+        if clean && !subreq_eof {
+            loop {
+                match response.session.read_response_body().await {
+                    Ok(Some(bytes)) => {
+                        if let Some(out) =
+                            transform_h3_chunk(&mut rewriter, &mut None, Some(bytes), false)?
+                        {
+                            pace_h3_body(download_pacer, request_deadline, out.len()).await?;
+                            send_body(resp_tx, stream_id, out, false).await;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, "🔌 H3 subrequest response stream failed");
+                        clean = false;
+                        break;
+                    }
+                }
             }
+        }
+        if clean && let Some(tail) = transform_h3_chunk(&mut rewriter, &mut None, None, true)? {
+            pace_h3_body(download_pacer, request_deadline, tail.len()).await?;
+            send_body(resp_tx, stream_id, tail, false).await;
         }
     }
 
@@ -5758,7 +5886,7 @@ async fn stream_h3_subrequest_response(
                 let mut converted = Vec::with_capacity(values.len());
                 for (name, value) in &values {
                     let lower = name.as_str();
-                    if !matches!(
+                    if matches!(
                         lower,
                         "connection"
                             | "proxy-connection"
@@ -5767,9 +5895,15 @@ async fn stream_h3_subrequest_response(
                             | "te"
                             | "trailer"
                             | "upgrade"
-                    ) {
-                        converted.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
+                    ) || (rewrote
+                        && matches!(
+                            lower,
+                            "content-digest" | "repr-digest" | "digest" | "content-md5"
+                        ))
+                    {
+                        continue;
                     }
+                    converted.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
                 }
                 trailers = Some(converted);
             }
@@ -6299,7 +6433,6 @@ async fn fastcgi_upstream(
         request_id,
         Some(state),
     );
-    send_headers(resp_tx, stream_id, h3_headers, false).await;
 
     let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
     // 🧱 `response_buffers` holds records until the responder finishes or the
@@ -6307,33 +6440,164 @@ async fn fastcgi_upstream(
     let mut response_buffer = buffering
         .response
         .map(crate::body_buffer::BufferedBody::new);
-    let completion = loop {
-        match exchange.read_body_chunk().await {
-            Ok(Some(bytes)) => {
-                let bytes = match response_buffer.as_mut() {
-                    Some(buffer) => match buffer.offer_reporting(bytes, "response") {
-                        Some(released) => released,
-                        None => continue,
-                    },
-                    None => bytes,
-                };
-                pace_h3_body(&mut download_pacer, request_deadline, bytes.len()).await?;
-                send_body(resp_tx, stream_id, bytes, false).await;
-            }
-            Ok(None) => {
-                // 📤 End of stream releases whatever is still held.
-                if let Some(held) = response_buffer.as_mut().and_then(|buffer| buffer.finish()) {
-                    pace_h3_body(&mut download_pacer, request_deadline, held.len()).await?;
-                    send_body(resp_tx, stream_id, held, false).await;
+    let fcgi_has_body = request_header.method != http::Method::HEAD
+        && ResponseContent::for_status(status).has_body();
+    let header_view = if !request_vars.status_replaces().is_empty()
+        || !request_vars.response_replaces().is_empty()
+    {
+        Some(h3_headers_to_map(&h3_headers))
+    } else {
+        None
+    };
+    let mut status_matcher = match header_view.as_ref() {
+        Some(view) => {
+            match build_h3_status_matcher(&request_header.method, status, view, request_vars) {
+                Ok(matcher) => matcher,
+                Err(err) => {
+                    exchange.abort().await;
+                    return Err(err);
                 }
-                break H3BodyCompletion::Complete;
             }
-            Err(error) => {
-                tracing::warn!(%error, "🧵 H3 FastCGI response stream failed");
-                break H3BodyCompletion::Truncated;
+        }
+        None => None,
+    };
+    let mut prefetched_chunks: Vec<Bytes> = Vec::new();
+    let mut fastcgi_eof = false;
+    let mut pre_failed = false;
+    if fcgi_has_body && let Some(matcher) = status_matcher.as_mut() {
+        loop {
+            match exchange.read_body_chunk().await {
+                Ok(Some(bytes)) => {
+                    let chunk = match response_buffer.as_mut() {
+                        Some(buffer) => match buffer.offer_reporting(bytes, "response") {
+                            Some(released) => released,
+                            None => continue,
+                        },
+                        None => bytes,
+                    };
+                    match matcher.offer(chunk, false) {
+                        crate::response_replace::StatusMatchVerdict::Pending => continue,
+                        crate::response_replace::StatusMatchVerdict::Decided {
+                            status_override,
+                            buffered,
+                        } => {
+                            if let Some(code) = status_override {
+                                status = code;
+                                set_h3_status(&mut h3_headers, code);
+                            }
+                            prefetched_chunks = buffered;
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    fastcgi_eof = true;
+                    let held = response_buffer
+                        .as_mut()
+                        .and_then(|buffer| buffer.finish())
+                        .unwrap_or_default();
+                    if let crate::response_replace::StatusMatchVerdict::Decided {
+                        status_override,
+                        buffered,
+                    } = matcher.offer(held, true)
+                    {
+                        if let Some(code) = status_override {
+                            status = code;
+                            set_h3_status(&mut h3_headers, code);
+                        }
+                        prefetched_chunks = buffered;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "🧵 H3 FastCGI response stream failed while scanning replace_status");
+                    pre_failed = true;
+                    break;
+                }
+            }
+        }
+    }
+    let effective_has_body = request_header.method != http::Method::HEAD
+        && ResponseContent::for_status(status).has_body();
+    let mut rewriter = match header_view.as_ref() {
+        Some(view) => {
+            match build_h3_rewriter(
+                &request_header.method,
+                status,
+                view,
+                effective_has_body,
+                request_vars,
+            ) {
+                Ok(rewriter) => rewriter,
+                Err(err) => {
+                    exchange.abort().await;
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(active) = rewriter.as_ref() {
+        crate::response_encoding::prepare_rewritten_h3_headers(
+            &mut h3_headers,
+            active.is_length_preserving(),
+        );
+    }
+    send_headers(resp_tx, stream_id, h3_headers, false).await;
+
+    for chunk in prefetched_chunks {
+        if let Some(out) = transform_h3_chunk(&mut rewriter, &mut None, Some(chunk), false)? {
+            pace_h3_body(&mut download_pacer, request_deadline, out.len()).await?;
+            send_body(resp_tx, stream_id, out, false).await;
+        }
+    }
+    let mut completion = if pre_failed {
+        H3BodyCompletion::Truncated
+    } else if fastcgi_eof {
+        H3BodyCompletion::Complete
+    } else {
+        loop {
+            match exchange.read_body_chunk().await {
+                Ok(Some(bytes)) => {
+                    let bytes = match response_buffer.as_mut() {
+                        Some(buffer) => match buffer.offer_reporting(bytes, "response") {
+                            Some(released) => released,
+                            None => continue,
+                        },
+                        None => bytes,
+                    };
+                    if let Some(out) =
+                        transform_h3_chunk(&mut rewriter, &mut None, Some(bytes), false)?
+                    {
+                        pace_h3_body(&mut download_pacer, request_deadline, out.len()).await?;
+                        send_body(resp_tx, stream_id, out, false).await;
+                    }
+                }
+                Ok(None) => {
+                    // 📤 End of stream releases whatever is still held.
+                    if let Some(held) = response_buffer.as_mut().and_then(|buffer| buffer.finish())
+                        && let Some(out) =
+                            transform_h3_chunk(&mut rewriter, &mut None, Some(held), false)?
+                    {
+                        pace_h3_body(&mut download_pacer, request_deadline, out.len()).await?;
+                        send_body(resp_tx, stream_id, out, false).await;
+                    }
+                    break H3BodyCompletion::Complete;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "🧵 H3 FastCGI response stream failed");
+                    break H3BodyCompletion::Truncated;
+                }
             }
         }
     };
+    if matches!(completion, H3BodyCompletion::Complete)
+        && let Some(tail) = transform_h3_chunk(&mut rewriter, &mut None, None, true)?
+    {
+        pace_h3_body(&mut download_pacer, request_deadline, tail.len()).await?;
+        send_body(resp_tx, stream_id, tail, false).await;
+    }
+    let _ = &mut completion;
     finish_h3_response(resp_tx, stream_id, completion, None).await;
     let stderr = exchange.take_stderr();
     if !stderr.is_empty() {
@@ -7399,11 +7663,143 @@ async fn reverse_proxy_upstream(
         ));
     }
     apply_h3_response_policy(&mut hdrs, &effective_policy, request_id, Some(state));
+    // 🌊 Run `replace_status` prefix scan and `replace` eligibility before header encoding (#360).
+    let bodiless = client_header.method == http::Method::HEAD;
+    let mut response_buffer = state
+        .proxy_buffering_at(proxy_index)
+        .unwrap_or_default()
+        .response
+        .map(crate::body_buffer::BufferedBody::new);
+    let header_view = if !request_vars.status_replaces().is_empty()
+        || !request_vars.response_replaces().is_empty()
+    {
+        Some(h3_headers_to_map(&hdrs))
+    } else {
+        None
+    };
+    let mut current_status = response_status(&hdrs);
+    let mut prefetched_chunks: Vec<Bytes> = Vec::new();
+    let mut upstream_eof = false;
+    let mut pre_clean = true;
+    if intercept_file.is_none()
+        && intercept_replacement.is_none()
+        && !bodiless
+        && ResponseContent::for_status(current_status).has_body()
+        && let Some(view) = header_view.as_ref()
+    {
+        let mut status_matcher = match build_h3_status_matcher(
+            &client_header.method,
+            current_status,
+            view,
+            request_vars,
+        ) {
+            Ok(matcher) => matcher,
+            Err(err) => {
+                session.shutdown().await;
+                return Err(err);
+            }
+        };
+        if let Some(matcher) = status_matcher.as_mut() {
+            loop {
+                match session.read_response_body().await {
+                    Ok(Some(bytes)) => {
+                        let outgoing = match response_buffer.as_mut() {
+                            Some(buffer) => {
+                                let was_streaming = buffer.overflowed();
+                                let released = buffer.offer(bytes);
+                                if !was_streaming && buffer.overflowed() {
+                                    crate::body_buffer::report_overflow("response", buffer.limit());
+                                }
+                                released
+                            }
+                            None => Some(bytes),
+                        };
+                        let Some(chunk) = outgoing else { continue };
+                        match matcher.offer(chunk, false) {
+                            crate::response_replace::StatusMatchVerdict::Pending => continue,
+                            crate::response_replace::StatusMatchVerdict::Decided {
+                                status_override,
+                                buffered,
+                            } => {
+                                if let Some(code) = status_override {
+                                    current_status = code;
+                                    set_h3_status(&mut hdrs, code);
+                                    if !ResponseContent::for_status(code).has_body() {
+                                        upstream_eof = true;
+                                    }
+                                }
+                                prefetched_chunks = buffered;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        upstream_eof = true;
+                        let held = response_buffer
+                            .as_mut()
+                            .and_then(|buffer| buffer.finish())
+                            .unwrap_or_default();
+                        if let crate::response_replace::StatusMatchVerdict::Decided {
+                            status_override,
+                            buffered,
+                        } = matcher.offer(held, true)
+                        {
+                            if let Some(code) = status_override {
+                                current_status = code;
+                                set_h3_status(&mut hdrs, code);
+                                if !ResponseContent::for_status(code).has_body() {
+                                    upstream_eof = true;
+                                }
+                            }
+                            prefetched_chunks = buffered;
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            "❌ H3 upstream read body failed while scanning replace_status: {error}"
+                        );
+                        pre_clean = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let has_rewritable_body = intercept_file.is_none()
+        && intercept_replacement.is_none()
+        && !bodiless
+        && ResponseContent::for_status(current_status).has_body();
+    let mut rewriter = match header_view.as_ref() {
+        Some(view) => {
+            match build_h3_rewriter(
+                &client_header.method,
+                current_status,
+                view,
+                has_rewritable_body,
+                request_vars,
+            ) {
+                Ok(rewriter) => rewriter,
+                Err(err) => {
+                    session.shutdown().await;
+                    return Err(err);
+                }
+            }
+        }
+        None => None,
+    };
+    let rewrote = rewriter.is_some();
+    if let Some(active) = rewriter.as_ref() {
+        crate::response_encoding::prepare_rewritten_h3_headers(
+            &mut hdrs,
+            active.is_length_preserving(),
+        );
+    }
+
     // 🗜️ Final headers decide encoding, so outer policy cannot restore a strong validator.
     // 🤐 A `HEAD` describes the response its `GET` would receive and has no
     // body: the same decision runs, and the encoder it builds is dropped
     // instead of installed (#264).
-    let bodiless = client_header.method == http::Method::HEAD;
     let encode_decision =
         if pingclair_core::encoding::request_allows_encoding(&client_header.headers)
             && intercept_file.is_none()
@@ -7477,23 +7873,86 @@ async fn reverse_proxy_upstream(
     }
 
     // 🌊 Streams the upstream response without committing the final H3 frame early.
-    let mut clean = true;
+    let mut clean = pre_clean;
     let mut replacement_sent = false;
-    // 🧱 `response_buffers`, the same state machine the Pingora path uses.
-    let mut response_buffer = state
-        .proxy_buffering_at(proxy_index)
-        .unwrap_or_default()
-        .response
-        .map(crate::body_buffer::BufferedBody::new);
-    loop {
-        match session.read_response_body().await {
+    for chunk in prefetched_chunks {
+        match transform_h3_chunk(&mut rewriter, &mut encoder, Some(chunk), false) {
             Ok(Some(bytes)) => {
-                if let Some(replacement) = &intercept_replacement {
-                    // 🧭 The static replacement is emitted once; upstream
-                    // chunks are drained and discarded so memory stays
-                    // bounded by the replacement, not the upstream body.
-                    if !replacement_sent {
-                        replacement_sent = true;
+                pace_h3_body(&mut download_pacer, request_deadline, bytes.len()).await?;
+                send_body(resp_tx, stream_id, bytes, false).await;
+            }
+            Ok(None) => {}
+            Err((_, msg)) => {
+                tracing::warn!("🚫 {msg}");
+                clean = false;
+                break;
+            }
+        }
+    }
+    if clean && !upstream_eof {
+        loop {
+            match session.read_response_body().await {
+                Ok(Some(bytes)) => {
+                    if let Some(replacement) = &intercept_replacement {
+                        // 🧭 The static replacement is emitted once; upstream
+                        // chunks are drained and discarded so memory stays
+                        // bounded by the replacement, not the upstream body.
+                        if !replacement_sent {
+                            replacement_sent = true;
+                            send_body(
+                                resp_tx,
+                                stream_id,
+                                Bytes::from(replacement.body.clone()),
+                                false,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    let outgoing = match response_buffer.as_mut() {
+                        Some(buffer) => {
+                            let was_streaming = buffer.overflowed();
+                            let released = buffer.offer(bytes);
+                            if !was_streaming && buffer.overflowed() {
+                                crate::body_buffer::report_overflow("response", buffer.limit());
+                            }
+                            released
+                        }
+                        None => Some(bytes),
+                    };
+                    let Some(bytes) = outgoing else { continue };
+                    let bytes =
+                        match transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), false) {
+                            Ok(Some(out)) => out,
+                            Ok(None) => continue,
+                            Err((_, msg)) => {
+                                tracing::warn!("🚫 {msg}");
+                                clean = false;
+                                break;
+                            }
+                        };
+
+                    if let Some(delay) = download_pacer
+                        .as_mut()
+                        .and_then(|pacer| pacer.delay_for(bytes.len()))
+                    {
+                        if request_deadline
+                            .is_some_and(|deadline| Instant::now() + delay >= deadline)
+                        {
+                            tracing::warn!(
+                                "⏱️ H3 whole-request timeout reached during response body"
+                            );
+                            clean = false;
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                    send_body(resp_tx, stream_id, bytes, false).await;
+                }
+                Ok(None) => {
+                    if let Some(replacement) = &intercept_replacement
+                        && !replacement_sent
+                    {
                         send_body(
                             resp_tx,
                             stream_id,
@@ -7502,60 +7961,13 @@ async fn reverse_proxy_upstream(
                         )
                         .await;
                     }
-                    continue;
+                    break;
                 }
-                let outgoing = match response_buffer.as_mut() {
-                    Some(buffer) => {
-                        let was_streaming = buffer.overflowed();
-                        let released = buffer.offer(bytes);
-                        if !was_streaming && buffer.overflowed() {
-                            crate::body_buffer::report_overflow("response", buffer.limit());
-                        }
-                        released
-                    }
-                    None => Some(bytes),
-                };
-                let Some(bytes) = outgoing else { continue };
-                let mut encoded = Some(bytes);
-                if let Err(error) = crate::encoding::stream_chunk(&mut encoder, &mut encoded, false)
-                {
-                    tracing::warn!("🚫 H3 compression failed: {error}");
+                Err(e) => {
+                    tracing::error!("❌ H3 upstream read body failed: {}", e);
                     clean = false;
                     break;
                 }
-                let bytes = encoded.unwrap_or_default();
-
-                if let Some(delay) = download_pacer
-                    .as_mut()
-                    .and_then(|pacer| pacer.delay_for(bytes.len()))
-                {
-                    if request_deadline.is_some_and(|deadline| Instant::now() + delay >= deadline) {
-                        tracing::warn!("⏱️ H3 whole-request timeout reached during response body");
-                        clean = false;
-                        break;
-                    }
-                    tokio::time::sleep(delay).await;
-                }
-                send_body(resp_tx, stream_id, bytes, false).await;
-            }
-            Ok(None) => {
-                if let Some(replacement) = &intercept_replacement
-                    && !replacement_sent
-                {
-                    send_body(
-                        resp_tx,
-                        stream_id,
-                        Bytes::from(replacement.body.clone()),
-                        false,
-                    )
-                    .await;
-                }
-                break;
-            }
-            Err(e) => {
-                tracing::error!("❌ H3 upstream read body failed: {}", e);
-                clean = false;
-                break;
             }
         }
     }
@@ -7565,39 +7977,44 @@ async fn reverse_proxy_upstream(
     // client a body that is short but framed as complete — a worse failure
     // than the truncation the error path already reports.
     if let Some(bytes) = response_buffer.as_mut().and_then(|buffer| buffer.finish()) {
-        let mut encoded = Some(bytes);
-        if let Err(error) = crate::encoding::stream_chunk(&mut encoder, &mut encoded, false) {
-            tracing::warn!("🚫 H3 buffered compression failed: {error}");
-            clean = false;
-        }
-        let bytes = encoded.unwrap_or_default();
-        let delay = download_pacer
-            .as_mut()
-            .and_then(|pacer| pacer.delay_for(bytes.len()));
-        match delay {
-            Some(delay)
-                if request_deadline.is_some_and(|deadline| Instant::now() + delay >= deadline) =>
-            {
-                tracing::warn!(
-                    "⏱️ H3 whole-request timeout reached before the buffered response could be sent"
-                );
+        match transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), false) {
+            Ok(Some(bytes)) => {
+                let delay = download_pacer
+                    .as_mut()
+                    .and_then(|pacer| pacer.delay_for(bytes.len()));
+                match delay {
+                    Some(delay)
+                        if request_deadline
+                            .is_some_and(|deadline| Instant::now() + delay >= deadline) =>
+                    {
+                        tracing::warn!(
+                            "⏱️ H3 whole-request timeout reached before the buffered response could be sent"
+                        );
+                        clean = false;
+                    }
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        send_body(resp_tx, stream_id, bytes, false).await;
+                    }
+                    None => send_body(resp_tx, stream_id, bytes, false).await,
+                }
+            }
+            Ok(None) => {}
+            Err((_, msg)) => {
+                tracing::warn!("🚫 H3 buffered compression/rewrite failed: {msg}");
                 clean = false;
             }
-            Some(delay) => {
-                tokio::time::sleep(delay).await;
-                send_body(resp_tx, stream_id, bytes, false).await;
-            }
-            None => send_body(resp_tx, stream_id, bytes, false).await,
         }
     }
 
-    if clean && encoder.is_some() {
-        let mut tail = None;
-        if let Err(error) = crate::encoding::stream_chunk(&mut encoder, &mut tail, true) {
-            tracing::warn!("🚫 H3 compression trailer failed: {error}");
-            clean = false;
-        } else if let Some(tail) = tail {
-            send_body(resp_tx, stream_id, tail, false).await;
+    if clean && (rewriter.is_some() || encoder.is_some()) {
+        match transform_h3_chunk(&mut rewriter, &mut encoder, None, true) {
+            Ok(Some(tail)) => send_body(resp_tx, stream_id, tail, false).await,
+            Ok(None) => {}
+            Err((_, msg)) => {
+                tracing::warn!("🚫 H3 compression/rewrite trailer failed: {msg}");
+                clean = false;
+            }
         }
     }
 
@@ -7619,7 +8036,7 @@ async fn reverse_proxy_upstream(
                             | "te"
                             | "trailer"
                             | "upgrade"
-                    ) || (reencoded
+                    ) || ((reencoded || rewrote)
                         && matches!(
                             lower,
                             "content-digest" | "repr-digest" | "digest" | "content-md5"
@@ -7657,6 +8074,157 @@ async fn reverse_proxy_upstream(
 }
 
 // MARK: - Response channel helpers
+
+/// 🧭 Converts H3 response header slice into a `HeaderMap` for matcher/eligibility checks (#360).
+fn h3_headers_to_map(headers: &[quiche::h3::Header]) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    for header in headers {
+        if header.name().starts_with(b":") {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(header.name()),
+            http::header::HeaderValue::from_bytes(header.value()),
+        ) {
+            map.append(name, value);
+        }
+    }
+    map
+}
+
+/// 🔢 Rewrites the `:status` pseudo-header in an H3 header list and clears length
+/// fields if the target status is bodiless (#360).
+fn set_h3_status(headers: &mut Vec<quiche::h3::Header>, status: u16) {
+    let code_str = status.to_string();
+    let mut replaced = false;
+    for header in headers.iter_mut() {
+        if header.name() == b":status" {
+            *header = quiche::h3::Header::new(b":status", code_str.as_bytes());
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        headers.insert(0, quiche::h3::Header::new(b":status", code_str.as_bytes()));
+    }
+    if !ResponseContent::for_status(status).allows_content_length() {
+        headers.retain(|h| !h.name().eq_ignore_ascii_case(b"content-length"));
+    }
+}
+
+/// 🔢 Builds an H3 [`StatusBodyMatcher`] when `replace_status` applies, or rejects compressed origins (#360).
+fn build_h3_status_matcher(
+    method: &http::Method,
+    status: u16,
+    headers: &http::HeaderMap,
+    request_vars: &crate::http_policy::RequestVars,
+) -> Result<Option<crate::response_replace::StatusBodyMatcher>, HandlerError> {
+    let plans = request_vars.status_replaces();
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let mut eligible = Vec::new();
+    for plan in plans {
+        match crate::response_replace::evaluate_response_eligibility(
+            method,
+            status,
+            headers,
+            plan.matcher.as_ref(),
+            plan.on_compressed,
+            true,
+        ) {
+            crate::response_replace::ReplaceEligibility::Eligible => {
+                eligible.push(Arc::clone(plan));
+            }
+            crate::response_replace::ReplaceEligibility::Skip => {}
+            crate::response_replace::ReplaceEligibility::RefuseCompressed => {
+                return Err((502, "Bad Gateway"));
+            }
+        }
+    }
+    Ok(crate::response_replace::StatusBodyMatcher::new(&eligible))
+}
+
+/// 🌊 Builds an H3 [`ResponseBodyRewriter`] when `replace` applies, or rejects compressed origins (#360).
+fn build_h3_rewriter(
+    method: &http::Method,
+    status: u16,
+    headers: &http::HeaderMap,
+    has_body: bool,
+    request_vars: &crate::http_policy::RequestVars,
+) -> Result<Option<crate::response_replace::ResponseBodyRewriter>, HandlerError> {
+    let plans = request_vars.response_replaces();
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let mut eligible = Vec::new();
+    for plan in plans {
+        match crate::response_replace::evaluate_response_eligibility(
+            method,
+            status,
+            headers,
+            plan.matcher.as_ref(),
+            plan.on_compressed,
+            false,
+        ) {
+            crate::response_replace::ReplaceEligibility::Eligible => {
+                eligible.push(Arc::clone(plan));
+            }
+            crate::response_replace::ReplaceEligibility::Skip => {}
+            crate::response_replace::ReplaceEligibility::RefuseCompressed => {
+                return Err((502, "Bad Gateway"));
+            }
+        }
+    }
+    if !has_body || eligible.is_empty() {
+        return Ok(None);
+    }
+    let is_sse = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(crate::server::is_streaming_content_type);
+    Ok(crate::response_replace::ResponseBodyRewriter::new(
+        &eligible, is_sse,
+    ))
+}
+
+/// 🌊 Runs streaming body replacement ahead of H3 compression on one chunk or EOF (#360).
+fn transform_h3_chunk(
+    rewriter: &mut Option<crate::response_replace::ResponseBodyRewriter>,
+    encoder: &mut Option<crate::encoding::ResponseEncoder>,
+    bytes: Option<Bytes>,
+    end_of_stream: bool,
+) -> Result<Option<Bytes>, HandlerError> {
+    let mut staged = if end_of_stream {
+        if let Some(mut active) = rewriter.take() {
+            let out = active.feed(bytes.unwrap_or_default(), true);
+            (!out.is_empty()).then_some(out)
+        } else {
+            bytes
+        }
+    } else if let Some(active) = rewriter.as_mut() {
+        let Some(chunk) = bytes else {
+            return Ok(None);
+        };
+        if chunk.is_empty() {
+            return Ok(None);
+        }
+        let out = active.feed(chunk, false);
+        if out.is_empty() {
+            return Ok(None);
+        }
+        Some(out)
+    } else {
+        bytes
+    };
+
+    if encoder.is_none() && staged.is_none() && !end_of_stream {
+        return Ok(None);
+    }
+    crate::encoding::stream_chunk(encoder, &mut staged, end_of_stream)
+        .map_err(|_| (500, "H3 Compression Failed"))?;
+    Ok(staged.filter(|out| !out.is_empty()))
+}
 
 /// 🌊 A local HTTP/3 body that stays bounded while response policy runs.
 enum H3LocalBody {
@@ -7806,6 +8374,69 @@ async fn send_h3_local_response(
                 .map_err(|_| (500, "Invalid Response Content Length"))?,
         );
     }
+    let mut status_matcher =
+        build_h3_status_matcher(&request_header.method, status, &headers, request_vars)?;
+    let mut prefetched_file_chunks: Vec<Bytes> = Vec::new();
+    let mut file_eof = false;
+    if let Some(matcher) = status_matcher.as_mut() {
+        match &mut body {
+            H3LocalBody::Bytes(bytes) => {
+                if let crate::response_replace::StatusMatchVerdict::Decided {
+                    status_override: Some(code),
+                    ..
+                } = matcher.offer(bytes.clone(), true)
+                {
+                    status = code;
+                }
+            }
+            H3LocalBody::File(stream) => loop {
+                match stream
+                    .read_chunk()
+                    .map_err(|_| (500, "Response File Read Failed"))?
+                {
+                    Some(chunk) => {
+                        let last = stream.is_complete();
+                        match matcher.offer(Bytes::from(chunk), last) {
+                            crate::response_replace::StatusMatchVerdict::Pending => {
+                                if last {
+                                    file_eof = true;
+                                    break;
+                                }
+                            }
+                            crate::response_replace::StatusMatchVerdict::Decided {
+                                status_override,
+                                buffered,
+                            } => {
+                                if let Some(code) = status_override {
+                                    status = code;
+                                }
+                                prefetched_file_chunks = buffered;
+                                file_eof = last;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        file_eof = true;
+                        if let crate::response_replace::StatusMatchVerdict::Decided {
+                            status_override,
+                            buffered,
+                        } = matcher.offer(Bytes::new(), true)
+                        {
+                            if let Some(code) = status_override {
+                                status = code;
+                            }
+                            prefetched_file_chunks = buffered;
+                        }
+                        break;
+                    }
+                }
+            },
+        }
+    }
+    if !ResponseContent::for_status(status).allows_content_length() {
+        headers.remove("content-length");
+    }
     let mut h3_headers = vec![quiche::h3::Header::new(
         b":status",
         status.to_string().as_bytes(),
@@ -7821,33 +8452,101 @@ async fn send_h3_local_response(
         h3_headers.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
     }
     apply_h3_response_policy(&mut h3_headers, policy, request_id, Some(state));
-    send_headers(resp_tx, stream_id, h3_headers, content_length == 0).await;
+    let bodiless = request_header.method == http::Method::HEAD
+        || !ResponseContent::for_status(status).has_body()
+        || match &body {
+            H3LocalBody::Bytes(bytes) => bytes.is_empty(),
+            H3LocalBody::File(_) => false,
+        };
+    let mut rewriter = build_h3_rewriter(
+        &request_header.method,
+        status,
+        &h3_headers_to_map(&h3_headers),
+        !bodiless,
+        request_vars,
+    )?;
+    if let Some(active) = rewriter.as_ref() {
+        crate::response_encoding::prepare_rewritten_h3_headers(
+            &mut h3_headers,
+            active.is_length_preserving(),
+        );
+    }
+    let mut encoder = None;
+    if (!request_vars.response_replaces().is_empty() || !request_vars.status_replaces().is_empty())
+        && !bodiless
+        && pingclair_core::encoding::request_allows_encoding(&request_header.headers)
+        && let accepted = request_header
+            .headers
+            .get("accept-encoding")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+        && let Some(encoding) = crate::encoding::negotiate(accepted, &state.config.encodings)
+            .filter(|_| {
+                crate::response_encoding::eligible_h3(
+                    &state.config,
+                    &state.encode_policy,
+                    &h3_headers,
+                )
+            })
+        && let Ok(built) = crate::encoding::ResponseEncoder::at_gzip_level(
+            encoding,
+            state.config.encode.gzip_level,
+        )
+    {
+        crate::response_encoding::reencode_h3_headers(&mut h3_headers, built.token());
+        encoder = Some(built);
+    }
+    let header_ends_stream = bodiless
+        || (content_length == 0
+            && rewriter.is_none()
+            && encoder.is_none()
+            && matches!(&body, H3LocalBody::Bytes(_)));
+    send_headers(resp_tx, stream_id, h3_headers, header_ends_stream).await;
 
     // 🤐 The worker would discard these bytes for `HEAD` anyway; returning
     // here means a large file is never read just to be thrown away.
-    if request_header.method == http::Method::HEAD {
+    if request_header.method == http::Method::HEAD || header_ends_stream {
         return Ok(());
     }
 
     match body {
         H3LocalBody::Bytes(bytes) => {
-            if !bytes.is_empty() {
-                pace_h3_body(download_pacer, request_deadline, bytes.len()).await?;
-                send_body(resp_tx, stream_id, bytes, true).await;
+            if let Some(out) = transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), true)? {
+                pace_h3_body(download_pacer, request_deadline, out.len()).await?;
+                send_body(resp_tx, stream_id, out, true).await;
+            } else {
+                send_body(resp_tx, stream_id, Bytes::new(), true).await;
             }
         }
         H3LocalBody::File(mut stream) => {
-            let mut fin_sent = false;
-            while let Some(chunk) = stream
-                .read_chunk()
-                .map_err(|_| (500, "Response File Read Failed"))?
-            {
-                let last = stream.is_complete();
-                pace_h3_body(download_pacer, request_deadline, chunk.len()).await?;
-                send_body(resp_tx, stream_id, Bytes::from(chunk), last).await;
-                fin_sent = last;
+            for chunk in prefetched_file_chunks {
+                if let Some(out) =
+                    transform_h3_chunk(&mut rewriter, &mut encoder, Some(chunk), false)?
+                {
+                    pace_h3_body(download_pacer, request_deadline, out.len()).await?;
+                    send_body(resp_tx, stream_id, out, false).await;
+                }
             }
-            if !fin_sent && content_length > 0 {
+            if !file_eof {
+                while let Some(chunk) = stream
+                    .read_chunk()
+                    .map_err(|_| (500, "Response File Read Failed"))?
+                {
+                    if let Some(out) = transform_h3_chunk(
+                        &mut rewriter,
+                        &mut encoder,
+                        Some(Bytes::from(chunk)),
+                        false,
+                    )? {
+                        pace_h3_body(download_pacer, request_deadline, out.len()).await?;
+                        send_body(resp_tx, stream_id, out, false).await;
+                    }
+                }
+            }
+            if let Some(tail) = transform_h3_chunk(&mut rewriter, &mut encoder, None, true)? {
+                pace_h3_body(download_pacer, request_deadline, tail.len()).await?;
+                send_body(resp_tx, stream_id, tail, true).await;
+            } else {
                 send_body(resp_tx, stream_id, Bytes::new(), true).await;
             }
         }
