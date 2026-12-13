@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.3.0-alpha.5] - 2026-12-14
+
 ### 🌊 Streaming response-body replacement (`replace` and `replace_status`)
 
 Added native streaming response-body rewriting (`github.com/caddyserver/replace-response`) across HTTP/1.1, HTTP/2, and HTTP/3 (#360):
