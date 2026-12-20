@@ -87,6 +87,10 @@ mod http_proxy_protocol;
 #[path = "integration/response_replace.rs"]
 mod response_replace;
 
+// 📦 Legacy flat public ACME certificate migration to Caddy's three-file layout (#365).
+#[path = "integration/cert_store_migration.rs"]
+mod cert_store_migration;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

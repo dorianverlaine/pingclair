@@ -6,20 +6,24 @@
 //! 💾 Handles the persistent storage and lifecycle of TLS certificates.
 //! Supports disk-based persistence with an in-memory readout cache for high performance.
 //!
-//! **Two on-disk shapes, because two kinds of store use this.**
+//! **One on-disk shape matching Caddy / certmagic v0.25.6.**
 //!
-//! 🏠 A local authority's leaves follow Caddy:
-//! `certificates/local/<site>/<site>.{crt,key,json}`. The chain is a file that a
-//! `.crt` walker finds, the key is a file of its own, and the metadata is not
-//! secret — so a backup, an expiry report or an audit written against a Caddy
-//! tree reads this one the same way (#169, #173).
+//! 🏠 Local authority leaves live under
+//! `<store_root>/certificates/local/<site>/<site>.{crt,key,json}` with
+//! `"issuer_data": null`.
 //!
-//! 🧾 The public-ACME store still writes one `<site>.json` in the store root,
-//! holding the PEMs and the metadata together. That is a known divergence rather
-//! than an oversight: Caddy files an ACME certificate under
-//! `certificates/<issuer-directory>/…`, and which directory that is depends on
-//! which CA issued it — a naming question the `acme_ca` configuration item
-//! (#143) owns, not this change.
+//! 🌐 Public ACME leaves live under
+//! `<store_root>/certificates/<issuer_key>/<site>/<site>.{crt,key,json}` with
+//! `issuer_data` recording the ACME resource URL, issuing directory URL, and
+//! account URL. The chain lives in `.crt`, the private key lives in `.key`,
+//! and `.json` holds no secret material so backup, expiry, and audit tooling
+//! can inspect metadata without touching private keys.
+//!
+//! 📦 Legacy flat `<site_underscored>.json` bundles in `<store_root>` are
+//! migrated automatically on startup and renamed to `<name>.json.migrated`
+//! (see [`migration`]).
+
+mod migration;
 
 use crate::acme::Certificate;
 use std::collections::HashMap;
@@ -61,182 +65,238 @@ pub enum CertStoreError {
     },
 }
 
-// MARK: - On-disk shapes
+// MARK: - Caddy/certmagic naming rules
 
-/// 🗂️ How a store turns a certificate into files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    /// 🧾 One `<site>.json` in the store directory, holding chain, key and
-    /// metadata together. Used by the public-ACME store.
-    Flat,
-
-    /// 🏠 One directory per site, holding `<site>.crt`, `<site>.key` and
-    /// `<site>.json`. Used by the local authority.
-    SiteDirectories,
-}
-
-/// 🌐 The name Caddy files a site's directory and files under.
+/// 🌐 Sanitizes a single storage-key component using certmagic v0.25.6's
+/// `KeyBuilder.Safe` rule.
 ///
-/// 📌 `*.example.com` becomes `wildcard_.example.com`. That spelling is measured
-/// rather than guessed — `caddy` 2.11.4 files a site configured as
-/// `*.wildcard.test` under `certificates/local/wildcard_.wildcard.test/`, and
-/// Caddy's source spells the substitution `"wildcard_" + name[1:]`. Every other
-/// name is used verbatim.
-///
-/// 🎯 Using the name verbatim is the point. The rule this replaces replaced
-/// every `.` with `_`, which is not reversible: `example.com` and `example_com`
-/// produced the same filename, so two sites shared one certificate file with
-/// nothing to say which had won (E-5).
-fn site_directory_name(domain: &str) -> String {
-    match domain.strip_prefix('*') {
-        Some(rest) => format!("wildcard_{rest}"),
-        None => domain.to_string(),
-    }
-}
+/// The input is trimmed and lowercased, then processed in one left-to-right
+/// pass (`" "` -> `"_"`, `"+"` -> `"_plus_"`, `"*"` -> `"wildcard_"`,
+/// `":"` -> `"-"`, `".."` -> `""`), keeping only `[A-Za-z0-9_@.-]`. Keeping
+/// dots ensures `example.com` and `example_com` map to distinct directories.
+pub(crate) fn storage_safe_key(input: &str) -> String {
+    let lowered = input.trim().to_lowercase();
+    let bytes = lowered.as_bytes();
+    let mut output = String::with_capacity(lowered.len());
+    let mut index = 0;
 
-impl Layout {
-    /// 🏷️ The on-disk name a certificate's primary domain maps to.
-    fn key_for(self, primary_domain: &str) -> String {
-        match self {
-            Self::Flat => primary_domain.replace('.', "_"),
-            Self::SiteDirectories => site_directory_name(primary_domain),
+    while index < bytes.len() {
+        let rest = &lowered[index..];
+        if rest.starts_with("..") {
+            index += 2;
+        } else if rest.starts_with(' ') {
+            output.push('_');
+            index += 1;
+        } else if rest.starts_with('+') {
+            output.push_str("_plus_");
+            index += 1;
+        } else if rest.starts_with('*') {
+            output.push_str("wildcard_");
+            index += 1;
+        } else if rest.starts_with(':') {
+            output.push('-');
+            index += 1;
+        } else {
+            let ch = rest.chars().next().expect("index is on a UTF-8 boundary");
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@' | '.' | '-') {
+                output.push(ch);
+            }
+            index += ch.len_utf8();
         }
     }
+
+    output
 }
 
-// MARK: - Record formats
-
-/// 🧾 The single file a flat store writes for one certificate.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct FlatRecord {
-    cert_pem: String,
-    key_pem: String,
-    domains: Vec<String>,
-    expires_at: i64,
+/// 🛡️ Validates that a sanitized domain key cannot escape its parent directory.
+///
+/// Removing disallowed characters between dots (such as `".!."`) can produce a
+/// `".."` segment after the replacement pass, so the final key is checked
+/// before joining it onto a filesystem path.
+fn validated_safe_key(domain: &str) -> Result<String, CertStoreError> {
+    let key = storage_safe_key(domain);
+    if key.is_empty() || key == "." || key == ".." || key.contains("..") {
+        return Err(CertStoreError::Invalid(format!(
+            "domain {domain:?} produces unsafe storage key {key:?}"
+        )));
+    }
+    Ok(key)
 }
 
-/// 🏷️ What `certificates/local/<site>/<site>.json` holds.
+/// 🏛️ Computes certmagic v0.25.6's issuer directory segment from an ACME
+/// directory URL (`<host>-<path-with-hyphens>`, sanitized and lowercased),
+/// stripping any userinfo credentials and refusing empty or traversal keys.
+pub fn acme_issuer_key(directory_url: &str) -> Result<String, CertStoreError> {
+    let raw = match directory_url.parse::<hyper::Uri>() {
+        Ok(uri) => match uri.authority() {
+            Some(authority) => {
+                let authority_str = authority.as_str();
+                // 🔐 Never carry userinfo credentials into a directory name.
+                let host_port = authority_str
+                    .rsplit_once('@')
+                    .map_or(authority_str, |(_, host_port)| host_port);
+                let replaced_path = uri.path().replace(['/', '\\'], "-");
+                let trimmed_path = replaced_path.trim_matches('-');
+                if trimmed_path.is_empty() {
+                    host_port.to_string()
+                } else {
+                    format!("{host_port}-{trimmed_path}")
+                }
+            }
+            None => strip_raw_url_userinfo(directory_url),
+        },
+        Err(_) => strip_raw_url_userinfo(directory_url),
+    };
+    validated_safe_key(&raw)
+}
+
+/// 🔐 Strips scheme and any `userinfo@` prefix from unparseable URL strings so
+/// credentials never leak into fallback error messages or directory names.
+fn strip_raw_url_userinfo(raw: &str) -> String {
+    let without_scheme = raw
+        .split_once("://")
+        .map_or(raw, |(_, remainder)| remainder);
+    let (authority, path) = match without_scheme.find(['/', '\\']) {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, ""),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let replaced_path = path.replace(['/', '\\'], "-");
+    let trimmed_path = replaced_path.trim_matches('-');
+    if trimmed_path.is_empty() {
+        host_port.to_string()
+    } else {
+        format!("{host_port}-{trimmed_path}")
+    }
+}
+
+// MARK: - Record format
+
+/// 🏷️ What `<site>/<site>.json` holds.
 ///
 /// 🔐 Nothing secret. The chain lives in the sibling `.crt` and the key in the
-/// sibling `.key`, which is the whole purpose of the three-file shape: an
-/// operator can copy, diff or publish this file without handling the private
-/// key at the same time. So the private key is **not** serialized here — that
-/// was #173's open question, and the answer is Caddy's own: its metadata file
-/// carries the subject names and nothing else.
+/// sibling `.key`, so an operator or backup tool can inspect this file without
+/// handling the private key.
 ///
-/// 🌐 The field names are Caddy's, so a reader written for a Caddy tree finds
-/// what it expects. `issuer_data` records which ACME account issued a
-/// certificate; a local authority has no account, so it is always `null` —
-/// written rather than omitted because Caddy's file has the key and a reader
-/// that looks for it should find it.
+/// 🌐 Field names match Caddy 2.11.9 / certmagic v0.25.6. Local authority
+/// leaves serialize `"issuer_data": null` because they have no ACME account;
+/// public ACME leaves populate `url`, `ca`, and `account` (and `renewal_info`
+/// when present).
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SiteMetadata {
+pub(super) struct SiteMetadata {
     /// 🌐 Every name the chain covers; the first is the one the directory is
     /// named after.
-    sans: Vec<String>,
+    pub(super) sans: Vec<String>,
 
-    /// 🔗 Always `null` for a local authority, which has no ACME account.
+    /// 🔗 ACME provenance for public leaves, or `null` for a local authority.
     #[serde(default)]
-    issuer_data: Option<serde_json::Value>,
+    pub(super) issuer_data: Option<crate::acme::AcmeIssuerData>,
 }
 
 // MARK: - Certificate Store
 
 /// A thread-safe, persistent store for TLS certificates.
 pub struct CertStore {
-    /// Root directory for persistence.
+    /// Root directory for this store (`<store_root>` for public ACME stores,
+    /// where `acme/account.json` and `acme-challenges.json` also live;
+    /// `<store_root>/certificates/local` for local authority leaves).
     path: PathBuf,
 
-    /// 🗂️ Which files one certificate occupies here.
-    layout: Layout,
+    /// Directory containing `<safe_site>/<safe_site>.{crt,key,json}` children.
+    certificates_path: PathBuf,
+
+    /// Active ACME directory URL for public stores, or `None` for local stores.
+    issuer_directory_url: Option<String>,
 
     /// Write-through cache of loaded certificates.
     /// Key: Domain name (each SAN entry points to the cert).
     cache: Arc<RwLock<HashMap<String, Certificate>>>,
 
     /// 🔄 Fraction of a certificate's lifetime that must remain before it is
-    /// renewed. Lives on the store because the store is what decides which
-    /// certificates need attention.
+    /// renewed.
     renewal_window_ratio: f64,
 
     /// 🔄 Per-name renewal windows, each written for the site that asked for it.
     ///
-    /// The scalar above is what every name used before this map existed, and it
-    /// stays the answer for every name the map does not cover — a site that
-    /// sets a ratio gets its own policy rather than replacing anyone else's,
-    /// which is how Caddy models the same option.
-    ///
-    /// ⚡ Empty is the overwhelmingly common case, and it is checked first: the
-    /// lookup below runs on every handshake through `has_valid`, so with nothing
-    /// configured it must cost one comparison and no hashing.
+    /// ⚡ Empty is the overwhelmingly common case and is checked first before
+    /// hashing during handshakes.
     per_domain_renewal_window: HashMap<String, f64>,
 }
 
 impl CertStore {
-    /// Creates a new `CertStore` backed by the specified directory.
+    /// Creates a new public ACME `CertStore` backed by the specified store root.
     pub fn new(path: impl AsRef<Path>) -> Self {
-        Self::flat(path, crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO)
+        Self::with_issuer_directory(
+            path,
+            crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
+            crate::acme::directory::LETS_ENCRYPT_PRODUCTION,
+        )
     }
 
     /// 🔄 As [`Self::new`], with an explicit renewal window.
     pub fn with_renewal_window(path: impl AsRef<Path>, renewal_window_ratio: f64) -> Self {
-        Self::flat(path, renewal_window_ratio)
-    }
-
-    /// 🏠 A store that files each certificate the way Caddy files a local one.
-    ///
-    /// 📌 The renewal window is the default rather than a parameter because this
-    /// shape is only ever the local authority's, and a local authority issues
-    /// its own certificates with a lifetime it chooses — an operator's
-    /// `renewal_window_ratio` is about the public CA's certificates.
-    pub fn site_directories(path: impl AsRef<Path>) -> Self {
-        Self::with_layout(
+        Self::with_issuer_directory(
             path,
-            crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
-            Layout::SiteDirectories,
+            renewal_window_ratio,
+            crate::acme::directory::LETS_ENCRYPT_PRODUCTION,
         )
     }
 
-    /// 🧾 A store that writes one `<site>.json` per certificate.
-    fn flat(path: impl AsRef<Path>, renewal_window_ratio: f64) -> Self {
-        Self::with_layout(path, renewal_window_ratio, Layout::Flat)
+    /// 🏠 A store that files local authority leaves directly under `path` as
+    /// `<site>/<site>.{crt,key,json}` with `"issuer_data": null`.
+    pub fn site_directories(path: impl AsRef<Path>) -> Self {
+        let root = path.as_ref().to_path_buf();
+        Self {
+            certificates_path: root.clone(),
+            path: root,
+            issuer_directory_url: None,
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            renewal_window_ratio: crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
+            per_domain_renewal_window: HashMap::new(),
+        }
     }
 
-    fn with_layout(path: impl AsRef<Path>, renewal_window_ratio: f64, layout: Layout) -> Self {
+    /// 🌐 Constructs a public ACME store rooted at `path` whose leaves live
+    /// under `<path>/certificates/<acme_issuer_key(directory_url)>/`.
+    fn with_issuer_directory(
+        path: impl AsRef<Path>,
+        renewal_window_ratio: f64,
+        directory_url: &str,
+    ) -> Self {
+        let root = path.as_ref().to_path_buf();
+        let issuer_key = acme_issuer_key(directory_url)
+            .expect("ACME directory URL must produce a valid issuer storage key");
+        let certificates_path = root.join("certificates").join(issuer_key);
         Self {
-            path: path.as_ref().to_path_buf(),
-            layout,
+            path: root,
+            certificates_path,
+            issuer_directory_url: Some(directory_url.to_string()),
             cache: Arc::new(RwLock::new(HashMap::new())),
             renewal_window_ratio,
             per_domain_renewal_window: HashMap::new(),
         }
     }
 
-    /// 🔄 A store whose renewal windows are the ones this configuration asked
-    /// for: a default for every name, and one policy per site that named its
-    /// own.
+    /// 🔄 A store configured with the renewal windows and ACME directory URL
+    /// selected by `config`.
     pub fn from_auto_https(
         config: &crate::auto_https::AutoHttpsConfig,
         path: impl AsRef<Path>,
     ) -> Self {
-        let mut store = Self::with_renewal_window(path, config.renewal_window_ratio);
+        let mut store =
+            Self::with_issuer_directory(path, config.renewal_window_ratio, config.directory_url());
         store.per_domain_renewal_window = config.renewal_windows.clone();
         store
     }
 
-    /// 🔄 The renewal window this store applies by default, so callers that
-    /// hold a certificate can ask the same question the scan does rather than
-    /// inventing a second threshold.
+    /// 🔄 The renewal window this store applies by default.
     pub fn renewal_window_ratio(&self) -> f64 {
         self.renewal_window_ratio
     }
 
     /// 🔄 The renewal window that applies to one name.
-    ///
-    /// A site that wrote its own ratio gets it; anything else gets the default.
-    /// The wildcard rule is the one the handshake uses — `*.example.com` covers
-    /// `a.example.com` and nothing deeper — so a site and the certificate issued
-    /// for it agree about which policy is theirs.
     pub fn renewal_window_ratio_for(&self, domain: &str) -> f64 {
         self.window_covering(domain)
             .unwrap_or(self.renewal_window_ratio)
@@ -258,11 +318,6 @@ impl CertStore {
     }
 
     /// 🔄 The window that applies to one certificate.
-    ///
-    /// A certificate carries several names, and the policy that matters is the
-    /// one written for a name it actually serves — the first such name wins,
-    /// which puts the certificate's own primary subject ahead of a SAN that
-    /// merely happens to be listed first in the map.
     fn window_for_certificate(&self, certificate: &Certificate) -> f64 {
         if self.per_domain_renewal_window.is_empty() {
             return self.renewal_window_ratio;
@@ -274,7 +329,9 @@ impl CertStore {
             .unwrap_or(self.renewal_window_ratio)
     }
 
-    /// Returns the root directory backing this store.
+    /// Returns the root directory backing this store (preserved as
+    /// `<store_root>` for public stores so `account_store` keeps finding
+    /// `<store_root>/acme/account.json`).
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -288,31 +345,37 @@ impl CertStore {
             .join("certs")
     }
 
-    /// Initializes the store by creating directories and loading existing data.
+    /// Initializes the store by creating the root directory, migrating any
+    /// legacy flat public bundles, and hydrating the in-memory cache.
     pub async fn init(&self) -> Result<(), CertStoreError> {
         tracing::info!("📁 Initializing CertStore at {:?}", self.path);
 
-        // Ensure directory exists
+        // 📁 Ensure the store root exists without eagerly creating an empty
+        // issuer directory when no public certificates have been written.
         tokio::fs::create_dir_all(&self.path).await?;
 
-        // Hydrate cache
         self.load_all().await?;
 
-        tracing::info!("✅ CertStore ready");
+        tracing::info!("📁 CertStore ready");
         Ok(())
     }
 
-    /// Loads every certificate the store directory holds into memory.
+    /// Loads every three-file certificate and migrates legacy flat bundles.
     async fn load_all(&self) -> Result<(), CertStoreError> {
-        let loaded = match self.layout {
-            Layout::Flat => self.load_flat().await?,
-            Layout::SiteDirectories => self.load_site_directories().await?,
-        };
+        let mut loaded = load_site_directories(&self.certificates_path).await?;
+        if let Some(issuer_url) = &self.issuer_directory_url {
+            migration::migrate_flat_certificates(
+                &self.path,
+                &self.certificates_path,
+                issuer_url,
+                &mut loaded,
+            )
+            .await?;
+        }
 
         let count = loaded.len();
         let mut cache = self.cache.write().await;
         for certificate in loaded {
-            // Map all domains in the cert to this entry
             for domain in &certificate.domains {
                 cache.insert(domain.clone(), certificate.clone());
             }
@@ -324,110 +387,10 @@ impl CertStore {
         Ok(())
     }
 
-    /// 📄 Files in the store root that are not certificate bundles: the
-    /// persistent ACME challenge journal, and the document the Admin API
-    /// autosaves beside the certificates (`pingclair/src/run/admin.rs`).
-    /// Loading either as a certificate logs a misleading "corrupt cert file"
-    /// warning on every start.
-    const NOT_CERTIFICATES: [&str; 2] = ["acme-challenges.json", "autosave.json"];
-
-    /// 📚 Loads every `<site>.json` a flat store holds.
+    /// Persists a certificate to disk as `<site>/<site>.{crt,key,json}` and
+    /// updates the cache.
     ///
-    /// A file that will not parse is reported and skipped, not fatal: one
-    /// unreadable certificate must not stop the process from serving the rest.
-    async fn load_flat(&self) -> Result<Vec<Certificate>, CertStoreError> {
-        let mut loaded = Vec::new();
-        let mut entries = tokio::fs::read_dir(&self.path).await?;
-
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path
-                .extension()
-                .map(|extension| extension != "json")
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| Self::NOT_CERTIFICATES.contains(&name))
-            {
-                continue;
-            }
-
-            let contents = match tokio::fs::read_to_string(&path).await {
-                Ok(contents) => contents,
-                Err(error) => {
-                    tracing::warn!("⚠️ Failed to read cert file {:?}: {}", path, error);
-                    continue;
-                }
-            };
-            match serde_json::from_str::<FlatRecord>(&contents) {
-                Ok(record) => loaded.push(Certificate {
-                    cert_pem: record.cert_pem,
-                    key_pem: record.key_pem,
-                    domains: record.domains,
-                    expires_at: record.expires_at,
-                }),
-                Err(error) => {
-                    tracing::warn!("⚠️ Skipping corrupt cert file {:?}: {}", path, error);
-                }
-            }
-        }
-
-        Ok(loaded)
-    }
-
-    /// 📚 Loads every site directory a `certificates/local/` store holds.
-    ///
-    /// 🛡️ A site whose chain and key do not belong together is skipped rather
-    /// than loaded. The three files are written one at a time, so a crash
-    /// between two of the writes can leave a mismatched pair on disk — and a
-    /// server presenting it cannot complete a handshake. Skipping it re-issues
-    /// the site on the next request, which for a local authority costs one
-    /// signature; the same check also covers an operator who replaced a `.crt`
-    /// by hand and did not replace its `.key`.
-    async fn load_site_directories(&self) -> Result<Vec<Certificate>, CertStoreError> {
-        let mut loaded = Vec::new();
-        let mut entries = tokio::fs::read_dir(&self.path).await?;
-
-        while let Some(entry) = entries.next_entry().await? {
-            let directory = entry.path();
-            if !entry
-                .file_type()
-                .await
-                .map(|kind| kind.is_dir())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(stem) = directory
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-
-            match read_site_certificate(&directory, &stem).await {
-                Ok(certificate) => loaded.push(certificate),
-                Err(error) => {
-                    tracing::warn!(
-                        "⚠️ Skipping unusable certificate in {:?}: {}",
-                        directory,
-                        error
-                    );
-                }
-            }
-        }
-
-        Ok(loaded)
-    }
-
-    /// Persists a certificate to disk and updates the cache.
-    ///
-    /// The filename is derived from the primary (first) domain in the list.
+    /// The directory name is derived from the primary (first) domain in the list.
     pub async fn store(&self, cert: &Certificate) -> Result<(), CertStoreError> {
         let primary_domain = cert
             .domains
@@ -435,50 +398,52 @@ impl CertStore {
             .ok_or_else(|| CertStoreError::Invalid("Certificate has no domains".to_string()))?
             .clone();
 
+        let stem = validated_safe_key(&primary_domain)?;
         tracing::debug!("💾 Persisting certificate for {}", primary_domain);
-        self.refuse_collision(&primary_domain).await?;
+        self.refuse_collision(&primary_domain, &stem).await?;
 
-        match self.layout {
-            Layout::Flat => self.store_flat(cert, &primary_domain).await?,
-            Layout::SiteDirectories => self.store_site_directory(cert, &primary_domain).await?,
-        }
+        // 🔗 Attach issuer provenance for public ACME leaves when the caller
+        // did not already provide one (such as test issuers).
+        let issuer_data = match (&cert.issuer_data, &self.issuer_directory_url) {
+            (Some(data), _) => Some(data.clone()),
+            (None, Some(ca_url)) => Some(crate::acme::AcmeIssuerData::for_authority(ca_url)),
+            (None, None) => None,
+        };
+        let stored_cert = Certificate {
+            cert_pem: cert.cert_pem.clone(),
+            key_pem: cert.key_pem.clone(),
+            domains: cert.domains.clone(),
+            expires_at: cert.expires_at,
+            issuer_data,
+        };
 
-        // Update Cache
+        write_site_directory(&self.certificates_path, &stem, &stored_cert).await?;
+
         let mut cache = self.cache.write().await;
-        for domain in &cert.domains {
-            cache.insert(domain.clone(), cert.clone());
+        for domain in &stored_cert.domains {
+            cache.insert(domain.clone(), stored_cert.clone());
         }
 
-        tracing::info!("✅ Certificate stored successfully: {}", primary_domain);
+        tracing::info!("💾 Certificate stored successfully: {}", primary_domain);
         Ok(())
     }
 
-    /// 🚫 Refuses a certificate whose on-disk name another site already holds.
-    ///
-    /// Checked against the cache rather than the directory so that a stale file
-    /// left by an interrupted write cannot block a legitimate re-issue, and so
-    /// that the answer is the same before and after the write completes.
-    ///
-    /// 📌 The cache lock is released before the write, so two *different* names
-    /// that collide could both pass this check in the same instant and the
-    /// later one would take the file — the overwrite this replaced. Closing
-    /// that would mean holding a lock across an `await`, which this codebase
-    /// treats as a defect rather than a trade: the local authority serialises
-    /// its issuance behind its own state anyway, and a wildcard and a
-    /// look-alike hostname being issued in the same instant is not a case worth
-    /// one.
-    async fn refuse_collision(&self, primary_domain: &str) -> Result<(), CertStoreError> {
-        let key = self.layout.key_for(primary_domain);
+    /// 🚫 Refuses a certificate whose on-disk directory another site already holds.
+    async fn refuse_collision(
+        &self,
+        primary_domain: &str,
+        key: &str,
+    ) -> Result<(), CertStoreError> {
         let cache = self.cache.read().await;
 
         let held_by = cache
             .values()
             .filter_map(|certificate| certificate.domains.first())
-            .find(|other| other.as_str() != primary_domain && self.layout.key_for(other) == key);
+            .find(|other| other.as_str() != primary_domain && storage_safe_key(other) == key);
 
         match held_by {
             Some(other) => Err(CertStoreError::Collision {
-                directory: key,
+                directory: key.to_string(),
                 held_by: other.clone(),
                 requested: primary_domain.to_string(),
             }),
@@ -486,69 +451,7 @@ impl CertStore {
         }
     }
 
-    /// 🧾 Writes the one file a flat store uses.
-    async fn store_flat(
-        &self,
-        cert: &Certificate,
-        primary_domain: &str,
-    ) -> Result<(), CertStoreError> {
-        let record = FlatRecord {
-            cert_pem: cert.cert_pem.clone(),
-            key_pem: cert.key_pem.clone(),
-            domains: cert.domains.clone(),
-            expires_at: cert.expires_at,
-        };
-        let json = serde_json::to_string_pretty(&record)
-            .map_err(|error| CertStoreError::Invalid(error.to_string()))?;
-
-        let path = self
-            .path
-            .join(format!("{}.json", self.layout.key_for(primary_domain)));
-        write_private_files(vec![(path, json.into_bytes())]).await
-    }
-
-    /// 🏠 Writes `<site>/<site>.crt`, `<site>.key` and `<site>.json`.
-    ///
-    /// 📌 The three files are written with the metadata last, but that ordering
-    /// buys no atomicity across files — only [`write_private_files`] is atomic,
-    /// and only per file. What makes a torn write safe is the pair check in
-    /// [`load_site_directories`], which refuses to load a chain and a key that
-    /// disagree.
-    async fn store_site_directory(
-        &self,
-        cert: &Certificate,
-        primary_domain: &str,
-    ) -> Result<(), CertStoreError> {
-        let stem = site_directory_name(primary_domain);
-        let directory = self.path.join(&stem);
-        let metadata = SiteMetadata {
-            sans: cert.domains.clone(),
-            issuer_data: None,
-        };
-        let json = serde_json::to_string_pretty(&metadata)
-            .map_err(|error| CertStoreError::Invalid(error.to_string()))?;
-
-        write_private_files(vec![
-            (
-                directory.join(format!("{stem}.key")),
-                cert.key_pem.clone().into_bytes(),
-            ),
-            (
-                directory.join(format!("{stem}.crt")),
-                cert.cert_pem.clone().into_bytes(),
-            ),
-            (directory.join(format!("{stem}.json")), json.into_bytes()),
-        ])
-        .await
-    }
-
     /// Retrieves a certificate from the in-memory cache.
-    ///
-    /// 🃏 The exact name wins; failing that, a wildcard leaf answers for the one
-    /// label it covers. A certificate for `*.example.com` is stored under that
-    /// key and nowhere else, so without this fallback every handshake for a name
-    /// under a wildcard site would miss the store and order its own
-    /// certificate — which is exactly what the wildcard exists to avoid.
     pub async fn get(&self, domain: &str) -> Option<Certificate> {
         let cache = self.cache.read().await;
         if let Some(cert) = cache.get(domain) {
@@ -576,7 +479,6 @@ impl CertStore {
         let mut candidates = Vec::new();
 
         for cert in cache.values() {
-            // Use the primary domain as a unique key for the certificate bundle
             let primary_key = cert.domains.first().cloned().unwrap_or_default();
 
             if !primary_key.is_empty()
@@ -599,31 +501,20 @@ impl CertStore {
 
         if let Some(cert) = cache.get(domain).cloned() {
             if let Some(primary) = cert.domains.first() {
-                let key = self.layout.key_for(primary);
-                match self.layout {
-                    Layout::Flat => {
-                        let file_path = self.path.join(format!("{key}.json"));
-                        if file_path.exists() {
-                            tokio::fs::remove_file(&file_path).await?;
-                        }
-                    }
-                    // 🧹 The whole directory goes, so no `.crt` or `.key` is
-                    // left behind for a walker to find without its siblings.
-                    Layout::SiteDirectories => {
-                        let directory = self.path.join(&key);
-                        if directory.exists() {
-                            tokio::fs::remove_dir_all(&directory).await?;
-                        }
-                    }
+                let key = validated_safe_key(primary)?;
+                // 🧹 Remove the whole site directory so no orphaned `.crt` or
+                // `.key` remains on disk without its siblings.
+                let directory = self.certificates_path.join(&key);
+                if directory.exists() {
+                    tokio::fs::remove_dir_all(&directory).await?;
                 }
             }
 
-            // Clear Cache Entries
             for d in &cert.domains {
                 cache.remove(d);
             }
 
-            tracing::info!("✅ Certificate deleted for {}", domain);
+            tracing::info!("🗑️ Certificate deleted for {}", domain);
         } else {
             tracing::warn!("⚠️ Certificate for {} not found during removal", domain);
         }
@@ -634,17 +525,61 @@ impl CertStore {
 
 // MARK: - Reading stored files
 
+/// 📚 Loads every three-file site directory under `certificates_path`.
+async fn load_site_directories(
+    certificates_path: &Path,
+) -> Result<Vec<Certificate>, CertStoreError> {
+    let mut loaded = Vec::new();
+    let mut entries = match tokio::fs::read_dir(certificates_path).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(loaded),
+        Err(error) => return Err(CertStoreError::Io(error)),
+    };
+
+    while let Some(entry) = entries.next_entry().await? {
+        let directory = entry.path();
+        let kind = match entry.file_type().await {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_symlink() {
+            tracing::warn!(
+                "⚠️ Skipping symlinked certificate directory {:?}; symlink traversal is disabled",
+                directory
+            );
+            continue;
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let Some(stem) = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+
+        match read_site_certificate(&directory, &stem).await {
+            Ok(certificate) => loaded.push(certificate),
+            Err(error) => {
+                tracing::warn!(
+                    "⚠️ Skipping unusable certificate in {:?}: {}",
+                    directory,
+                    error
+                );
+            }
+        }
+    }
+
+    Ok(loaded)
+}
+
 /// 📜 Reads a site's three files back into one certificate.
 ///
 /// 🛡️ The chain and the key are checked against each other before either is
-/// trusted: the files are separate, so nothing but this check stops a torn write
-/// or a hand-replaced `.crt` from producing a certificate that cannot complete a
-/// handshake.
-///
-/// ⏰ The expiry is read off the chain rather than off the metadata, so the
-/// served certificate and the stored expiry cannot drift apart — which is what
-/// makes it safe for an operator to replace a `.crt` and `.key` by hand, the
-/// workflow this layout exists to support.
+/// trusted: the files are separate, so a torn write or a hand-replaced `.crt`
+/// is skipped rather than served.
 async fn read_site_certificate(
     directory: &Path,
     stem: &str,
@@ -668,26 +603,36 @@ async fn read_site_certificate(
             "{stem}.json names no domains"
         )));
     }
+    // 🛡️ Reject mismatched directory/metadata names so `remove` and collision
+    // checks can never target a different site's directory.
+    let primary_stem = validated_safe_key(&metadata.sans[0])?;
+    if primary_stem != stem {
+        return Err(CertStoreError::Invalid(format!(
+            "{stem}.json primary domain {:?} maps to {primary_stem:?}, not directory {stem:?}",
+            metadata.sans[0]
+        )));
+    }
 
     Ok(Certificate {
         cert_pem,
         key_pem,
         domains: metadata.sans,
         expires_at: facts.expires_at,
+        issuer_data: metadata.issuer_data,
     })
 }
 
 /// 📜 The facts the store needs from the leaf end of a PEM chain.
-struct LeafFacts {
+pub(super) struct LeafFacts {
     /// ⏰ When the leaf stops being valid, in Unix epoch seconds.
-    expires_at: i64,
+    pub(super) expires_at: i64,
 
     /// 🔑 The leaf's public key, for checking the key file belongs to it.
-    public_key: Vec<u8>,
+    pub(super) public_key: Vec<u8>,
 }
 
 /// 📜 Reads the first certificate of a PEM chain.
-fn read_leaf(cert_pem: &str) -> Result<LeafFacts, CertStoreError> {
+pub(super) fn read_leaf(cert_pem: &str) -> Result<LeafFacts, CertStoreError> {
     use x509_parser::prelude::{FromDer, X509Certificate};
 
     let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(|error| {
@@ -704,7 +649,7 @@ fn read_leaf(cert_pem: &str) -> Result<LeafFacts, CertStoreError> {
 }
 
 /// 🔑 Reads the public key out of a PEM private key.
-fn read_key_public_key(key_pem: &str) -> Result<Vec<u8>, CertStoreError> {
+pub(super) fn read_key_public_key(key_pem: &str) -> Result<Vec<u8>, CertStoreError> {
     use rcgen::PublicKeyData;
 
     let key = rcgen::KeyPair::from_pem(key_pem)
@@ -714,10 +659,38 @@ fn read_key_public_key(key_pem: &str) -> Result<Vec<u8>, CertStoreError> {
 
 // MARK: - Writing
 
-/// 🔒 Writes each file through the private-material writer, off the reactor.
+/// 🏠 Writes `<certificates_path>/<stem>/<stem>.{key,crt,json}` atomically per file.
 ///
-/// 🔁 One spawn for the whole set rather than one per file: these are written
-/// together, and a single blocking task keeps them in order on one thread.
+/// 📌 The metadata is written last, though cross-file atomicity comes from the
+/// key/chain pair check in [`read_site_certificate`].
+pub(super) async fn write_site_directory(
+    certificates_path: &Path,
+    stem: &str,
+    cert: &Certificate,
+) -> Result<(), CertStoreError> {
+    let directory = certificates_path.join(stem);
+    let metadata = SiteMetadata {
+        sans: cert.domains.clone(),
+        issuer_data: cert.issuer_data.clone(),
+    };
+    let json = serde_json::to_string_pretty(&metadata)
+        .map_err(|error| CertStoreError::Invalid(error.to_string()))?;
+
+    write_private_files(vec![
+        (
+            directory.join(format!("{stem}.key")),
+            cert.key_pem.clone().into_bytes(),
+        ),
+        (
+            directory.join(format!("{stem}.crt")),
+            cert.cert_pem.clone().into_bytes(),
+        ),
+        (directory.join(format!("{stem}.json")), json.into_bytes()),
+    ])
+    .await
+}
+
+/// 🔒 Writes each file through the private-material writer, off the reactor.
 async fn write_private_files(files: Vec<(PathBuf, Vec<u8>)>) -> Result<(), CertStoreError> {
     tokio::task::spawn_blocking(move || {
         for (path, contents) in files {
@@ -735,14 +708,6 @@ async fn write_private_files(files: Vec<(PathBuf, Vec<u8>)>) -> Result<(), CertS
 }
 
 /// 🃏 The wildcard key that would cover `domain`, if one can exist.
-///
-/// `a.example.com` asks for `*.example.com`. The one-label rule is not checked
-/// here, it falls out of the construction: `a.b.example.com` asks for
-/// `*.b.example.com`, so a certificate for `*.example.com` cannot be reached
-/// from a two-label subdomain by this path.
-///
-/// A two-label name like `example.com` asks for nothing — there is no `*.com`
-/// to hold a certificate, and a wildcard has never covered a registrable name.
 fn wildcard_covering(domain: &str) -> Option<String> {
     let (_, rest) = domain.split_once('.')?;
     rest.contains('.').then(|| format!("*.{rest}"))
@@ -753,27 +718,58 @@ mod tests {
     use super::*;
 
     /// 🧪 A real self-signed certificate and its matching key.
-    ///
-    /// The store parses and cross-checks everything it loads, so a test that
-    /// stands in for a stored certificate needs a genuine pair rather than
-    /// placeholder strings.
     fn self_signed(domain: &str) -> (String, String) {
+        self_signed_sans(&[domain])
+    }
+
+    /// 🧪 A real self-signed certificate covering one or more SANs.
+    fn self_signed_sans(domains: &[&str]) -> (String, String) {
         use rcgen::{CertificateParams, KeyPair};
 
         let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec![domain.to_string()]).unwrap();
+        let params = CertificateParams::new(
+            domains
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .unwrap();
         let certificate = params.self_signed(&key).unwrap();
         (certificate.pem(), key.serialize_pem())
     }
 
+    /// 🧪 Recursively lists every file with `extension` relative to `root`.
+    fn collect_with_extension(root: &Path, extension: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+                    found.push(
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// 🧾 The Admin API autosaves the active document into the store root, and
-    /// every start read it as a certificate and warned that it was corrupt —
-    /// twice a day on pingclair.com until 2026-10-13, a warning nobody could act on.
+    /// startup must neither warn about it nor rename it.
     #[tokio::test]
     async fn the_autosaved_document_is_not_read_as_a_certificate() {
         use std::sync::{Arc, Mutex};
 
-        /// 🧪 Collects everything the subscriber writes.
         struct Sink(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -786,7 +782,11 @@ mod tests {
         }
 
         let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("autosave.json"), r#"{"servers":[]}"#).unwrap();
+        let autosave = temp_dir.path().join("autosave.json");
+        let challenges = temp_dir.path().join("acme-challenges.json");
+        // 🧪 Write malformed JSON so `HOUSEKEEPING_FILES` is genuinely exercised.
+        std::fs::write(&autosave, "{not valid json").unwrap();
+        std::fs::write(&challenges, "{not valid json").unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
         let sink = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -802,15 +802,25 @@ mod tests {
 
         let logged = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(!logged.contains("autosave.json"), "{logged}");
+        assert!(!logged.contains("acme-challenges.json"), "{logged}");
+        assert!(autosave.is_file(), "autosave.json must remain untouched");
+        assert!(
+            challenges.is_file(),
+            "acme-challenges.json must remain untouched"
+        );
+        assert!(
+            !temp_dir.path().join("autosave.json.migrated").exists(),
+            "autosave.json must never be renamed"
+        );
+        assert!(
+            !temp_dir
+                .path()
+                .join("acme-challenges.json.migrated")
+                .exists(),
+            "acme-challenges.json must never be renamed"
+        );
     }
 
-    /// 🔄 A site's own renewal window covers that site's names, and only those.
-    ///
-    /// Two halves, and the second is the one worth pinning. A site that wrote a
-    /// ratio has to get it, or the option does nothing. And a site that wrote
-    /// none has to keep the process-wide default, because the tempting
-    /// implementation — one value that the site-level option overwrites — makes
-    /// the last site in the configuration decide for every other one.
     #[test]
     fn a_site_renewal_window_covers_its_names_by_the_handshakes_wildcard_rule() {
         use crate::auto_https::AutoHttpsConfig;
@@ -829,34 +839,12 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let store = CertStore::from_auto_https(&config, temp_dir.path());
 
-        assert_eq!(
-            store.renewal_window_ratio_for("short.example"),
-            0.1,
-            "the site that asked for a window gets it"
-        );
-        assert_eq!(
-            store.renewal_window_ratio_for("a.wild.example"),
-            0.2,
-            "a wildcard policy covers the one label under it, as a wildcard certificate does"
-        );
-        assert_eq!(
-            store.renewal_window_ratio_for("deep.a.wild.example"),
-            0.5,
-            "and nothing deeper, so a name no such certificate could serve does not \
-             silently inherit the policy written for one that is"
-        );
-        assert_eq!(
-            store.renewal_window_ratio_for("other.example"),
-            0.5,
-            "a site that named no window keeps the default"
-        );
+        assert_eq!(store.renewal_window_ratio_for("short.example"), 0.1);
+        assert_eq!(store.renewal_window_ratio_for("a.wild.example"), 0.2);
+        assert_eq!(store.renewal_window_ratio_for("deep.a.wild.example"), 0.5);
+        assert_eq!(store.renewal_window_ratio_for("other.example"), 0.5);
     }
 
-    /// 🔄 A certificate's window comes from a name it actually serves.
-    ///
-    /// The choice matters when one certificate carries several names and the
-    /// configuration named a window for one of them: picking by the order the
-    /// map happens to iterate in would make the answer depend on hashing.
     #[test]
     fn a_certificates_window_comes_from_a_name_it_serves() {
         use crate::auto_https::AutoHttpsConfig;
@@ -875,27 +863,19 @@ mod tests {
             key_pem: "KEY".into(),
             domains: domains.iter().map(|name| name.to_string()).collect(),
             expires_at: 4_102_444_800,
+            issuer_data: None,
         };
 
         assert_eq!(
             store.window_for_certificate(&certificate(&["first.example", "second.example"])),
-            0.25,
-            "a window written for a name the certificate serves applies to it"
+            0.25
         );
         assert_eq!(
             store.window_for_certificate(&certificate(&["first.example", "third.example"])),
-            0.5,
-            "a certificate serving none of the configured names keeps the default"
+            0.5
         );
     }
 
-    /// 🃏 A wildcard leaf answers for the one label under it, and for nothing
-    /// that a TLS client would not accept it for.
-    ///
-    /// This is what lets one order for `*.example.com` serve every name beneath
-    /// it. Without it the store misses on every concrete name — the certificate
-    /// is filed under the wildcard — and each handshake orders its own
-    /// certificate, which is the cost the wildcard exists to remove.
     #[tokio::test]
     async fn a_wildcard_certificate_answers_for_one_label_under_it() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -907,19 +887,14 @@ mod tests {
             key_pem: "KEY".into(),
             domains: vec!["*.example.com".into()],
             expires_at: 4_102_444_800,
+            issuer_data: None,
         };
         store.store(&cert).await.expect("Store failed");
 
         assert!(store.get("*.example.com").await.is_some());
         assert!(store.get("a.example.com").await.is_some());
-        assert!(
-            store.get("a.b.example.com").await.is_none(),
-            "a wildcard covers one label"
-        );
-        assert!(
-            store.get("example.com").await.is_none(),
-            "the apex is not covered by its own wildcard"
-        );
+        assert!(store.get("a.b.example.com").await.is_none());
+        assert!(store.get("example.com").await.is_none());
         assert!(store.get("notexample.com").await.is_none());
     }
 
@@ -929,21 +904,40 @@ mod tests {
 
         let store = CertStore::new(temp_dir.path());
         store.init().await.expect("Init failed");
+        assert!(
+            !temp_dir.path().join("certificates").exists(),
+            "empty store init must not create an empty issuer directory"
+        );
 
+        let (cert_pem, key_pem) = self_signed_sans(&["a.com", "b.com"]);
         let cert = Certificate {
-            cert_pem: "CERT".into(),
-            key_pem: "KEY".into(),
+            cert_pem,
+            key_pem,
             domains: vec!["a.com".into(), "b.com".into()],
             expires_at: 1234567890,
+            issuer_data: None,
         };
 
-        // Store
         store.store(&cert).await.expect("Store failed");
 
-        // Verify Persistence
+        let site_dir = temp_dir
+            .path()
+            .join("certificates/acme-v02.api.letsencrypt.org-directory/a.com");
+        let metadata_text = std::fs::read_to_string(site_dir.join("a.com.json")).unwrap();
+        assert!(
+            !metadata_text.contains("PRIVATE KEY"),
+            "public leaf metadata must not contain private keys: {metadata_text}"
+        );
+        let metadata: SiteMetadata = serde_json::from_str(&metadata_text).unwrap();
+        assert_eq!(metadata.sans, vec!["a.com", "b.com"]);
+        assert_eq!(
+            metadata.issuer_data.and_then(|data| data.ca),
+            Some(crate::acme::directory::LETS_ENCRYPT_PRODUCTION.to_string())
+        );
+
+        // Verify persistence and multi-SAN hydration.
         let store2 = CertStore::new(temp_dir.path());
         store2.init().await.expect("Re-init failed");
-
         assert!(store2.get("a.com").await.is_some());
         assert!(store2.get("b.com").await.is_some());
 
@@ -951,21 +945,355 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
 
-            let certificate_path = temp_dir.path().join("a_com.json");
-            let mode = std::fs::metadata(certificate_path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
+            for file in ["a.com.crt", "a.com.key", "a.com.json"] {
+                let mode = std::fs::metadata(site_dir.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{file} must be owner-only");
+            }
         }
     }
 
-    /// 🌐 The three-file shape, end to end.
-    ///
-    /// It is asserted as a whole tree rather than file by file, because the
-    /// shape is the deliverable: `certificates/local/<site>/<site>.{crt,key,json}`
-    /// is what a Caddy-shaped backup or audit tool walks for.
+    #[tokio::test]
+    async fn public_leaf_tree_matches_caddy_byte_for_byte_except_indentation() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = CertStore::new(temp_dir.path());
+        store.init().await.expect("Init failed");
+
+        let (cert_pem, key_pem) = self_signed("example.com");
+        let issuer_data = crate::acme::AcmeIssuerData {
+            url: "https://acme-v02.api.letsencrypt.org/acme/cert/012345".to_string(),
+            ca: Some(crate::acme::directory::LETS_ENCRYPT_PRODUCTION.to_string()),
+            account: Some("https://acme-v02.api.letsencrypt.org/acme/acct/67890".to_string()),
+            renewal_info: None,
+        };
+        let cert = Certificate {
+            cert_pem,
+            key_pem,
+            domains: vec!["example.com".into()],
+            expires_at: 4_102_444_800,
+            issuer_data: Some(issuer_data.clone()),
+        };
+        store.store(&cert).await.expect("Store failed");
+
+        let site_dir = temp_dir
+            .path()
+            .join("certificates/acme-v02.api.letsencrypt.org-directory/example.com");
+        let mut files: Vec<String> = std::fs::read_dir(&site_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec!["example.com.crt", "example.com.json", "example.com.key"]
+        );
+
+        let raw_metadata = std::fs::read_to_string(site_dir.join("example.com.json")).unwrap();
+        // 🧾 Assert directly on the raw on-disk text so key order is verified
+        // without passing through `serde_json::Value`'s sorted `BTreeMap`.
+        let expected_pretty = concat!(
+            "{\n",
+            "  \"sans\": [\n",
+            "    \"example.com\"\n",
+            "  ],\n",
+            "  \"issuer_data\": {\n",
+            "    \"url\": \"https://acme-v02.api.letsencrypt.org/acme/cert/012345\",\n",
+            "    \"ca\": \"https://acme-v02.api.letsencrypt.org/directory\",\n",
+            "    \"account\": \"https://acme-v02.api.letsencrypt.org/acme/acct/67890\"\n",
+            "  }\n",
+            "}"
+        );
+        assert_eq!(raw_metadata, expected_pretty);
+        let parsed: SiteMetadata = serde_json::from_str(&raw_metadata).unwrap();
+        assert_eq!(parsed.issuer_data, Some(issuer_data));
+        assert!(!raw_metadata.contains("PRIVATE KEY"));
+
+        // 🧾 Explicit `"url": null` in an imported metadata file deserializes cleanly.
+        let with_null_url: SiteMetadata = serde_json::from_str(
+            r#"{"sans":["example.com"],"issuer_data":{"url":null,"ca":"https://acme.example/dir"}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_null_url.issuer_data.unwrap().url, "");
+    }
+
+    #[tokio::test]
+    async fn staging_public_store_files_under_staging_issuer_directory() {
+        use crate::auto_https::AutoHttpsConfig;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = AutoHttpsConfig {
+            staging: true,
+            ..Default::default()
+        };
+        let store = CertStore::from_auto_https(&config, temp_dir.path());
+        store.init().await.expect("Init failed");
+
+        let (cert_pem, key_pem) = self_signed("staging.example.com");
+        store
+            .store(&Certificate {
+                cert_pem,
+                key_pem,
+                domains: vec!["staging.example.com".into()],
+                expires_at: 4_102_444_800,
+                issuer_data: None,
+            })
+            .await
+            .expect("Store failed");
+
+        assert_eq!(store.path(), temp_dir.path());
+        assert!(
+            temp_dir
+                .path()
+                .join(
+                    "certificates/acme-staging-v02.api.letsencrypt.org-directory/staging.example.com/staging.example.com.crt"
+                )
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn dotted_and_underscored_domains_do_not_collide() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = CertStore::new(temp_dir.path());
+        store.init().await.expect("Init failed");
+
+        let (dot_cert, dot_key) = self_signed("example.com");
+        let (under_cert, under_key) = self_signed("example_com");
+        store
+            .store(&Certificate {
+                cert_pem: dot_cert.clone(),
+                key_pem: dot_key.clone(),
+                domains: vec!["example.com".into()],
+                expires_at: 4_102_444_800,
+                issuer_data: None,
+            })
+            .await
+            .expect("example.com must store");
+        store
+            .store(&Certificate {
+                cert_pem: under_cert.clone(),
+                key_pem: under_key.clone(),
+                domains: vec!["example_com".into()],
+                expires_at: 4_102_444_800,
+                issuer_data: None,
+            })
+            .await
+            .expect("example_com must store separately");
+
+        let reloaded = CertStore::new(temp_dir.path());
+        reloaded.init().await.expect("Reload failed");
+        assert_eq!(
+            reloaded.get("example.com").await.unwrap().cert_pem,
+            dot_cert
+        );
+        assert_eq!(
+            reloaded.get("example_com").await.unwrap().cert_pem,
+            under_cert
+        );
+    }
+
+    #[tokio::test]
+    async fn flat_migration_is_idempotent_preserves_newer_leaf_and_ignores_unrelated_json() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        // 🏠 Seed a local leaf under certificates/local/.
+        let local_store = CertStore::site_directories(root.join("certificates/local"));
+        local_store.init().await.unwrap();
+        let (local_cert, local_key) = self_signed("internal.test");
+        local_store
+            .store(&Certificate {
+                cert_pem: local_cert,
+                key_pem: local_key,
+                domains: vec!["internal.test".into()],
+                expires_at: 4_102_444_800,
+                issuer_data: None,
+            })
+            .await
+            .unwrap();
+
+        // 📦 Seed a legacy flat public leaf with a bogus expires_at to prove
+        // migration reads expiry from the leaf X.509 certificate.
+        let (legacy_cert, legacy_key) = self_signed("example.com");
+        let expected_expiry = read_leaf(&legacy_cert).unwrap().expires_at;
+        let legacy_path = root.join("example_com.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": legacy_cert,
+                "key_pem": legacy_key,
+                "domains": ["example.com"],
+                "expires_at": 123_i64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 🃏 Seed a legacy wildcard flat bundle and invalid/corrupt bundles.
+        let (wild_cert, wild_key) = self_signed("*.wild.test");
+        std::fs::write(
+            root.join("wildcard_wild_test.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": wild_cert,
+                "key_pem": wild_key,
+                "domains": ["*.wild.test"],
+                "expires_at": 4_102_444_800_i64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let corrupt_path = root.join("corrupt.json");
+        std::fs::write(&corrupt_path, "{not valid json").unwrap();
+        let (mismatch_cert, _) = self_signed("mismatch.test");
+        let (_, mismatch_key) = self_signed("other.test");
+        let mismatch_path = root.join("mismatch_test.json");
+        std::fs::write(
+            &mismatch_path,
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": mismatch_cert,
+                "key_pem": mismatch_key,
+                "domains": ["mismatch.test"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 🙈 Seed an unrelated housekeeping JSON file in the store root.
+        let unrelated_path = root.join("custom-state.json");
+        std::fs::write(&unrelated_path, r#"{"version":1}"#).unwrap();
+
+        // 🚀 First startup migrates valid legacy leaves without touching unrelated or invalid files.
+        let store = CertStore::new(root);
+        store.init().await.unwrap();
+        assert_eq!(
+            store.get("example.com").await.unwrap().expires_at,
+            expected_expiry,
+            "migrated expiry must come from the leaf X.509 certificate"
+        );
+        assert!(store.get("*.wild.test").await.is_some());
+        assert!(store.get("a.wild.test").await.is_some());
+        assert!(store.get("mismatch.test").await.is_none());
+        assert!(!legacy_path.exists());
+        assert!(root.join("example_com.json.migrated").is_file());
+        assert!(root.join("wildcard_wild_test.json.migrated").is_file());
+        assert!(corrupt_path.is_file());
+        assert!(mismatch_path.is_file());
+        assert!(unrelated_path.is_file());
+        assert!(!root.join("custom-state.json.migrated").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let migrated_dir =
+                root.join("certificates/acme-v02.api.letsencrypt.org-directory/example.com");
+            for file in ["example.com.crt", "example.com.key", "example.com.json"] {
+                let mode = std::fs::metadata(migrated_dir.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{file} must remain owner-only");
+            }
+        }
+
+        let found_crts = collect_with_extension(root, "crt");
+        assert_eq!(
+            found_crts,
+            vec![
+                "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt",
+                "certificates/acme-v02.api.letsencrypt.org-directory/wildcard_.wild.test/wildcard_.wild.test.crt",
+                "certificates/local/internal.test/internal.test.crt",
+            ]
+        );
+
+        let migrated_crt_path = root.join(
+            "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt",
+        );
+        #[cfg(unix)]
+        let first_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&migrated_crt_path).unwrap().ino()
+        };
+        let first_mtime = std::fs::metadata(&migrated_crt_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // 🔁 Second startup is a no-op.
+        let store2 = CertStore::new(root);
+        store2.init().await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&migrated_crt_path).unwrap().ino(),
+                first_ino
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&migrated_crt_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            first_mtime
+        );
+
+        // 🛡️ Stale flat bundle beside a newer three-file leaf preserves the newer leaf,
+        // and a pre-existing `.migrated` file is never overwritten.
+        let mut stale_params = rcgen::CertificateParams::new(vec!["renewed.test".into()]).unwrap();
+        stale_params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        stale_params.not_after = rcgen::date_time_ymd(2025, 4, 1);
+        let stale_key = rcgen::KeyPair::generate().unwrap();
+        let stale_cert = stale_params.self_signed(&stale_key).unwrap();
+
+        let mut fresh_params = rcgen::CertificateParams::new(vec!["renewed.test".into()]).unwrap();
+        fresh_params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        fresh_params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        let fresh_key = rcgen::KeyPair::generate().unwrap();
+        let fresh_cert = fresh_params.self_signed(&fresh_key).unwrap();
+
+        store2
+            .store(&Certificate {
+                cert_pem: fresh_cert.pem(),
+                key_pem: fresh_key.serialize_pem(),
+                domains: vec!["renewed.test".into()],
+                expires_at: fresh_params.not_after.unix_timestamp(),
+                issuer_data: None,
+            })
+            .await
+            .unwrap();
+        std::fs::write(root.join("renewed_test.json.migrated"), "prior-backup").unwrap();
+        std::fs::write(
+            root.join("renewed_test.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": stale_cert.pem(),
+                "key_pem": stale_key.serialize_pem(),
+                "domains": ["renewed.test"],
+                "expires_at": stale_params.not_after.unix_timestamp(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store3 = CertStore::new(root);
+        store3.init().await.unwrap();
+        assert_eq!(
+            store3.get("renewed.test").await.unwrap().cert_pem,
+            fresh_cert.pem(),
+            "newer three-file leaf must win over an older leftover flat bundle"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("renewed_test.json.migrated")).unwrap(),
+            "prior-backup",
+            "existing .migrated backup must never be overwritten"
+        );
+        assert!(root.join("renewed_test.json.migrated.1").is_file());
+    }
+
     #[tokio::test]
     async fn a_site_directory_holds_the_three_files_caddy_names() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -978,6 +1306,7 @@ mod tests {
             key_pem: key_pem.clone(),
             domains: vec!["stored_sandbox.test".into()],
             expires_at: 1234567890,
+            issuer_data: None,
         };
         store.store(&cert).await.expect("Store failed");
 
@@ -997,19 +1326,11 @@ mod tests {
             ]
         );
 
-        // 🔐 The metadata must not carry the private key: the whole reason the
-        // three files are separate is that this one is not secret.
         let metadata = std::fs::read_to_string(directory.join("stored_sandbox.test.json")).unwrap();
-        assert!(
-            !metadata.contains("PRIVATE KEY"),
-            "the metadata file must hold no private key: {metadata}"
-        );
-        assert!(
-            metadata.contains(r#""sans""#),
-            "Caddy's field name: {metadata}"
-        );
+        assert!(!metadata.contains("PRIVATE KEY"));
+        assert!(metadata.contains(r#""sans""#));
+        assert!(metadata.contains(r#""issuer_data": null"#));
 
-        // 🔁 And the pair survives a reload with the expiry read off the chain.
         let reloaded = CertStore::site_directories(temp_dir.path());
         reloaded.init().await.expect("Re-init failed");
         let restored = reloaded
@@ -1019,18 +1340,9 @@ mod tests {
         assert_eq!(restored.cert_pem, cert_pem);
         assert_eq!(restored.key_pem, key_pem);
         assert_eq!(restored.domains, vec!["stored_sandbox.test".to_string()]);
-        assert_ne!(
-            restored.expires_at, 1234567890,
-            "the expiry comes from the certificate, not from the metadata"
-        );
+        assert_ne!(restored.expires_at, 1234567890);
     }
 
-    /// 🚫 A chain and a key that do not belong together are refused, not served.
-    ///
-    /// Two sites can be left in this state by a crash between the writes, and
-    /// one site reaches it whenever an operator replaces a `.crt` without its
-    /// `.key`. Loading it would hand a mismatched pair to the TLS layer, so the
-    /// store skips it and the site is re-issued instead.
     #[tokio::test]
     async fn a_mismatched_chain_and_key_are_not_loaded() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1044,25 +1356,15 @@ mod tests {
             key_pem: other_key,
             domains: vec!["mixed.test".into()],
             expires_at: 1234567890,
+            issuer_data: None,
         };
         store.store(&cert).await.expect("Store failed");
 
         let reloaded = CertStore::site_directories(temp_dir.path());
         reloaded.init().await.expect("Re-init failed");
-        assert!(
-            reloaded.get("mixed.test").await.is_none(),
-            "a chain whose key does not match it must not be loaded"
-        );
+        assert!(reloaded.get("mixed.test").await.is_none());
     }
 
-    /// 🚫 Two sites that would share one directory are refused, and the message
-    /// says which two names collided.
-    ///
-    /// Caddy spells `*.example.com` as `wildcard_.example.com`, and an
-    /// underscore is legal in a host name — `rustls-pki-types` documents its
-    /// validation as "RFC1035, but with underscores allowed" — so a site
-    /// configured as `wildcard_.example.com` maps to the same directory. Filing
-    /// both would leave one site presenting the other's certificate.
     #[tokio::test]
     async fn a_wildcard_and_a_lookalike_hostname_may_not_share_a_directory() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1076,6 +1378,7 @@ mod tests {
                 key_pem: key_pem.clone(),
                 domains: vec!["*.example.com".into()],
                 expires_at: 1234567890,
+                issuer_data: None,
             })
             .await
             .expect("the wildcard itself stores");
@@ -1086,6 +1389,7 @@ mod tests {
                 key_pem,
                 domains: vec!["wildcard_.example.com".into()],
                 expires_at: 1234567890,
+                issuer_data: None,
             })
             .await
             .expect_err("a collision must be refused");
@@ -1095,21 +1399,105 @@ mod tests {
         assert!(message.contains("*.example.com"), "{message}");
     }
 
-    /// 🏷️ The old `.`-to-`_` substitution produced one filename for two
-    /// hostnames; Caddy's naming does not, and this pins that it has not
-    /// quietly come back for the names that motivated the change.
+    /// 🛡️ A site directory whose metadata claims a different primary domain is
+    /// refused on load so `remove` can never delete another site's files.
+    #[tokio::test]
+    async fn mismatched_metadata_primary_domain_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let site_dir = temp_dir.path().join("foo.example.com");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        let (cert_pem, key_pem) = self_signed("bar.example.com");
+        std::fs::write(site_dir.join("foo.example.com.crt"), cert_pem).unwrap();
+        std::fs::write(site_dir.join("foo.example.com.key"), key_pem).unwrap();
+        std::fs::write(
+            site_dir.join("foo.example.com.json"),
+            r#"{"sans":["bar.example.com"],"issuer_data":null}"#,
+        )
+        .unwrap();
+
+        let store = CertStore::site_directories(temp_dir.path());
+        store.init().await.unwrap();
+        assert!(store.get("bar.example.com").await.is_none());
+        assert!(store.get("foo.example.com").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unwritable_certificates_dir_keeps_flat_file_and_serves_from_memory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        // 🚫 Blocking the target site directory with a regular file fails identically
+        // for root and non-root while letting `load_site_directories` read the parent.
+        let issuer_dir = root.join("certificates/acme-v02.api.letsencrypt.org-directory");
+        std::fs::create_dir_all(&issuer_dir).unwrap();
+        std::fs::write(issuer_dir.join("readonly.example"), "not-a-directory").unwrap();
+
+        let (cert_pem, key_pem) = self_signed("readonly.example");
+        let legacy_path = root.join("readonly_example.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": cert_pem,
+                "key_pem": key_pem,
+                "domains": ["readonly.example"],
+                "expires_at": 4_102_444_800_i64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = CertStore::new(root);
+        store.init().await.unwrap();
+        assert!(
+            store.get("readonly.example").await.is_some(),
+            "legacy cert must still serve from memory when migration cannot write"
+        );
+        assert!(
+            legacy_path.is_file(),
+            "legacy flat file must stay intact when migration write fails"
+        );
+        assert!(!root.join("readonly_example.json.migrated").exists());
+    }
+
     #[test]
-    fn a_site_directory_name_keeps_the_hostname_and_spells_wildcards_like_caddy() {
-        assert_eq!(site_directory_name("example.com"), "example.com");
-        assert_eq!(site_directory_name("example_com"), "example_com");
+    fn storage_safe_key_and_acme_issuer_key_follow_certmagic() {
+        assert_eq!(storage_safe_key("example.com"), "example.com");
+        assert_eq!(storage_safe_key("example_com"), "example_com");
         assert_ne!(
-            site_directory_name("example.com"),
-            site_directory_name("example_com"),
-            "two hostnames must not share one directory"
+            storage_safe_key("example.com"),
+            storage_safe_key("example_com")
         );
         assert_eq!(
-            site_directory_name("*.wildcard.test"),
+            storage_safe_key("*.Wildcard.Test"),
             "wildcard_.wildcard.test"
         );
+        assert_eq!(storage_safe_key("a b+c:d"), "a_b_plus_c-d");
+        assert_eq!(
+            acme_issuer_key("https://acme-v02.api.letsencrypt.org/directory").unwrap(),
+            "acme-v02.api.letsencrypt.org-directory"
+        );
+        assert_eq!(
+            acme_issuer_key("https://acme-staging-v02.api.letsencrypt.org/directory").unwrap(),
+            "acme-staging-v02.api.letsencrypt.org-directory"
+        );
+        assert_eq!(
+            acme_issuer_key("https://ACME.Internal:14000/dir/").unwrap(),
+            "acme.internal-14000-dir"
+        );
+        // 🔐 Userinfo must be stripped even when URI parsing fails (e.g. spaces).
+        let unparseable =
+            acme_issuer_key("https://user:secret@acme.example/dir with space").unwrap();
+        assert!(!unparseable.contains("user"), "{unparseable}");
+        assert!(!unparseable.contains("secret"), "{unparseable}");
+        assert_eq!(unparseable, "acme.example-dir_with_space");
+        assert_eq!(
+            acme_issuer_key("https://user:pass@acme.example/directory").unwrap(),
+            "acme.example-directory"
+        );
+        assert!(acme_issuer_key("").is_err());
+        assert!(acme_issuer_key(".!.").is_err());
+        assert!(acme_issuer_key("..").is_err());
+        assert!(validated_safe_key("").is_err());
+        assert!(validated_safe_key("..").is_err());
+        assert!(validated_safe_key(".!.").is_err());
     }
 }

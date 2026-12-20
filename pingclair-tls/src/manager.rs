@@ -510,6 +510,7 @@ impl TlsManager {
                 key_pem,
                 domains: vec![domain.to_string()],
                 expires_at: 0,
+                issuer_data: None,
             };
             match self.convert_to_rustls(&cert) {
                 Ok(key) => return Some(Arc::new(key)),
@@ -829,6 +830,7 @@ mod tests {
                 domains: domains.to_vec(),
                 // ⏳ Far enough out that the store never calls it renewable.
                 expires_at: 4_102_444_800,
+                issuer_data: None,
             })
         }
     }
@@ -1137,9 +1139,10 @@ mod tests {
     #[tokio::test]
     async fn startup_hydrates_persisted_certificates_into_the_cache() {
         let directory = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = self_signed("example.com");
         let data = serde_json::json!({
-            "cert_pem": "LEAF_CERT_PEM",
-            "key_pem": "LEAF_KEY_PEM",
+            "cert_pem": cert_pem,
+            "key_pem": key_pem,
             "domains": ["example.com"],
             "expires_at": 4_102_444_800_i64,
         });
@@ -1157,7 +1160,24 @@ mod tests {
         // first handshake does not trigger a pointless ACME re-issuance.
         assert_eq!(
             manager.peek_pem("example.com").await,
-            Some(("LEAF_CERT_PEM".to_string(), "LEAF_KEY_PEM".to_string()))
+            Some((cert_pem, key_pem))
+        );
+        assert!(
+            !directory.path().join("example_com.json").exists(),
+            "legacy flat bundle should be renamed after migration"
+        );
+        assert!(
+            directory.path().join("example_com.json.migrated").is_file(),
+            "legacy flat bundle must be kept as .migrated"
+        );
+        assert!(
+            directory
+                .path()
+                .join(
+                    "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt"
+                )
+                .is_file(),
+            "migrated certificate must live in the three-file issuer directory"
         );
     }
 

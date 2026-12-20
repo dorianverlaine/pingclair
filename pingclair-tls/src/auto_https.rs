@@ -97,6 +97,15 @@ impl Default for AutoHttpsConfig {
 }
 
 impl AutoHttpsConfig {
+    /// 🌐 Returns the ACME directory URL selected by this configuration.
+    pub fn directory_url(&self) -> &'static str {
+        if self.staging {
+            crate::acme::directory::LETS_ENCRYPT_STAGING
+        } else {
+            crate::acme::directory::LETS_ENCRYPT_PRODUCTION
+        }
+    }
+
     /// Generates the HSTS header value based on configuration.
     ///
     /// - Returns: The value string for the `Strict-Transport-Security` header, or `None`.
@@ -669,6 +678,7 @@ mod tests {
                 key_pem: "KEY".to_string(),
                 domains: domains.to_vec(),
                 expires_at: 4_102_444_800,
+                issuer_data: None,
             })
         }
     }

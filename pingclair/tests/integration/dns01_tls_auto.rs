@@ -57,6 +57,7 @@ async fn seed_stored_certificate(
         key_pem,
         domains: vec![domain.to_string()],
         expires_at: expires_unix,
+        issuer_data: None,
     };
     let store = pingclair_tls::cert_store::CertStore::new(store_dir);
     store.init().await.expect("initialize cert store");

@@ -120,6 +120,51 @@ impl ChallengeResponse {
     }
 }
 
+/// 🧩 Deserializes a JSON string or explicit `null` into `String` (defaulting `null` to `""`).
+fn deserialize_null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<String> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 🔗 ACME provenance metadata stored under `issuer_data` in `<site>.json`.
+///
+/// Field names and declaration order match `acmez`'s `acme.Certificate`
+/// (`url`, `ca`, `account`, `renewal_info`) so the serialized metadata file
+/// matches Caddy 2.11.9 / certmagic v0.25.6 apart from indentation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AcmeIssuerData {
+    /// 🔗 Certificate resource URL provisioned by the ACME server.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+
+    /// 🏛️ ACME directory URL of the issuing authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+
+    /// 👤 ACME account location URL that obtained the certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+
+    /// 🔄 Optional ACME Renewal Information (ARI) payload preserved across round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_info: Option<serde_json::Value>,
+}
+
+impl AcmeIssuerData {
+    /// 🏛️ Minimal provenance when only the issuing ACME directory URL is known
+    /// (for migrated legacy bundles or test issuers that return no order URL).
+    pub fn for_authority(directory_url: impl Into<String>) -> Self {
+        Self {
+            url: String::new(),
+            ca: Some(directory_url.into()),
+            account: None,
+            renewal_info: None,
+        }
+    }
+}
+
 /// A fully issued certificate bundle.
 #[derive(Debug, Clone)]
 pub struct Certificate {
@@ -134,6 +179,9 @@ pub struct Certificate {
 
     /// Expiration timestamp (Unix epoch seconds).
     pub expires_at: i64,
+
+    /// 🔗 Optional ACME provenance metadata written under `issuer_data`.
+    pub issuer_data: Option<AcmeIssuerData>,
 }
 
 /// 🔄 The fraction of a certificate's lifetime that must remain before it is
@@ -657,12 +705,22 @@ impl AcmeClient {
 
         // 📅 Renewal decisions use the CA-signed leaf certificate's real expiry.
         let expires_at = certificate_expiry(&cert_pem)?;
+        // 🔗 Preserve the ACME resource URL, CA directory, and account URL so
+        // the metadata sidecar carries issuer provenance for future renewals.
+        let cert_url = order.state().certificate.clone().unwrap_or_default();
+        let account_url = account.id().to_string();
 
         Ok(Certificate {
             cert_pem,
             key_pem,
             domains: domains.to_vec(),
             expires_at,
+            issuer_data: Some(AcmeIssuerData {
+                url: cert_url,
+                ca: Some(directory_url.to_string()),
+                account: (!account_url.is_empty()).then_some(account_url),
+                renewal_info: None,
+            }),
         })
     }
 
@@ -945,6 +1003,7 @@ mod tests {
             key_pem: "".into(),
             domains: vec![],
             expires_at: now - 3600,
+            issuer_data: None,
         };
         assert!(expired.needs_renewal(DEFAULT_RENEWAL_WINDOW_RATIO));
 
@@ -954,6 +1013,7 @@ mod tests {
             key_pem: "".into(),
             domains: vec![],
             expires_at: now + 60 * 86400,
+            issuer_data: None,
         };
         assert!(!fresh.needs_renewal(DEFAULT_RENEWAL_WINDOW_RATIO));
 
@@ -963,6 +1023,7 @@ mod tests {
             key_pem: "".into(),
             domains: vec![],
             expires_at: now + 29 * 86400,
+            issuer_data: None,
         };
         assert!(near.needs_renewal(DEFAULT_RENEWAL_WINDOW_RATIO));
     }
@@ -997,6 +1058,7 @@ mod tests {
             key_pem: key.serialize_pem(),
             domains: vec!["short.example".to_string()],
             expires_at: now + 7 * 86400,
+            issuer_data: None,
         };
 
         assert!(

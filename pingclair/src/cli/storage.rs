@@ -189,18 +189,16 @@ pub(crate) fn import_store<R: Read>(dir: &Path, reader: R) -> anyhow::Result<()>
         ArchiveKind::Caddy => Err(anyhow::anyhow!(
             "❌ Import refused: this is a Caddy store export, not a Pingclair one, \
              and `storage import` restores only stores this build wrote. A Caddy \
-             store can be served from as it stands — point PINGCLAIR_TLS_STORE at \
-             the directory, or copy it in — because the two layouts now agree. What \
-             this command will not do is half-apply it: certificates outside \
-             certificates/local/ are not read, so a site whose certificate came \
-             from a public CA is re-issued on first use, and that counts against \
-             that CA's rate limits."
+             store's `pki/authorities/local/` and `certificates/` trees share the \
+             same three-file layout, so pointing PINGCLAIR_TLS_STORE at the directory \
+             serves matching certificates directly, while Caddy's ACME account layout \
+             under `acme/` differs from `acme/account.json`."
         )),
         ArchiveKind::Unrecognised => Err(anyhow::anyhow!(
             "❌ Import refused: the archive contains nothing this build reads. \
              A Pingclair store holds pki/authorities/local/ (the local authority), \
-             certificates/local/ (its leaves), acme/ (the ACME account) and \
-             acme-challenges.json (the challenge journal); this archive has none \
+             certificates/ (three-file local and ACME leaves), acme/ (the ACME account) \
+             and acme-challenges.json (the challenge journal); this archive has none \
              of them."
         )),
     }
