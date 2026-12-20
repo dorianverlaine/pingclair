@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 📦 Three-file public certificate layout and startup migration
+
+Unified public ACME certificate persistence with the local authority's three-file Caddy / certmagic v0.25.6 layout (`#365`):
+
+- **Issuer-scoped three-file layout:** public ACME leaves are now stored under `certificates/<issuer_key>/<site>/<site>.{crt,key,json}` (for example `certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.{crt,key,json}` or `acme-staging-v02.api.letsencrypt.org-directory`), using certmagic's `Safe` sanitization rule so dots are preserved and `example.com` and `example_com` no longer collide.
+- **Key-free metadata with ACME provenance:** `<site>.json` holds only `sans` and `issuer_data` (`url`, `ca`, `account`, and optional `renewal_info`) with no private key, matching Caddy's layout apart from indentation.
+- **Automatic idempotent migration:** on startup, legacy flat `<site_underscored>.json` bundles in the store root are validated, written into the new three-file directory, and renamed to `<name>.json.migrated` rather than deleted. Newer three-file leaves are preserved over older leftover flat bundles, and unrelated JSON files (such as `acme-challenges.json` and `autosave.json`) are left untouched.
+
 ## [0.3.0-alpha.5] - 2026-12-14
 
 ### 🌊 Streaming response-body replacement (`replace` and `replace_status`)

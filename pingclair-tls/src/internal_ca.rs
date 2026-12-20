@@ -704,6 +704,7 @@ fn issue_leaf(
             .duration_since(UNIX_EPOCH)
             .map_err(|_| InternalCaError::InvalidClock)?
             .as_secs() as i64,
+        issuer_data: None,
     })
 }
 
