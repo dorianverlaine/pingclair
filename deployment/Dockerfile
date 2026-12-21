@@ -12,6 +12,39 @@
 # image is pinned the same way CI pins `ubuntu-24.04`.
 FROM ghcr.io/dorianverlaine/pingclair-builder:v1 AS builder
 
+COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
+COPY pingclair/Cargo.toml pingclair/build.rs ./pingclair/
+COPY pingclair-api/Cargo.toml ./pingclair-api/
+COPY pingclair-config/Cargo.toml ./pingclair-config/
+COPY pingclair-core/Cargo.toml ./pingclair-core/
+COPY pingclair-fastcgi/Cargo.toml ./pingclair-fastcgi/
+COPY pingclair-l4/Cargo.toml ./pingclair-l4/
+COPY pingclair-proxy/Cargo.toml ./pingclair-proxy/
+COPY pingclair-runtime/Cargo.toml ./pingclair-runtime/
+COPY pingclair-static/Cargo.toml ./pingclair-static/
+COPY pingclair-tls/Cargo.toml ./pingclair-tls/
+
+# 🧊 Pre-compile external and vendored dependencies in their own layer so
+# source-only edits reuse BoringSSL, quiche, jemalloc, and Pingora from the
+# BuildKit cache; `cargo clean -p` removes the stub workspace units cleanly
+# across Cargo target-directory layouts.
+RUN mkdir -p pingclair/src pingclair-core/benches pingclair-l4/benches \
+    && printf 'fn main() {}\n' > pingclair/src/main.rs \
+    && printf 'fn main() {}\n' > pingclair-core/benches/router.rs \
+    && printf 'fn main() {}\n' > pingclair-core/benches/percent.rs \
+    && printf 'fn main() {}\n' > pingclair-l4/benches/address_sources.rs \
+    && for crate in pingclair-api pingclair-config pingclair-core pingclair-fastcgi \
+         pingclair-l4 pingclair-proxy pingclair-runtime pingclair-static pingclair-tls; do \
+         mkdir -p "${crate}/src" && printf 'pub fn _dep_warm() {}\n' > "${crate}/src/lib.rs"; \
+       done \
+    && cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
+    && cargo +1.100.1 clean --release --locked \
+         -p pingclair -p pingclair-api -p pingclair-config -p pingclair-core \
+         -p pingclair-fastcgi -p pingclair-l4 -p pingclair-proxy -p pingclair-runtime \
+         -p pingclair-static -p pingclair-tls \
+    && rm -rf pingclair*/src pingclair-core/benches pingclair-l4/benches
+
 COPY . .
 
 # 🔒 `--locked` so the image is built from the resolved versions the tests ran
@@ -19,7 +52,8 @@ COPY . .
 # 🦀 Explicit toolchain pin so a pull request bumping Rust builds against the
 # new compiler even while the published `:v1` builder image still holds the
 # previous one; once `:v1` republishes on `main`, the pin is already installed.
-RUN cargo +1.100.1 build --release --locked
+RUN cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
+    && /cache/cargo-target/release/pingclair version | grep -q '^v'
 
 # 🚀 Runtime Stage — same pinned LTS as the builder and the CI runners.
 FROM ubuntu:24.04

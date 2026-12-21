@@ -55,12 +55,12 @@ jobs:
             echo "docker=$docker"
           } >> "$GITHUB_OUTPUT"
 
-  general:
-    name: Format / lint / test / bench smoke
+  lint:
+    name: Format & lint
     runs-on: ubuntu-24.04
     needs: changed
     if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     # 🧊 The build environment is an image, not a list of apt packages: the same
     # one the other Linux builders use, so their artifacts are interchangeable.
     container:
@@ -108,7 +108,7 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           profile: dev
-          cache-scope: rust-ci
+          cache-scope: rust-ci-lint
           cargo-home: /usr/local/cargo
           # 🧊 The shared cache; the action itself refuses it on pull requests,
           # where the empty secrets leave the Actions cache in place anyway.
@@ -116,11 +116,6 @@ jobs:
           r2-bucket: ${{ vars.R2_CACHE_BUCKET }}
           r2-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
-
-      - name: Install nextest
-        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
-        with:
-          tool: nextest@0.9.143
 
       - name: Install cargo-shear
         uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
@@ -141,19 +136,8 @@ jobs:
       - name: Install markdownlint-cli2
         run: npm install --global markdownlint-cli2@0.23.2
 
-      - name: Run lint and benchmark smoke
-        run: |
-          just lint
-          just bench-smoke
-
-      - name: Run tests
-        # 🎯 Naming the host target explicitly is what lets this job reuse the
-        # test-profile artifacts the nextest archive job builds: cargo's default
-        # layout for a host build is `…/ci-test`, the archive's is
-        # `…/x86_64-unknown-linux-gnu/ci-test`, and the path is part of every
-        # cache key. With the target named, the two agree — measured at 3 % Rust
-        # hits before this and expected to be most of 961 misses after.
-        run: scripts/run-ci-tests.sh --target x86_64-unknown-linux-gnu
+      - name: Run lint
+        run: just lint
 
       - uses: ./.github/actions/check-clean-worktree
         with:
@@ -162,19 +146,129 @@ jobs:
           # the runner's user and git refuses to read it as root anyway.
           worktree: /workspace/pingclair
 
+  bench_smoke:
+    name: Benchmark smoke
+    runs-on: ubuntu-24.04
+    needs: changed
+    if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/dorianverlaine/pingclair-builder:v1
+    defaults:
+      run:
+        shell: bash
+        working-directory: /workspace/pingclair
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Place the checkout at the image's workspace path
+        run: |
+          set -euo pipefail
+          cp -a --no-preserve=ownership "${GITHUB_WORKSPACE}/." /workspace/pingclair/
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Make sure the pinned toolchain has rustfmt and clippy
+        run: |
+          set -euo pipefail
+          toolchain="$(just --evaluate rust)"
+          rustup toolchain install --profile minimal --no-self-update -c rustfmt -c clippy "$toolchain"
+          rustup component add rustfmt clippy --toolchain "$toolchain"
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-unknown-linux-gnu
+          profile: bench
+          cache-scope: rust-ci-bench
+          cargo-home: /usr/local/cargo
+          r2-endpoint: ${{ vars.R2_CACHE_ENDPOINT }}
+          r2-bucket: ${{ vars.R2_CACHE_BUCKET }}
+          r2-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+
+      - name: Run benchmark smoke
+        run: just bench-smoke
+
+      - uses: ./.github/actions/check-clean-worktree
+        with:
+          worktree: /workspace/pingclair
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-24.04
+    needs: changed
+    if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/dorianverlaine/pingclair-builder:v1
+    defaults:
+      run:
+        shell: bash
+        working-directory: /workspace/pingclair
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Place the checkout at the image's workspace path
+        run: |
+          set -euo pipefail
+          cp -a --no-preserve=ownership "${GITHUB_WORKSPACE}/." /workspace/pingclair/
+
+      - uses: ./.github/actions/setup-ci
+
+      - name: Make sure the pinned toolchain has rustfmt and clippy
+        run: |
+          set -euo pipefail
+          toolchain="$(just --evaluate rust)"
+          rustup toolchain install --profile minimal --no-self-update -c rustfmt -c clippy "$toolchain"
+          rustup component add rustfmt clippy --toolchain "$toolchain"
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: x86_64-unknown-linux-gnu
+          profile: ci-test
+          cache-scope: rust-ci-tests
+          cargo-home: /usr/local/cargo
+          r2-endpoint: ${{ vars.R2_CACHE_ENDPOINT }}
+          r2-bucket: ${{ vars.R2_CACHE_BUCKET }}
+          r2-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
+        with:
+          tool: nextest@0.9.143
+
+      - name: Run tests
+        # 🎯 Naming both `--cargo-profile ci-test` and the host target aligns
+        # this job's cache keys with `rust-ci-full-nextest-platform.yml`
+        # (`…/x86_64-unknown-linux-gnu/ci-test`), eliminating duplicate builds.
+        run: scripts/run-ci-tests.sh --cargo-profile ci-test --target x86_64-unknown-linux-gnu
+
+      - uses: ./.github/actions/check-clean-worktree
+        with:
+          worktree: /workspace/pingclair
+
   results:
     name: CI results (required)
-    needs: [changed, general]
+    needs: [changed, lint, bench_smoke, tests]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Summarize
         shell: bash
         run: |
-          echo "general: ${{ needs.general.result }}"
+          echo "lint: ${{ needs.lint.result }}"
+          echo "bench_smoke: ${{ needs.bench_smoke.result }}"
+          echo "tests: ${{ needs.tests.result }}"
           if [[ "${{ needs.changed.outputs.rust }}" != 'true' && "${{ needs.changed.outputs.workflows }}" != 'true' ]]; then
             echo "No relevant changes -> CI not required."
             exit 0
           fi
-          [[ '${{ needs.general.result }}' == 'success' ]] || { echo 'general failed'; exit 1; }
+          [[ '${{ needs.lint.result }}' == 'success' ]] || { echo 'lint failed'; exit 1; }
+          [[ '${{ needs.bench_smoke.result }}' == 'success' ]] || { echo 'bench_smoke failed'; exit 1; }
+          [[ '${{ needs.tests.result }}' == 'success' ]] || { echo 'tests failed'; exit 1; }
           echo "All fast CI dependencies succeeded."

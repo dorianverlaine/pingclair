@@ -72,9 +72,9 @@ runs:
           ${{ steps.lockhash.outputs.cargo-home }}/registry/index
           ${{ steps.lockhash.outputs.cargo-home }}/registry/cache
           ${{ steps.lockhash.outputs.cargo-home }}/git/db
-        key: cargo-home-${{ inputs.cache-scope }}-${{ inputs.target }}-${{ inputs.profile }}-${{ steps.lockhash.outputs.hash }}
+        key: cargo-home-v2-1.100.1-${{ inputs.cache-scope }}-${{ inputs.target }}-${{ inputs.profile }}-${{ steps.lockhash.outputs.hash }}
         restore-keys: |
-          cargo-home-${{ inputs.cache-scope }}-${{ inputs.target }}-${{ inputs.profile }}-
+          cargo-home-v2-1.100.1-${{ inputs.cache-scope }}-${{ inputs.target }}-${{ inputs.profile }}-
 
     - name: Choose the cache backend
       id: decide
@@ -124,8 +124,20 @@ runs:
         # job. A plain shell step cannot see them, which is why the previous
         # detection always fell back to a local sccache directory that was
         # never persisted.
-        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        #
+        # 🧱 `CMAKE_*_COMPILER_LAUNCHER=sccache` is enabled on the Actions cache
+        # backend only: it caches BoringSSL's ~300 C/C++ objects across PRs and
+        # `h3.yml`, while keeping R2 `sccache/v1/shared` pure Rust so BoringSSL's
+        # PEM parser constants (`BEGIN PRIVATE KEY`, `BEGIN RSA PRIVATE KEY`)
+        # never trip `just cache-audit --policy shared`.
+        {
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "CARGO_INCREMENTAL=0"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+        } >> "$GITHUB_ENV"
 
     - name: Point Cargo at sccache, shared R2 cache
       if: steps.decide.outputs.backend == 'r2'
@@ -158,6 +170,8 @@ runs:
           echo "SCCACHE_S3_USE_SSL=true"
           echo "SCCACHE_S3_KEY_PREFIX=${R2_KEY_PREFIX}"
           echo "RUSTC_WRAPPER=sccache"
+          echo "CARGO_INCREMENTAL=0"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
           echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}"
           echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}"
         } >> "$GITHUB_ENV"
