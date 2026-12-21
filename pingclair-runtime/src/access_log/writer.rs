@@ -75,13 +75,8 @@ fn flush_writer(writer: &LogWriter, deadline: Instant) -> bool {
             Err(TrySendError::Disconnected(_)) => return false,
         }
     }
-    if wait
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .is_err()
-    {
-        return false;
-    }
-    true
+    wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
 }
 
 pub(super) fn run(

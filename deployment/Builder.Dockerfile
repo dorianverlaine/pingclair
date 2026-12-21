@@ -88,7 +88,7 @@ RUN arch="$(uname -m)" \
         "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init" \
     && printf '%s  %s\n' "${rustup_sha256}" /tmp/rustup-init | sha256sum -c - \
     && chmod +x /tmp/rustup-init \
-    && /tmp/rustup-init -y --profile minimal --default-toolchain 1.99.0 \
+    && /tmp/rustup-init -y --profile minimal --default-toolchain 1.100.1 \
         -c rustfmt -c clippy \
     && rm -f /tmp/rustup-init \
     && cargo --version \

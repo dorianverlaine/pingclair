@@ -330,6 +330,7 @@ fn merge_globals(
     let pingclair_core::config::GlobalConfig {
         email,
         storage_path,
+        cert_export_dir,
         pki,
         skip_install_trust,
         ocsp_stapling_off,
@@ -370,6 +371,10 @@ fn merge_globals(
     if storage_path.is_some() {
         claims.claim("storage_path", path)?;
         into.storage_path = storage_path;
+    }
+    if cert_export_dir.is_some() {
+        claims.claim("cert_export_dir", path)?;
+        into.cert_export_dir = cert_export_dir;
     }
     if !pki.is_empty() {
         claims.claim("pki", path)?;

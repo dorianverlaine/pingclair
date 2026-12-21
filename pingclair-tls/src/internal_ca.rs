@@ -169,11 +169,21 @@ pub struct InternalCa {
 impl InternalCa {
     /// 🏗️ Creates a lazy local authority rooted below the shared TLS store.
     pub fn new(store_path: impl AsRef<Path>) -> Self {
+        Self::with_export_path(store_path, None)
+    }
+
+    /// 📤 Creates a lazy local authority that also exports issued leaves to
+    /// `export_path` as `<dir>/<domain>/{fullchain,privkey}.pem` pairs.
+    pub fn with_export_path(store_path: impl AsRef<Path>, export_path: Option<PathBuf>) -> Self {
         let store_path = store_path.as_ref();
         Self {
             authority_directory: store_path.join(AUTHORITY_DIRECTORY),
             legacy_directory: store_path.join(LEGACY_AUTHORITY_DIRECTORY),
-            certificates: CertStore::site_directories(store_path.join(CERTIFICATES_DIRECTORY)),
+            certificates: CertStore::site_directories(store_path.join(CERTIFICATES_DIRECTORY))
+                .with_export_path(export_path)
+                // 🚦 Export only actively requested internal domains so stale
+                // local leaves cannot overwrite a site that moved to public ACME.
+                .with_export_on_init(false),
             state: Mutex::new(AuthorityState::default()),
         }
     }
@@ -192,6 +202,7 @@ impl InternalCa {
             // CA's certificates, which this path never touches.
             && !certificate.needs_renewal(crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO)
         {
+            self.certificates.ensure_exported(&certificate).await?;
             return Ok(certificate);
         }
 

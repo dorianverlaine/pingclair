@@ -101,6 +101,7 @@ impl TlsManager {
         let challenge_handler =
             Arc::new(PersistentChallengeHandler::new(challenge_storage_path).await?);
 
+        let export_path = config.as_ref().and_then(|c| c.export_path.clone());
         let auto_https = if let Some(config) = config {
             let store = Arc::new(CertStore::from_auto_https(&config, store_path));
             // 📁 A fresh process must see certificates persisted by earlier
@@ -117,7 +118,7 @@ impl TlsManager {
             auto_https,
             challenge_handler: challenge_handler.clone() as Arc<dyn ChallengeHandler>,
             manual_pem_certs: RwLock::new(HashMap::new()),
-            internal_ca: Arc::new(InternalCa::new(store_path)),
+            internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
             public_issuance_domains: RwLock::new(HashSet::new()),
             cached_certs: RwLock::new(HashMap::new()),
@@ -135,6 +136,7 @@ impl TlsManager {
     ) -> Self {
         let challenge_handler = Arc::new(MemoryChallengeHandler::new());
 
+        let export_path = config.as_ref().and_then(|c| c.export_path.clone());
         let auto_https = if let Some(config) = config {
             let store = Arc::new(CertStore::from_auto_https(&config, store_path));
             Some(Arc::new(AutoHttps::new(config, store)))
@@ -146,7 +148,7 @@ impl TlsManager {
             auto_https,
             challenge_handler: challenge_handler.clone() as Arc<dyn ChallengeHandler>,
             manual_pem_certs: RwLock::new(HashMap::new()),
-            internal_ca: Arc::new(InternalCa::new(store_path)),
+            internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
             public_issuance_domains: RwLock::new(HashSet::new()),
             cached_certs: RwLock::new(HashMap::new()),
@@ -185,8 +187,10 @@ impl TlsManager {
         store_path: &std::path::Path,
         issuer: Arc<dyn crate::acme::CertificateIssuer>,
     ) -> Self {
+        let export_path = config.export_path.clone();
         let store = Arc::new(CertStore::from_auto_https(&config, store_path));
         let mut manager = Self::new_with_memory_challenges(None, store_path);
+        manager.internal_ca = Arc::new(InternalCa::with_export_path(store_path, export_path));
         manager.auto_https = Some(Arc::new(AutoHttps::with_issuer(config, store, issuer)));
         manager
     }

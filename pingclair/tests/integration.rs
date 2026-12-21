@@ -91,6 +91,9 @@ mod response_replace;
 #[path = "integration/cert_store_migration.rs"]
 mod cert_store_migration;
 
+#[path = "integration/cert_export_dir.rs"]
+mod cert_export_dir;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

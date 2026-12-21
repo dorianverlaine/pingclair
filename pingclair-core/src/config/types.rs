@@ -181,6 +181,13 @@ pub struct GlobalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_path: Option<String>,
 
+    /// 📤 Directory where durable certificates are also published as plain PEM
+    /// pairs (`<dir>/<domain>/{fullchain,privkey}.pem`), named by the global
+    /// `cert_export_dir <path>` option. Off by default because turning it on
+    /// writes a second copy of every managed private key to disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_export_dir: Option<String>,
+
     /// 🏛️ Certificate authorities declared by the global `pki` block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pki: Vec<PkiAuthority>,
@@ -598,6 +605,7 @@ impl Default for GlobalConfig {
         Self {
             email: None,
             storage_path: None,
+            cert_export_dir: None,
             metrics_options: MetricsOptions::default(),
             pki: Vec::new(),
             skip_install_trust: false,

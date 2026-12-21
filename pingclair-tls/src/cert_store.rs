@@ -223,6 +223,21 @@ pub struct CertStore {
     /// ⚡ Empty is the overwhelmingly common case and is checked first before
     /// hashing during handshakes.
     per_domain_renewal_window: HashMap<String, f64>,
+
+    /// 📤 Optional directory where durable certificates are also published as
+    /// plain `<path>/<safe_site>/{fullchain,privkey}.pem` copies.
+    export_path: Option<PathBuf>,
+
+    /// 🚦 Whether `init()` exports already-stored leaves immediately. Public
+    /// stores keep this on so hydrated/migrated certs publish at startup;
+    /// `InternalCa` turns it off so stale local leaves cannot overwrite an
+    /// active public export for a site that migrated off `tls internal`.
+    export_on_init: bool,
+
+    /// 🔒 Serializes disk mutations (`store`, `remove`, export) so overlapping
+    /// renewals never interleave a new key with an old chain or resurrect a
+    /// deleted certificate.
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CertStore {
@@ -255,6 +270,9 @@ impl CertStore {
             cache: Arc::new(RwLock::new(HashMap::new())),
             renewal_window_ratio: crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
             per_domain_renewal_window: HashMap::new(),
+            export_path: None,
+            export_on_init: true,
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -276,11 +294,14 @@ impl CertStore {
             cache: Arc::new(RwLock::new(HashMap::new())),
             renewal_window_ratio,
             per_domain_renewal_window: HashMap::new(),
+            export_path: None,
+            export_on_init: true,
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    /// 🔄 A store configured with the renewal windows and ACME directory URL
-    /// selected by `config`.
+    /// 🔄 A store configured with the renewal windows, export path, and ACME
+    /// directory URL selected by `config`.
     pub fn from_auto_https(
         config: &crate::auto_https::AutoHttpsConfig,
         path: impl AsRef<Path>,
@@ -288,7 +309,35 @@ impl CertStore {
         let mut store =
             Self::with_issuer_directory(path, config.renewal_window_ratio, config.directory_url());
         store.per_domain_renewal_window = config.renewal_windows.clone();
+        store.export_path = config.export_path.clone();
         store
+    }
+
+    /// 📤 Configures an optional directory where durable certificates are also
+    /// published as plain `<dir>/<safe_site>/{fullchain,privkey}.pem` pairs.
+    pub fn with_export_path(mut self, export_path: Option<PathBuf>) -> Self {
+        self.export_path = export_path;
+        self
+    }
+
+    /// 🚦 Controls whether `init()` exports already-stored leaves immediately.
+    pub(crate) fn with_export_on_init(mut self, export_on_init: bool) -> Self {
+        self.export_on_init = export_on_init;
+        self
+    }
+
+    /// 📤 Exports an active certificate when `export_path` is enabled, without
+    /// rewriting the primary store files.
+    pub(crate) async fn ensure_exported(&self, cert: &Certificate) -> Result<(), CertStoreError> {
+        let Some(export_root) = &self.export_path else {
+            return Ok(());
+        };
+        let Some(primary) = cert.domains.first() else {
+            return Ok(());
+        };
+        let _guard = self.mutation_lock.lock().await;
+        let stem = validated_safe_key(primary)?;
+        publish_exported_pair(export_root, &stem, cert).await
     }
 
     /// 🔄 The renewal window this store applies by default.
@@ -374,6 +423,17 @@ impl CertStore {
         }
 
         let count = loaded.len();
+        if self.export_on_init
+            && let Some(export_root) = &self.export_path
+        {
+            let _guard = self.mutation_lock.lock().await;
+            for certificate in &loaded {
+                if let Some(primary) = certificate.domains.first() {
+                    let stem = validated_safe_key(primary)?;
+                    publish_exported_pair(export_root, &stem, certificate).await?;
+                }
+            }
+        }
         let mut cache = self.cache.write().await;
         for certificate in loaded {
             for domain in &certificate.domains {
@@ -398,6 +458,7 @@ impl CertStore {
             .ok_or_else(|| CertStoreError::Invalid("Certificate has no domains".to_string()))?
             .clone();
 
+        let _guard = self.mutation_lock.lock().await;
         let stem = validated_safe_key(&primary_domain)?;
         tracing::debug!("💾 Persisting certificate for {}", primary_domain);
         self.refuse_collision(&primary_domain, &stem).await?;
@@ -419,9 +480,18 @@ impl CertStore {
 
         write_site_directory(&self.certificates_path, &stem, &stored_cert).await?;
 
-        let mut cache = self.cache.write().await;
-        for domain in &stored_cert.domains {
-            cache.insert(domain.clone(), stored_cert.clone());
+        // 💾 Commit the primary store update to the in-memory cache before
+        // publishing the secondary export pair so an export I/O error never
+        // leaves the cache out of step with the durable store.
+        {
+            let mut cache = self.cache.write().await;
+            for domain in &stored_cert.domains {
+                cache.insert(domain.clone(), stored_cert.clone());
+            }
+        }
+
+        if let Some(export_root) = &self.export_path {
+            publish_exported_pair(export_root, &stem, &stored_cert).await?;
         }
 
         tracing::info!("💾 Certificate stored successfully: {}", primary_domain);
@@ -497,21 +567,33 @@ impl CertStore {
     pub async fn remove(&self, domain: &str) -> Result<(), CertStoreError> {
         tracing::info!("🗑️ Requested removal of certificate for {}", domain);
 
-        let mut cache = self.cache.write().await;
+        let _guard = self.mutation_lock.lock().await;
+        let cert = { self.cache.read().await.get(domain).cloned() };
 
-        if let Some(cert) = cache.get(domain).cloned() {
-            if let Some(primary) = cert.domains.first() {
-                let key = validated_safe_key(primary)?;
-                // 🧹 Remove the whole site directory so no orphaned `.crt` or
-                // `.key` remains on disk without its siblings.
-                let directory = self.certificates_path.join(&key);
-                if directory.exists() {
-                    tokio::fs::remove_dir_all(&directory).await?;
+        if let Some(cert) = cert {
+            let key = match cert.domains.first() {
+                Some(primary) => {
+                    let key = validated_safe_key(primary)?;
+                    // 🧹 Remove the whole site directory so no orphaned `.crt` or
+                    // `.key` remains on disk without its siblings.
+                    let directory = self.certificates_path.join(&key);
+                    if directory.exists() {
+                        tokio::fs::remove_dir_all(&directory).await?;
+                    }
+                    Some(key)
+                }
+                None => None,
+            };
+
+            {
+                let mut cache = self.cache.write().await;
+                for d in &cert.domains {
+                    cache.remove(d);
                 }
             }
 
-            for d in &cert.domains {
-                cache.remove(d);
+            if let (Some(key), Some(export_root)) = (key, &self.export_path) {
+                remove_exported_pair(export_root, &key).await?;
             }
 
             tracing::info!("🗑️ Certificate deleted for {}", domain);
@@ -688,6 +770,141 @@ pub(super) async fn write_site_directory(
         (directory.join(format!("{stem}.json")), json.into_bytes()),
     ])
     .await
+}
+
+/// 📤 Publishes `<export_root>/<stem>/{privkey,fullchain}.pem` as atomic
+/// regular-file copies (`0600` key, `0644` chain). Unchanged pairs keep their
+/// existing inodes and mtimes so downstream path watchers stay quiet.
+async fn publish_exported_pair(
+    export_root: &Path,
+    stem: &str,
+    cert: &Certificate,
+) -> Result<(), CertStoreError> {
+    let export_root = export_root.to_path_buf();
+    let stem = stem.to_string();
+    let key_bytes = cert.key_pem.clone().into_bytes();
+    let chain_bytes = cert.cert_pem.clone().into_bytes();
+
+    tokio::task::spawn_blocking(move || {
+        reject_symlink_path(&export_root, "certificate export directory")?;
+        std::fs::create_dir_all(&export_root)?;
+
+        let domain_dir = export_root.join(&stem);
+        if let Ok(meta) = std::fs::symlink_metadata(&domain_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(CertStoreError::Invalid(format!(
+                    "refusing to export certificate through symlink {}",
+                    domain_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CertStoreError::Invalid(format!(
+                    "certificate export destination is not a directory: {}",
+                    domain_dir.display()
+                )));
+            }
+        } else {
+            std::fs::create_dir_all(&domain_dir)?;
+        }
+
+        let key_path = domain_dir.join("privkey.pem");
+        let chain_path = domain_dir.join("fullchain.pem");
+        let key_matches = exported_file_matches(&key_path, &key_bytes, 0o600);
+        let chain_matches = exported_file_matches(&chain_path, &chain_bytes, 0o644);
+        if key_matches && chain_matches {
+            return Ok(());
+        }
+
+        if !key_matches {
+            crate::secure_file::write_private_file(&key_path, &key_bytes)?;
+        }
+        if !chain_matches {
+            crate::secure_file::write_public_file(&chain_path, &chain_bytes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        CertStoreError::Io(std::io::Error::other(format!(
+            "certificate exporter failed: {error}"
+        )))
+    })?
+}
+
+/// 🧹 Removes `<export_root>/<stem>` when a certificate leaves the store.
+/// Symlinks are unlinked directly rather than followed.
+async fn remove_exported_pair(export_root: &Path, stem: &str) -> Result<(), CertStoreError> {
+    let export_root = export_root.to_path_buf();
+    let stem = stem.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        reject_symlink_path(&export_root, "certificate export directory")?;
+        let trimmed_root = crate::secure_file::strip_trailing_slashes(&export_root);
+        let domain_dir = trimmed_root.join(&stem);
+        let meta = match std::fs::symlink_metadata(&domain_dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(CertStoreError::Io(error)),
+        };
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&domain_dir)?;
+        } else if meta.is_dir() {
+            std::fs::remove_dir_all(&domain_dir)?;
+        } else {
+            std::fs::remove_file(&domain_dir)?;
+        }
+        #[cfg(unix)]
+        if let Ok(root_meta) = std::fs::symlink_metadata(&trimmed_root)
+            && !root_meta.file_type().is_symlink()
+            && root_meta.is_dir()
+        {
+            std::fs::File::open(&trimmed_root)?.sync_all()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        CertStoreError::Io(std::io::Error::other(format!(
+            "certificate export removal failed: {error}"
+        )))
+    })?
+}
+
+/// 🛡️ Refuses an existing symlink at `path` before creating or writing below it.
+fn reject_symlink_path(path: &Path, label: &str) -> Result<(), CertStoreError> {
+    let trimmed = crate::secure_file::strip_trailing_slashes(path);
+    if let Ok(meta) = std::fs::symlink_metadata(&trimmed)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CertStoreError::Invalid(format!(
+            "refusing to use symlink as {label}: {}",
+            trimmed.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 🔍 Returns true when `path` is already a regular file with exact contents and Unix mode.
+fn exported_file_matches(path: &Path, expected: &[u8], expected_mode: u32) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    if meta.len() != expected.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != expected_mode {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_mode;
+    std::fs::read(path).is_ok_and(|bytes| bytes == expected)
 }
 
 /// 🔒 Writes each file through the private-material writer, off the reactor.
@@ -1499,5 +1716,287 @@ mod tests {
         assert!(validated_safe_key("").is_err());
         assert!(validated_safe_key("..").is_err());
         assert!(validated_safe_key(".!.").is_err());
+    }
+
+    #[tokio::test]
+    async fn export_path_unset_leaves_store_tree_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let store = CertStore::new(root.path());
+        store.init().await.unwrap();
+
+        let (cert_pem, key_pem) = self_signed("quiet.example");
+        store
+            .store(&Certificate {
+                cert_pem,
+                key_pem,
+                domains: vec!["quiet.example".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(collect_with_extension(root.path(), "pem").is_empty());
+        assert_eq!(
+            collect_with_extension(root.path(), "crt"),
+            vec![
+                "certificates/acme-v02.api.letsencrypt.org-directory/quiet.example/quiet.example.crt"
+            ]
+        );
+        store.remove("quiet.example").await.unwrap();
+        assert!(collect_with_extension(root.path(), "crt").is_empty());
+    }
+
+    #[tokio::test]
+    async fn export_path_writes_modes_handles_wildcards_and_cleans_up_on_remove() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let store = CertStore::new(store_dir.path())
+            .with_export_path(Some(export_dir.path().to_path_buf()));
+        store.init().await.unwrap();
+
+        let (cert_pem, key_pem) = self_signed("*.example.com");
+        store
+            .store(&Certificate {
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                domains: vec!["*.example.com".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: None,
+            })
+            .await
+            .unwrap();
+
+        let domain_dir = export_dir.path().join("wildcard_.example.com");
+        let chain_path = domain_dir.join("fullchain.pem");
+        let key_path = domain_dir.join("privkey.pem");
+        assert!(chain_path.is_file());
+        assert!(key_path.is_file());
+        assert!(
+            !std::fs::symlink_metadata(&chain_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&chain_path).unwrap(), cert_pem);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_pem);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&chain_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            assert_eq!(
+                std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        store.remove("*.example.com").await.unwrap();
+        assert!(!domain_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn export_path_replaces_atomically_under_concurrent_readers() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let store = CertStore::new(store_dir.path())
+            .with_export_path(Some(export_dir.path().to_path_buf()));
+        store.init().await.unwrap();
+
+        let pair_a = self_signed("rotate.example");
+        let pair_b = self_signed("rotate.example");
+        store
+            .store(&Certificate {
+                cert_pem: pair_a.0.clone(),
+                key_pem: pair_a.1.clone(),
+                domains: vec!["rotate.example".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: None,
+            })
+            .await
+            .unwrap();
+
+        let domain_dir = export_dir.path().join("rotate.example");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            let chain_path = domain_dir.join("fullchain.pem");
+            let key_path = domain_dir.join("privkey.pem");
+            let valid_chains = [pair_a.0.clone(), pair_b.0.clone()];
+            let valid_keys = [pair_a.1.clone(), pair_b.1.clone()];
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let chain = std::fs::read_to_string(&chain_path).unwrap();
+                    let key = std::fs::read_to_string(&key_path).unwrap();
+                    assert!(
+                        valid_chains.contains(&chain),
+                        "observed torn or unexpected fullchain.pem ({} bytes)",
+                        chain.len()
+                    );
+                    assert!(
+                        valid_keys.contains(&key),
+                        "observed torn or unexpected privkey.pem ({} bytes)",
+                        key.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+
+        for round in 0..60 {
+            let (cert_pem, key_pem) = if round % 2 == 0 { &pair_b } else { &pair_a };
+            store
+                .store(&Certificate {
+                    cert_pem: cert_pem.clone(),
+                    key_pem: key_pem.clone(),
+                    domains: vec!["rotate.example".to_string()],
+                    expires_at: 4_000_000_000,
+                    issuer_data: None,
+                })
+                .await
+                .unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(&domain_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn export_path_hydrates_legacy_migration_and_is_idempotent() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = self_signed("migrated.example");
+        std::fs::write(
+            store_dir.path().join("migrated_example.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "cert_pem": cert_pem,
+                "key_pem": key_pem,
+                "domains": ["migrated.example"],
+                "expires_at": 4_000_000_000i64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = CertStore::new(store_dir.path())
+            .with_export_path(Some(export_dir.path().to_path_buf()));
+        store.init().await.unwrap();
+
+        let chain_path = export_dir.path().join("migrated.example/fullchain.pem");
+        let key_path = export_dir.path().join("migrated.example/privkey.pem");
+        assert_eq!(std::fs::read_to_string(&chain_path).unwrap(), cert_pem);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_pem);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let chain_meta_before = std::fs::metadata(&chain_path).unwrap();
+            let key_meta_before = std::fs::metadata(&key_path).unwrap();
+
+            let store2 = CertStore::new(store_dir.path())
+                .with_export_path(Some(export_dir.path().to_path_buf()));
+            store2.init().await.unwrap();
+
+            let chain_meta_after = std::fs::metadata(&chain_path).unwrap();
+            let key_meta_after = std::fs::metadata(&key_path).unwrap();
+            assert_eq!(chain_meta_before.ino(), chain_meta_after.ino());
+            assert_eq!(chain_meta_before.mtime(), chain_meta_after.mtime());
+            assert_eq!(key_meta_before.ino(), key_meta_after.ino());
+            assert_eq!(key_meta_before.mtime(), key_meta_after.mtime());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_path_refuses_symlinks_on_store_and_unlinks_without_following_on_remove() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim_file = victim_dir.path().join("keep.txt");
+        std::fs::write(&victim_file, "untouched").unwrap();
+
+        let link_path = export_dir.path().join("evil.example");
+        std::os::unix::fs::symlink(victim_dir.path(), &link_path).unwrap();
+
+        let store = CertStore::new(store_dir.path())
+            .with_export_path(Some(export_dir.path().to_path_buf()));
+        store.init().await.unwrap();
+
+        let (cert_pem, key_pem) = self_signed("evil.example");
+        let err = store
+            .store(&Certificate {
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                domains: vec!["evil.example".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: None,
+            })
+            .await
+            .expect_err("symlink export directory must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!victim_dir.path().join("privkey.pem").exists());
+        assert!(!victim_dir.path().join("fullchain.pem").exists());
+
+        // 🧹 Direct removal of a certificate whose export path is a symlink must
+        // remove only the symlink and leave the target directory untouched.
+        remove_exported_pair(export_dir.path(), "evil.example")
+            .await
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&link_path).is_err());
+        assert!(victim_file.is_file());
+        assert_eq!(std::fs::read_to_string(&victim_file).unwrap(), "untouched");
+
+        // 🛡️ A symlinked export root (including with a trailing slash) must be
+        // refused during both publish and removal without touching the target.
+        let root_link_parent = tempfile::tempdir().unwrap();
+        let root_victim = tempfile::tempdir().unwrap();
+        let victim_domain_dir = root_victim.path().join("victim.example");
+        std::fs::create_dir_all(&victim_domain_dir).unwrap();
+        std::fs::write(victim_domain_dir.join("keep.pem"), "stay").unwrap();
+        let root_link = root_link_parent.path().join("export-link");
+        std::os::unix::fs::symlink(root_victim.path(), &root_link).unwrap();
+        let root_link_with_slash = PathBuf::from(format!("{}/", root_link.display()));
+
+        assert!(
+            publish_exported_pair(
+                &root_link_with_slash,
+                "victim.example",
+                &Certificate {
+                    cert_pem,
+                    key_pem,
+                    domains: vec!["victim.example".to_string()],
+                    expires_at: 4_000_000_000,
+                    issuer_data: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            remove_exported_pair(&root_link_with_slash, "victim.example")
+                .await
+                .is_err()
+        );
+        assert!(victim_domain_dir.join("keep.pem").is_file());
     }
 }

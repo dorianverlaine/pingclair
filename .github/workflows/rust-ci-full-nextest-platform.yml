@@ -62,11 +62,11 @@ jobs:
 
       - name: Build the real binary for integration tests
         run: |
-          cargo +1.99.0 build --locked --profile ${{ inputs.profile }} --target ${{ inputs.target }} -p pingclair --bin pingclair
+          cargo +1.100.1 build --locked --profile ${{ inputs.profile }} --target ${{ inputs.target }} -p pingclair --bin pingclair
 
       - name: Build nextest archive
         run: |
-          cargo +1.99.0 nextest archive \
+          cargo +1.100.1 nextest archive \
             --locked \
             --archive-file "${RUNNER_TEMP}/${NEXTEST_ARCHIVE_FILE}" \
             --target ${{ inputs.target }} \
@@ -165,7 +165,7 @@ jobs:
           RUST_MIN_STACK: "8388608"
         run: |
           # 🧪 Each partition runs once; no WebSocket retry exemption remains.
-          cargo +1.99.0 nextest run \
+          cargo +1.100.1 nextest run \
             --no-fail-fast \
             --profile ci \
             --archive-file "${RUNNER_TEMP}/nextest-archive/${NEXTEST_ARCHIVE_FILE}" \

@@ -26,7 +26,7 @@ authors = ["Dorian Verlaine <dorian@pingclair.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/dorianverlaine/pingclair"
 homepage = "https://pingclair.com"
-rust-version = "1.99"
+rust-version = "1.100"
 
 [workspace.lints.rust]
 # 🛡️ The lint table exists so every crate can opt in through

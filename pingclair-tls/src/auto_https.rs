@@ -77,6 +77,10 @@ pub struct AutoHttpsConfig {
 
     /// HSTS `preload` directive.
     pub hsts_preload: bool,
+
+    /// 📤 Optional directory where durable certificates are also published as
+    /// plain `<path>/<domain>/{fullchain,privkey}.pem` pairs.
+    pub export_path: Option<std::path::PathBuf>,
 }
 
 impl Default for AutoHttpsConfig {
@@ -92,6 +96,7 @@ impl Default for AutoHttpsConfig {
             hsts_max_age: 31536000, // 1 year recommendation
             hsts_include_subdomains: true,
             hsts_preload: false,
+            export_path: None,
         }
     }
 }
