@@ -27,7 +27,8 @@ COPY pingclair-tls/Cargo.toml ./pingclair-tls/
 
 # 🧊 Pre-compile external and vendored dependencies in their own layer so
 # source-only edits reuse BoringSSL, quiche, jemalloc, and Pingora from the
-# BuildKit cache; stub workspace fingerprints are wiped immediately after.
+# BuildKit cache; `cargo clean -p` removes the stub workspace units cleanly
+# across Cargo target-directory layouts.
 RUN mkdir -p pingclair/src pingclair-core/benches pingclair-l4/benches \
     && printf 'fn main() {}\n' > pingclair/src/main.rs \
     && printf 'fn main() {}\n' > pingclair-core/benches/router.rs \
@@ -38,11 +39,11 @@ RUN mkdir -p pingclair/src pingclair-core/benches pingclair-l4/benches \
          mkdir -p "${crate}/src" && printf 'pub fn _dep_warm() {}\n' > "${crate}/src/lib.rs"; \
        done \
     && cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
-    && rm -rf pingclair*/src pingclair-core/benches pingclair-l4/benches \
-         /cache/cargo-target/release/.fingerprint/pingclair* \
-         /cache/cargo-target/release/deps/libpingclair* \
-         /cache/cargo-target/release/deps/pingclair* \
-         /cache/cargo-target/release/pingclair*
+    && cargo +1.100.1 clean --release --locked \
+         -p pingclair -p pingclair-api -p pingclair-config -p pingclair-core \
+         -p pingclair-fastcgi -p pingclair-l4 -p pingclair-proxy -p pingclair-runtime \
+         -p pingclair-static -p pingclair-tls \
+    && rm -rf pingclair*/src pingclair-core/benches pingclair-l4/benches
 
 COPY . .
 
@@ -51,7 +52,8 @@ COPY . .
 # 🦀 Explicit toolchain pin so a pull request bumping Rust builds against the
 # new compiler even while the published `:v1` builder image still holds the
 # previous one; once `:v1` republishes on `main`, the pin is already installed.
-RUN cargo +1.100.1 build --release --locked -p pingclair --bin pingclair
+RUN cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
+    && /cache/cargo-target/release/pingclair version | grep -q '^v'
 
 # 🚀 Runtime Stage — same pinned LTS as the builder and the CI runners.
 FROM ubuntu:24.04
