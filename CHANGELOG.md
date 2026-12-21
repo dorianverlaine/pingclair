@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.3.0-alpha.6] - 2026-12-22
+
 ### ✨ Added
 
 - 🔐 **Custom ACME CA directories, trust roots, and `preferred_chains` (`#301`).** Added global `acme_ca`, `acme_ca_root`, and `preferred_chains` options plus per-site `tls { ca <url>; ca_root <path>; preferred_chains { smallest | root_common_name <cn> | any_common_name <cn> } }` for private and alternate ACME CAs (such as Step-CA and Pebble). ACME accounts are isolated per directory under `<store>/acme/<issuer_key>/account.json` (with legacy fallback strictly for matching built-in Let's Encrypt URLs), and certificates are isolated per issuer under `certificates/<issuer_key>/<site>/`. A bounded `1 MiB` HTTPS-only ACME HTTP client enforces configured trust roots (replacing WebPKI roots when `acme_ca_root` or `ca_root` is set), enforces same-origin guards on redirects and links, and selects RFC 8288 `rel="alternate"` chains matching `certmagic v0.25.6` semantics. `on_demand_tls` and `tls { on_demand }` remain refused at load time.
