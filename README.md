@@ -5,7 +5,7 @@
 **A Rust web server and reverse proxy built on Cloudflare Pingora.**
 
 [![Documentation](https://img.shields.io/badge/docs-pingclair.com-blue.svg)](https://pingclair.com)
-[![Release](https://img.shields.io/github/v/release/dorianverlaine/pingclair?include_prereleases)](https://github.com/dorianverlaine/pingclair/releases/latest)
+[![Release](https://img.shields.io/github/v/release/dorianverlaine/pingclair?include_prereleases)](https://github.com/dorianverlaine/pingclair/releases)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 </div>
@@ -27,16 +27,21 @@ kind of option, under nginx's name when nginx has the concept — `deny`,
 `send_timeout`, `keepalive_requests`, `negotiate markdown`
 ([examples/extensions.pingclair](examples/extensions.pingclair)).
 
-The latest stable release is `v0.2.4`, the newest patch on the 0.2 line. The
-[`v0.3.0-alpha.1` preview](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.1)
-adds the first Layer 4 and broader 0.3 feature set. Review the
+The latest stable release is `v0.2.5`, the newest patch on the 0.2 line. The
+[`v0.3.0-alpha.6` preview](https://github.com/dorianverlaine/pingclair/releases/tag/v0.3.0-alpha.6)
+ships the current 0.3 feature set, including Layer 4 TCP routing with outbound
+PROXY protocol `v1`/`v2`, in-process `jwt` authentication, the full DNS-01
+provider family, `format transform` and `trace`, outbound HTTP `proxy_protocol`,
+streaming `replace` and `replace_status`, Caddy's three-file public certificate
+layout, optional `cert_export_dir` PEM export, and custom ACME CAs. Review the
 [project status](https://pingclair.com/project/status/) before choosing either
 channel for production. Pingclair is pre-1.0: a minor version is where breaking
 changes live, and a patch release promises nothing breaks.
 
-🔌 The [`v0.3.0-alpha.1` preview](https://pingclair.com/guides/layer4/) supports TCP forwarding with TLS
-ClientHello SNI/ALPN and source-IP routing. TLS passes through unchanged; it is
-not terminated.
+🔌 The [0.3 preview](https://pingclair.com/guides/layer4/) supports TCP forwarding with TLS
+ClientHello SNI/ALPN and source-IP routing, plus outbound HAProxy PROXY protocol
+`v1`/`v2` headers on `layer4` `proxy` routes. TLS passes through unchanged; it
+is not terminated.
 Opt-in connection access logs and `l4_*` metrics report traffic and session outcomes.
 L4 admission defaults to 1024 sessions per listener (`max_connections`) and
 a fixed process ceiling of 4096 sessions, including preread and upstream dialing.
@@ -54,22 +59,30 @@ See the [L4 boundaries](docs/guardrails/layer4.md) for syntax and current limits
 
 - **HTTP/1.1, HTTP/2, and HTTP/3** — Serve all three protocols from one
   configuration, with QUIC provided by Cloudflare quiche.
-- **Automatic HTTPS** — Obtain public certificates through ACME, operate a
-  persistent internal certificate authority, or load certificates from files.
+- **Automatic HTTPS** — Obtain public certificates through ACME (including
+  custom CAs via `acme_ca`, `acme_ca_root`, and `preferred_chains`), use
+  built-in DNS-01 providers (`cloudflare`, `alidns`, `dnspod`, `route53`,
+  `digitalocean`, `hetzner`, `desec`, `duckdns`, `rfc2136`, and `exec`), store
+  public certificates in Caddy's three-file layout, optionally export plain PEM
+  pairs with `cert_export_dir`, operate a persistent internal certificate
+  authority, or load certificates from files.
 - **Reverse proxying** — Route to multiple upstreams with load-balancing
-  policies, active health checks, retries, circuit breakers, and bounded
-  overload queues.
+  policies, active health checks, retries, circuit breakers, bounded overload
+  queues, outbound HAProxy `proxy_protocol` `v1`/`v2`, streaming `replace` and
+  `replace_status`, and in-process `jwt` authentication.
   HTTP/3 cancellation releases upstream requests even while the origin is idle.
 - **Layer 4 TCP routing** — Forward raw TCP by TLS SNI, ALPN, or source address
-  with bounded admission, static or dynamic DNS upstreams, session logs, and
-  `l4_*` metrics. TLS remains end to end.
+  with outbound `proxy_protocol` `v1`/`v2` headers, bounded admission, static or
+  dynamic DNS upstreams, session logs, and `l4_*` metrics. TLS remains end to
+  end.
 - **Static files and FastCGI** — Serve files with conditional and range
   requests, apply gzip or Zstandard compression, and run PHP through FastCGI.
   Canonical file and directory redirects preserve queries and stay on the same origin.
 - **Fail-closed configuration** — Validate policy before publication and keep
   the last-known-good configuration when a reload cannot be applied safely.
-- **Operational visibility** — Export Prometheus metrics and structured access
-  logs without requiring an external module. Standard HTTP and Admin metric
+- **Operational visibility** — Export Prometheus metrics, structured JSON and
+  `format transform` access logs, and route-scoped `trace` inspection without
+  requiring an external module. Standard HTTP and Admin metric
   families use Caddy's `caddy_*` names; additional runtime metrics retain
   `pingclair_*` names. See the [metric name mapping](CHANGELOG.md#-admin-config-reads-and-metric-names-follow-caddy).
 
@@ -85,8 +98,9 @@ and `pc` commands:
 curl -fsSL https://pingclair.com/install.sh | sudo bash
 ```
 
-The default installer selects the latest stable release, currently `v0.2.4`.
-The alpha preview uses the same installer and the R2 prerelease channel:
+The default installer selects the latest stable release, currently `v0.2.5`.
+The alpha preview uses the same installer and the R2 prerelease channel,
+currently `v0.3.0-alpha.6`:
 
 ```bash
 curl -fsSL https://releases.pingclair.com/pingclair/install.sh | sudo bash -s -- --prerelease
@@ -338,10 +352,11 @@ methodology.
 | [Project status](https://pingclair.com/project/status/) | Release support, unsupported names, known limitations, and upcoming changes. |
 | [Benchmarks](https://pingclair.com/project/benchmarks/) | Current results, test conditions, and interpretation limits. |
 
-DNS-01 providers for Alibaba Cloud DNS and Tencent Cloud DNSPod ship in this
-repository. [docs/dns01-providers.md](docs/dns01-providers.md) covers the
-credential policies, configuration, wildcard certificates, and troubleshooting
-for both.
+DNS-01 providers (`cloudflare`, `alidns`, `dnspod`, `route53`, `digitalocean`,
+`hetzner`, `desec`, `duckdns`, `rfc2136` with TSIG, and external `exec` hooks)
+ship in this repository. [docs/dns01-providers.md](docs/dns01-providers.md)
+covers credential policies, configuration, wildcard certificates, and
+troubleshooting.
 
 The repository [changelog](CHANGELOG.md) records upgrade-relevant changes on
 `main` and between releases. It should be read before changing a deployed
@@ -353,9 +368,9 @@ the same commands and configuration surface.
 
 ## 📌 Release status
 
-The latest stable version is `v0.2.4`. `v0.3.0-alpha.1` is the first prerelease
-of the 0.3 line; it is published for testing and does not become the `latest`
-channel. `main` continues beyond that tag.
+The latest stable version is `v0.2.5`. `v0.3.0-alpha.6` is the current
+prerelease of the 0.3 line; it is published for testing and does not become the
+`latest` channel. `main` continues beyond that tag.
 
 Important boundaries include:
 
@@ -417,7 +432,7 @@ Capabilities deliberately kept out of this binary and their reasons:
 - **Forward proxy and proxy-camouflage protocols** (`forward_proxy`): a
   `CONNECT` proxy carries open-relay security and administrative boundaries
   distinct from an origin reverse proxy.
-- **Shell execution and process supervision** (`exec`, `supervisor`,
+- **HTTP-path and lifecycle shell execution** (`exec`, `supervisor`,
   command-spawning `webhook`): executing arbitrary commands from configuration or
   HTTP traffic violates the server privilege boundary; systemd or the container
   runtime owns process supervision.
@@ -444,9 +459,9 @@ Useful project resources:
 - [Changelog](CHANGELOG.md) for released and unreleased behavior changes.
 - [CLA](CLA.md) for the one-time contributor agreement.
 
-Security-sensitive reports should follow the repository's published security
-policy when one is available. Do not include credentials, private keys, access
-tokens, or private infrastructure details in a public issue.
+Security-sensitive reports should follow the repository's
+[security policy](.github/SECURITY.md). Do not include credentials, private keys,
+access tokens, or private infrastructure details in a public issue.
 
 ## 📄 License
 
