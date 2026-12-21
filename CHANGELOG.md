@@ -2,14 +2,17 @@
 
 ## [0.3.0-alpha.6] - 2026-12-22
 
-### ✨ Added
+### 🔐 Custom ACME CA directories, trust roots, and `preferred_chains` (`acme_ca`, `acme_ca_root`, `preferred_chains`)
 
-- 🔐 **Custom ACME CA directories, trust roots, and `preferred_chains` (`#301`).** Added global `acme_ca`, `acme_ca_root`, and `preferred_chains` options plus per-site `tls { ca <url>; ca_root <path>; preferred_chains { smallest | root_common_name <cn> | any_common_name <cn> } }` for private and alternate ACME CAs (such as Step-CA and Pebble). ACME accounts are isolated per directory under `<store>/acme/<issuer_key>/account.json` (with legacy fallback strictly for matching built-in Let's Encrypt URLs), and certificates are isolated per issuer under `certificates/<issuer_key>/<site>/`. A bounded `1 MiB` HTTPS-only ACME HTTP client enforces configured trust roots (replacing WebPKI roots when `acme_ca_root` or `ca_root` is set), enforces same-origin guards on redirects and links, and selects RFC 8288 `rel="alternate"` chains matching `certmagic v0.25.6` semantics. `on_demand_tls` and `tls { on_demand }` remain refused at load time.
-- 📤 **Global `cert_export_dir <path>` option for plain PEM pairs (`#366`).** When configured, Pingclair atomically publishes regular-file copies at `<path>/<safe_domain>/fullchain.pem` (mode `0644`) and `<path>/<safe_domain>/privkey.pem` (mode `0600`) whenever a certificate is stored, renewed, or hydrated at startup (including legacy migrations and `tls internal` leaves), and removes `<path>/<safe_domain>/` when a certificate leaves `CertStore`. Off by default because enabling it places a second copy of every managed private key on disk. Symlinked export targets are refused, unchanged pairs keep their existing inodes and mtimes, and paths overlapping `storage file_system` (or its `certificates`, `pki`, and `acme` directories) are rejected in both Pingclairfile and Admin `/load` validation.
+Added global `acme_ca`, `acme_ca_root`, and `preferred_chains` options plus per-site `tls { ca <url>; ca_root <path>; preferred_chains { smallest | root_common_name <cn> | any_common_name <cn> } }` for private and alternate ACME CAs (such as Step-CA and Pebble) (`#301`). ACME accounts are isolated per directory under `<store>/acme/<issuer_key>/account.json` (with legacy fallback strictly for matching built-in Let's Encrypt URLs), and certificates are isolated per issuer under `certificates/<issuer_key>/<site>/`. A bounded `1 MiB` HTTPS-only ACME HTTP client enforces configured trust roots (replacing WebPKI roots when `acme_ca_root` or `ca_root` is set), enforces same-origin guards on redirects and links, and selects RFC 8288 `rel="alternate"` chains matching `certmagic v0.25.6` semantics. `on_demand_tls` and `tls { on_demand }` remain refused at load time.
 
-### 🔄 Changed
+### 📤 Global `cert_export_dir` option for plain PEM pairs
 
-- 🦀 **Building from source now requires Rust 1.100 instead of 1.99.** The workspace's `rust-version` is `1.100`, CI and release workflows pin `1.100.1`, and `scripts/install.sh --main` checks for Rust `1.100+`. The single new Clippy finding (`clippy::needless_bool` in `pingclair-runtime/src/access_log/writer.rs`) was simplified to `.is_ok()`.
+Added global `cert_export_dir <path>` option for plain PEM pairs (`#366`). When configured, Pingclair atomically publishes regular-file copies at `<path>/<safe_domain>/fullchain.pem` (mode `0644`) and `<path>/<safe_domain>/privkey.pem` (mode `0600`) whenever a certificate is stored, renewed, or hydrated at startup (including legacy migrations and `tls internal` leaves), and removes `<path>/<safe_domain>/` when a certificate leaves `CertStore`. Off by default because enabling it places a second copy of every managed private key on disk. Symlinked export targets are refused, unchanged pairs keep their existing inodes and mtimes, and paths overlapping `storage file_system` (or its `certificates`, `pki`, and `acme` directories) are rejected in both Pingclairfile and Admin `/load` validation.
+
+### 🦀 Minimum supported Rust toolchain bumped to 1.100 (`1.100.1` pinned in CI and releases)
+
+Building from source now requires Rust 1.100 instead of 1.99. The workspace's `rust-version` is `1.100`, CI and release workflows pin `1.100.1`, and `scripts/install.sh --main` checks for Rust `1.100+`. The single new Clippy finding (`clippy::needless_bool` in `pingclair-runtime/src/access_log/writer.rs`) was simplified to `.is_ok()`.
 
 ### 📦 Three-file public certificate layout and startup migration
 
