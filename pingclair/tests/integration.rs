@@ -94,6 +94,10 @@ mod cert_store_migration;
 #[path = "integration/cert_export_dir.rs"]
 mod cert_export_dir;
 
+// 🏛️ Custom ACME CA, root trust bundles, and `preferred_chains` (#301).
+#[path = "integration/custom_acme_ca.rs"]
+mod custom_acme_ca;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -7865,56 +7869,73 @@ fn cli_adapt_output_loads_back_through_validate() {
     );
 }
 
-/// 🚫 `adapt` and `validate` agree about `preferred_chains`.
-///
-/// 🤡 They used to disagree, in the direction that hurts: `adapt` exited 0 for
-/// a site using a setting this build cannot honour, and `validate` — the step
-/// that decides whether the server can start — exited 1. A migration script
-/// that checked a Caddyfile with `adapt` therefore got a green light for a
-/// server that would refuse to start, and the refusal arrived after cutover.
-///
-/// 📌 Both commands are asserted here rather than just `adapt`, because the fix
-/// works by making `adapt` run the same validation `validate` does; a change
-/// that closed the gap by loosening `validate` instead would satisfy one half
-/// of this test and fail the other.
+/// 🔗 `adapt` and `validate` agree on valid `preferred_chains` and on
+/// `validate_config` refusals (`acme_ca http://…`).
 #[test]
-fn cli_adapt_and_validate_both_refuse_preferred_chains() {
+fn cli_adapt_and_validate_agree_on_acme_options() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_pingclair");
     let dir = tempfile::tempdir().expect("test directory");
-    let source = dir.path().join("preferred-chains.Caddyfile");
+    let valid_source = dir.path().join("preferred-chains.Caddyfile");
     std::fs::write(
-        &source,
+        &valid_source,
         "{\n\tpreferred_chains smallest\n}\n:8080 {\n\trespond \"hi\"\n}\n",
     )
-    .expect("write the source file");
+    .expect("write valid source file");
+
+    let adapted_ok = Command::new(bin)
+        .args(["adapt", "-c"])
+        .arg(&valid_source)
+        .output()
+        .expect("run adapt");
+    assert!(
+        adapted_ok.status.success(),
+        "adapt must accept valid preferred_chains. stderr: {}",
+        String::from_utf8_lossy(&adapted_ok.stderr)
+    );
+    let validated_ok = Command::new(bin)
+        .arg("validate")
+        .arg(&valid_source)
+        .output()
+        .expect("run validate");
+    assert!(
+        validated_ok.status.success(),
+        "validate must accept valid preferred_chains. stderr: {}",
+        String::from_utf8_lossy(&validated_ok.stderr)
+    );
+
+    let bad_source = dir.path().join("insecure-acme.Caddyfile");
+    std::fs::write(
+        &bad_source,
+        "{\n\tacme_ca http://acme.sandbox.test/directory\n}\n:8080 {\n\trespond \"hi\"\n}\n",
+    )
+    .expect("write invalid source file");
 
     let adapted = Command::new(bin)
         .args(["adapt", "-c"])
-        .arg(&source)
+        .arg(&bad_source)
         .output()
         .expect("run adapt");
     assert!(
         !adapted.status.success(),
-        "adapt must refuse a setting the server cannot honour, instead of \
-         printing a document `run` will reject. stderr: {}",
+        "adapt must refuse an insecure ACME directory URL. stderr: {}",
         String::from_utf8_lossy(&adapted.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&adapted.stderr).contains("preferred_chains"),
-        "the refusal must name the setting: {}",
+        String::from_utf8_lossy(&adapted.stderr).contains("acme_ca"),
+        "the refusal must name acme_ca: {}",
         String::from_utf8_lossy(&adapted.stderr)
     );
 
     let validated = Command::new(bin)
         .arg("validate")
-        .arg(&source)
+        .arg(&bad_source)
         .output()
         .expect("run validate");
     assert!(
         !validated.status.success(),
-        "validate must keep refusing it. stderr: {}",
+        "validate must keep refusing insecure acme_ca. stderr: {}",
         String::from_utf8_lossy(&validated.stderr)
     );
 }

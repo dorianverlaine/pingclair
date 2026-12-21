@@ -507,7 +507,60 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                         &sub.args,
                     )?];
                 }
+                // 🏛️ `acme_ca <directory_url>` selects a custom or staging ACME CA.
+                "acme_ca" => {
+                    if sub.block.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "acme_ca".into(),
+                            "acme_ca takes an HTTPS directory URL, not a block".into(),
+                        ));
+                    }
+                    let [url] = sub.args.as_slice() else {
+                        return Err(AdapterError::ArgumentCount(
+                            "acme_ca".into(),
+                            1,
+                            sub.args.len(),
+                        ));
+                    };
+                    if global.acme_ca.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "acme_ca".into(),
+                            "a second `acme_ca` global option is not allowed".into(),
+                        ));
+                    }
+                    global.acme_ca = Some(url.clone());
+                }
+                // 🔐 `acme_ca_root <pem_file>` trusts a custom PEM root bundle
+                // when connecting to the ACME server.
+                "acme_ca_root" => {
+                    if sub.block.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "acme_ca_root".into(),
+                            "acme_ca_root takes a PEM file path, not a block".into(),
+                        ));
+                    }
+                    let [path] = sub.args.as_slice() else {
+                        return Err(AdapterError::ArgumentCount(
+                            "acme_ca_root".into(),
+                            1,
+                            sub.args.len(),
+                        ));
+                    };
+                    if global.acme_ca_root.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "acme_ca_root".into(),
+                            "a second `acme_ca_root` global option is not allowed".into(),
+                        ));
+                    }
+                    global.acme_ca_root = Some(path.clone());
+                }
                 "preferred_chains" => {
+                    if global.preferred_chains.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "preferred_chains".into(),
+                            "a second `preferred_chains` global option is not allowed".into(),
+                        ));
+                    }
                     global.preferred_chains = Some(parse_preferred_chains(&sub)?);
                 }
                 "geoip2" => {
@@ -1348,9 +1401,9 @@ fn parse_proxy_protocol_options(block: &Block) -> Result<(), AdapterError> {
 /// refuses the combinations for the same reason, and refusing here keeps a
 /// configuration from meaning one thing on paper and another once loaded.
 ///
-/// ⚠️ What is read here is never acted on; see `GlobalConfig::preferred_chains`
-/// for why, and `run.rs` for the startup line that says so out loud.
-fn parse_preferred_chains(
+/// 📌 Shared by global `preferred_chains` and per-site `tls { preferred_chains … }`
+/// so both scopes enforce identical syntax and error rules.
+pub(super) fn parse_preferred_chains(
     directive: &Directive,
 ) -> Result<pingclair_core::config::PreferredChains, AdapterError> {
     use pingclair_core::config::PreferredChains;
@@ -1386,6 +1439,12 @@ fn parse_preferred_chains(
                 )));
             }
         };
+        if sub.block.is_some() {
+            return Err(AdapterError::BlockNotAllowed(format!(
+                "preferred_chains {}",
+                sub.name
+            )));
+        }
         if sub.args.is_empty() {
             return Err(AdapterError::ArgumentCount(
                 format!("preferred_chains {}", sub.name),

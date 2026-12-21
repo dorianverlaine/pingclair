@@ -474,6 +474,8 @@ pub(super) static DIRECTIVES: &[Spec] = &[
 /// 🌐 Every global-block option name.
 pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     // MARK: - Implemented
+    implemented("acme_ca"),
+    implemented("acme_ca_root"),
     implemented("acme_dns"),
     implemented("admin"),
     implemented("allow_empty"),
@@ -509,6 +511,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("order"),
     implemented("persist_config"),
     implemented("pki"),
+    implemented("preferred_chains"),
     implemented("protocols"),
     implemented("renewal_window_ratio"),
     // 🧭 Consumed before the option loop runs — its children are lifted to this
@@ -520,8 +523,6 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("tls_resolvers"),
     implemented("trusted_proxies"),
     // MARK: - Recognised, not implemented
-    recognised("acme_ca"),
-    recognised("acme_ca_root"),
     recognised("acme_eab"),
     recognised("cert_issuer"),
     recognised("cert_lifetime"),
@@ -532,7 +533,6 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     recognised("key_type"),
     recognised("ocsp_interval"),
     recognised("on_demand_tls"),
-    recognised("preferred_chains"),
     recognised("renew_interval"),
     recognised("shutdown_delay"),
     recognised("storage_clean_interval"),

@@ -4,31 +4,55 @@
 //! ACME Account Credential Persistence
 //!
 //! 🔑 Stores the ACME account credentials (account URL + private key) on disk
-//! so the same account is reused across restarts instead of re-registering on
-//! every issuance. Without this, frequent restarts hit the ACME provider's
-//! new-account rate limits (e.g., Let's Encrypt allows 10 accounts per IP per
-//! 3 hours).
+//! keyed per ACME directory URL so pointing at staging or a private CA never
+//! reuses another authority's account.
 //!
 //! **Layout:**
-//! - Production: `<tls_store>/acme/account.json`
-//! - Staging: `<tls_store>/acme/account.staging.json`
+//! - Per-directory: `<tls_store>/acme/<issuer_key>/account.json`
+//! - Legacy read fallback (only when the per-directory file is absent):
+//!   - Let's Encrypt Production: `<tls_store>/acme/account.json`
+//!   - Let's Encrypt Staging: `<tls_store>/acme/account.staging.json`
 //!
-//! The file contains the account private key and is written with mode 0600
-//! on Unix.
+//! Every credentials file contains the account private key and is written with
+//! mode 0600 on Unix.
 
 use std::path::{Path, PathBuf};
 
 // MARK: - Paths
 
-/// Returns the path of the account credentials file for the given store root
-/// and ACME environment.
-pub fn credentials_path(store_root: &Path, staging: bool) -> PathBuf {
-    let filename = if staging {
-        "account.staging.json"
+/// Returns the per-directory account credentials file for `directory_url`.
+pub fn credentials_path_for_directory(
+    store_root: &Path,
+    directory_url: &str,
+) -> Result<PathBuf, crate::cert_store::CertStoreError> {
+    let issuer_key = crate::cert_store::acme_issuer_key(directory_url)?;
+    Ok(store_root
+        .join("acme")
+        .join(issuer_key)
+        .join("account.json"))
+}
+
+/// Returns the legacy flat credentials path for Let's Encrypt production or staging.
+fn legacy_credentials_path(store_root: &Path, directory_url: &str) -> Option<PathBuf> {
+    if directory_url == crate::acme::directory::LETS_ENCRYPT_PRODUCTION {
+        Some(store_root.join("acme").join("account.json"))
+    } else if directory_url == crate::acme::directory::LETS_ENCRYPT_STAGING {
+        Some(store_root.join("acme").join("account.staging.json"))
     } else {
-        "account.json"
+        None
+    }
+}
+
+/// Returns the path of the account credentials file for Let's Encrypt staging
+/// or production under the per-directory layout.
+pub fn credentials_path(store_root: &Path, staging: bool) -> PathBuf {
+    let directory_url = if staging {
+        crate::acme::directory::LETS_ENCRYPT_STAGING
+    } else {
+        crate::acme::directory::LETS_ENCRYPT_PRODUCTION
     };
-    store_root.join("acme").join(filename)
+    credentials_path_for_directory(store_root, directory_url)
+        .expect("built-in Let's Encrypt directory URLs must produce valid issuer keys")
 }
 
 // MARK: - Persistence
@@ -45,6 +69,24 @@ pub fn load(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+/// Loads credentials for `directory_url`, checking the per-directory file first
+/// and falling back to the legacy Let's Encrypt file only when appropriate.
+pub fn load_for_directory(
+    store_root: &Path,
+    directory_url: &str,
+) -> Result<Option<(PathBuf, String)>, crate::cert_store::CertStoreError> {
+    let primary = credentials_path_for_directory(store_root, directory_url)?;
+    if let Some(json) = load(&primary)? {
+        return Ok(Some((primary, json)));
+    }
+    if let Some(legacy) = legacy_credentials_path(store_root, directory_url)
+        && let Some(json) = load(&legacy)?
+    {
+        return Ok(Some((legacy, json)));
+    }
+    Ok(None)
+}
+
 /// Saves the serialized account credentials to disk.
 ///
 /// Creates the parent directory when needed. On Unix the file is written with
@@ -58,15 +100,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credentials_path_separates_staging_from_production() {
+    fn credentials_path_isolates_directories() {
         let root = Path::new("/tmp/store");
+        let prod = credentials_path(root, false);
+        let staging = credentials_path(root, true);
+        let custom =
+            credentials_path_for_directory(root, "https://acme.sandbox.test:8443/directory")
+                .unwrap();
+
         assert_eq!(
-            credentials_path(root, false),
-            PathBuf::from("/tmp/store/acme/account.json")
+            prod,
+            PathBuf::from("/tmp/store/acme/acme-v02.api.letsencrypt.org-directory/account.json")
         );
         assert_eq!(
-            credentials_path(root, true),
-            PathBuf::from("/tmp/store/acme/account.staging.json")
+            staging,
+            PathBuf::from(
+                "/tmp/store/acme/acme-staging-v02.api.letsencrypt.org-directory/account.json"
+            )
+        );
+        assert_eq!(
+            custom,
+            PathBuf::from("/tmp/store/acme/acme.sandbox.test-8443-directory/account.json")
+        );
+        assert_ne!(prod, staging);
+        assert_ne!(prod, custom);
+        assert_ne!(staging, custom);
+    }
+
+    #[test]
+    fn legacy_fallback_only_matches_matching_builtin_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_prod = dir.path().join("acme/account.json");
+        save(&legacy_prod, r#"{"id":"prod"}"#).unwrap();
+
+        let (found_path, found_json) =
+            load_for_directory(dir.path(), crate::acme::directory::LETS_ENCRYPT_PRODUCTION)
+                .unwrap()
+                .expect("production must see legacy account.json");
+        assert_eq!(found_path, legacy_prod);
+        assert_eq!(found_json, r#"{"id":"prod"}"#);
+
+        assert!(
+            load_for_directory(dir.path(), crate::acme::directory::LETS_ENCRYPT_STAGING)
+                .unwrap()
+                .is_none(),
+            "staging must never reuse legacy production account"
+        );
+        assert!(
+            load_for_directory(dir.path(), "https://custom.sandbox.test/directory")
+                .unwrap()
+                .is_none(),
+            "custom CA must never reuse legacy production account"
         );
     }
 

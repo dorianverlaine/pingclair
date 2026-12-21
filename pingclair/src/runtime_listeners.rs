@@ -67,6 +67,9 @@ struct StartupTlsPolicy {
     manual_cert: Option<String>,
     manual_key: Option<String>,
     acme_email: Option<String>,
+    acme_ca: Option<String>,
+    acme_ca_roots: Vec<String>,
+    preferred_chains: Option<pingclair_core::config::PreferredChains>,
     http3: bool,
     dns_challenge: Option<DnsChallengeConfig>,
 }
@@ -139,6 +142,9 @@ impl PreparedListenerPolicy {
                     manual_cert: tls.and_then(|tls| tls.cert.clone()),
                     manual_key: tls.and_then(|tls| tls.key.clone()),
                     acme_email: tls.and_then(|tls| tls.acme_email.clone()),
+                    acme_ca: tls.and_then(|tls| tls.ca.clone()),
+                    acme_ca_roots: tls.map(|tls| tls.ca_roots.clone()).unwrap_or_default(),
+                    preferred_chains: tls.and_then(|tls| tls.preferred_chains.clone()),
                     http3: tls.is_some_and(|tls| tls.http3),
                     dns_challenge: tls.and_then(|tls| tls.dns_challenge.clone()),
                 };
@@ -359,7 +365,8 @@ impl RuntimeListeners {
                     && next_tls != current_tls
                 {
                     return Err(ConfigApplyError::restart_required(format!(
-                        "site {name} changes TLS automation, manual certificate source, or HTTP/3 policy"
+                        "site {name} changes TLS automation, ACME issuer options (`ca`, `ca_roots`, \
+                         `preferred_chains`), manual certificate source, or HTTP/3 policy"
                     )));
                 }
             }

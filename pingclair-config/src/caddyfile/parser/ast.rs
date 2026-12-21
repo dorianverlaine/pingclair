@@ -141,7 +141,11 @@ pub struct GlobalBlock {
     pub renewal_window_ratio: Option<f64>,
     /// 🌐 Bind addresses inherited by sites that name none of their own.
     pub default_bind: Vec<String>,
-    /// 🔗 The issuer chain an operator prefers. Recorded, never acted on.
+    /// 🏛️ Default ACME directory URL (`acme_ca <directory_url>`).
+    pub acme_ca: Option<String>,
+    /// 🔐 PEM root bundle for verifying the ACME server (`acme_ca_root <pem_file>`).
+    pub acme_ca_root: Option<String>,
+    /// 🔗 The issuer chain an operator prefers (`preferred_chains`).
     pub preferred_chains: Option<pingclair_core::config::PreferredChains>,
     /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
     pub geoip2: Option<pingclair_core::config::Geoip2Config>,
@@ -386,6 +390,15 @@ pub struct TlsDirective {
 
     /// 📧 Identifies the ACME account email.
     pub acme_email: Option<String>,
+
+    /// 🏛️ Per-site ACME directory URL (`tls { ca <directory_url> }`).
+    pub ca: Option<String>,
+
+    /// 🔐 Per-site PEM root bundle(s) for verifying the ACME server (`tls { ca_root <pem_file> }`).
+    pub ca_roots: Vec<String>,
+
+    /// 🔗 Per-site ACME alternate-chain preference (`tls { preferred_chains … }`).
+    pub preferred_chains: Option<pingclair_core::config::PreferredChains>,
 
     /// 🚀 Overrides HTTP/3 for this server.
     pub http3: Option<bool>,

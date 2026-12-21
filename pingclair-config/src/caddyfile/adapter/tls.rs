@@ -343,6 +343,37 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
                 "cert" => tls.cert = sub.args.first().cloned(),
                 "key" => tls.key = sub.args.first().cloned(),
                 "acme_email" | "email" => tls.acme_email = sub.args.first().cloned(),
+                // 🏛️ Per-site ACME directory URL overriding global `acme_ca`.
+                "ca" => {
+                    if sub.block.is_some() {
+                        return Err(AdapterError::BlockNotAllowed("tls ca".into()));
+                    }
+                    if tls.ca.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "tls ca".into(),
+                            "a second `ca` option is not allowed in the same `tls` block".into(),
+                        ));
+                    }
+                    tls.ca = Some(expect_single(sub, "tls ca")?);
+                }
+                // 🔐 Per-site PEM root bundle(s) overriding global `acme_ca_root`.
+                // Repeatable per Caddy v2.11.4 `builtins.go:458`.
+                "ca_root" => {
+                    if sub.block.is_some() {
+                        return Err(AdapterError::BlockNotAllowed("tls ca_root".into()));
+                    }
+                    tls.ca_roots.push(expect_single(sub, "tls ca_root")?);
+                }
+                // 🔗 Per-site ACME alternate-chain preference overriding global `preferred_chains`.
+                "preferred_chains" => {
+                    if tls.preferred_chains.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "tls preferred_chains".into(),
+                            "a second `preferred_chains` option is not allowed in the same `tls` block".into(),
+                        ));
+                    }
+                    tls.preferred_chains = Some(super::options::parse_preferred_chains(sub)?);
+                }
                 "auto" => tls.auto = true,
                 "internal" => {
                     if !sub.args.is_empty() {
@@ -467,11 +498,14 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
         && (tls.auto
             || tls.cert.is_some()
             || tls.acme_email.is_some()
-            || tls.dns_challenge.is_some())
+            || tls.dns_challenge.is_some()
+            || tls.ca.is_some()
+            || !tls.ca_roots.is_empty()
+            || tls.preferred_chains.is_some())
     {
         return Err(AdapterError::InvalidArgument(
             "tls".into(),
-            "internal cannot be combined with auto, cert/key, an ACME email, or DNS-01 options"
+            "internal cannot be combined with auto, cert/key, an ACME email, ACME issuer options, or DNS-01 options"
                 .into(),
         ));
     }
@@ -482,10 +516,10 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
 /// 🧾 TLS block options the format defines, whether or not we implement them.
 ///
 /// Two clusters, and neither is a small gap: certificate issuance beyond the
-/// built-in local authority (`issuer`, `ca`, `eab`, `dns` and its timers,
-/// `on_demand`, `get_certificate`), and mutual TLS (`client_auth`). Both are
-/// subsystems rather than options, which is exactly why they need to be told
-/// apart from a misspelling.
+/// built-in local authority and ACME options (`issuer`, `eab`, `on_demand`,
+/// `get_certificate`), and TLS transport parameters (`protocols`, `ciphers`,
+/// `curves`, `alpn`). Both are subsystems rather than options, which is exactly
+/// why they need to be told apart from a misspelling.
 fn is_known_tls_option(name: &str) -> bool {
     RECOGNISED_TLS_OPTIONS.contains(&name)
 }
@@ -505,11 +539,14 @@ pub(super) fn is_tls_option(name: &str) -> bool {
 }
 
 /// 🧾 Every `tls { … }` option this crate implements.
-const SUPPORTED_TLS_OPTIONS: [&str; 18] = [
+const SUPPORTED_TLS_OPTIONS: [&str; 21] = [
     "cert",
     "key",
     "acme_email",
     "email",
+    "ca",
+    "ca_root",
+    "preferred_chains",
     "auto",
     "internal",
     "http3",
@@ -530,14 +567,12 @@ const SUPPORTED_TLS_OPTIONS: [&str; 18] = [
 ///
 /// 📌 A table rather than a `matches!` keeps recognition explicit and makes the
 /// refusal path easy to audit when the supported surface changes.
-const RECOGNISED_TLS_OPTIONS: [&str; 15] = [
+const RECOGNISED_TLS_OPTIONS: [&str; 13] = [
     "protocols",
     "ciphers",
     "curves",
     "alpn",
     "load",
-    "ca",
-    "ca_root",
     "key_type",
     "eab",
     "issuer",

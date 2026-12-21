@@ -109,7 +109,7 @@ impl TlsManager {
             // issuance re-requests every domain, and the first TLS handshakes
             // fail with NO_CERTIFICATE_SET until a new issuance completes.
             store.init().await?;
-            Some(Arc::new(AutoHttps::new(config, store)))
+            Some(Arc::new(AutoHttps::try_new(config, store)?))
         } else {
             None
         };
