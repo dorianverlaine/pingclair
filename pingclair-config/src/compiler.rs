@@ -431,6 +431,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     config.global.client_ip_headers = global.client_ip_headers.clone();
     config.global.expected_underscore_headers = global.expected_underscore_headers.clone();
     config.global.storage_path = global.storage_path.clone();
+    config.global.cert_export_dir = global.cert_export_dir.clone();
 
     // 🚰 Left as `None` when unset, which is not "unconfigured" but the actual
     // Caddy behaviour: wait for in-flight requests however long they take.
@@ -1263,6 +1264,71 @@ pub fn jwt_token_headers(config: &PingclairConfig) -> Vec<String> {
 
 // 📡 DNS-01 providers and challenge settings are validated in `crate::dns_providers`.
 
+/// 📤 Validates the global `cert_export_dir` option for both Pingclairfile and
+/// Admin JSON `/load` configurations. When `storage_path` is unset, overlap
+/// with `$PINGCLAIR_TLS_STORE` or the platform default store is checked at
+/// startup inside `pingclair/src/run/certificates.rs`.
+fn validate_cert_export_dir(config: &PingclairConfig) -> CompileResult<()> {
+    let Some(raw_export) = config.global.cert_export_dir.as_deref() else {
+        return Ok(());
+    };
+    if raw_export.trim().is_empty() || raw_export.contains('\0') {
+        return Err(CompileError::InvalidServer {
+            message: "`cert_export_dir` must be a non-empty directory path without NUL bytes"
+                .to_string(),
+        });
+    }
+    let Some(raw_store) = config.global.storage_path.as_deref() else {
+        return Ok(());
+    };
+    if raw_store.trim().is_empty() || raw_store.contains('\0') {
+        return Ok(());
+    }
+    let export_path = normalize_lexical_path(std::path::Path::new(raw_export));
+    let store_path = normalize_lexical_path(std::path::Path::new(raw_store));
+    let conflicts = export_path == store_path
+        || store_path.starts_with(&export_path)
+        || ["certificates", "pki", "acme"]
+            .into_iter()
+            .any(|subdir| export_path.starts_with(store_path.join(subdir)));
+    if conflicts {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "`cert_export_dir` ({raw_export}) must be separate from `storage file_system` \
+                 ({raw_store}) and its internal `certificates`, `pki`, and `acme` directories"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 🧭 Normalizes `.` and `..` components without touching the filesystem so
+/// overlap checks work identically during `validate` and Admin `/load`.
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // 🛡️ Never pop `RootDir` or a Windows prefix; `/../srv/store`
+                // stays rooted at `/srv/store` rather than becoming relative.
+                match normalized.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        normalized.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    Some(Component::ParentDir | Component::CurDir) | None => {
+                        normalized.push(component);
+                    }
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
 pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     // 🚫 A configuration with nothing to serve is refused here, where `run`,
     // `validate`, the Admin `/load` endpoint, and a reload all pass, rather
@@ -1284,6 +1350,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::domains::validate(config)?;
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
+    validate_cert_export_dir(config)?;
     let global_geoip2_paths = if let Some(geoip2) = &config.global.geoip2 {
         Some(
             pingclair_core::geoip::validate_geoip2_global_config(geoip2).map_err(|err| {

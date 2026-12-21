@@ -50,7 +50,7 @@ readonly port="$(reserve_tcp_udp_port)"
 readonly binary="${PINGCLAIR_BINARY:-${repository_root}/target/debug/pingclair}"
 
 if [[ -z "${PINGCLAIR_BINARY:-}" ]]; then
-    cargo +1.99.0 build --locked --manifest-path "${repository_root}/Cargo.toml" -p pingclair
+    cargo +1.100.1 build --locked --manifest-path "${repository_root}/Cargo.toml" -p pingclair
 elif [[ ! -x "${binary}" ]]; then
     printf '❌ PINGCLAIR_BINARY=%s is not executable.\n' "${binary}" >&2
     exit 2

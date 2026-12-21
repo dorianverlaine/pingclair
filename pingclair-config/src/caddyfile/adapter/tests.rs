@@ -2688,6 +2688,78 @@ mod fail_closed_tests {
         );
     }
 
+    /// 📤 `cert_export_dir <path>` sets the export directory, refuses malformed
+    /// spellings and duplicate declarations across imported files, and rejects
+    /// empty/NUL/overlapping paths inside `validate_config` (Admin JSON path).
+    #[test]
+    fn cert_export_dir_parses_merges_and_validates_for_both_config_paths() {
+        let config = crate::compile(
+            "{\n    storage file_system /srv/pingclair-store\n    cert_export_dir /srv/exported-certs\n}\n\
+             example.com {\n    respond \"ok\"\n}",
+        )
+        .expect("`cert_export_dir <path>` must compile");
+        assert_eq!(
+            config.global.cert_export_dir.as_deref(),
+            Some("/srv/exported-certs")
+        );
+
+        for invalid in [
+            "{\n    cert_export_dir\n}\nexample.com {\n    respond \"ok\"\n}",
+            "{\n    cert_export_dir /a /b\n}\nexample.com {\n    respond \"ok\"\n}",
+            "{\n    cert_export_dir /a {\n        foo bar\n    }\n}\nexample.com {\n    respond \"ok\"\n}",
+            "{\n    cert_export_dir /a\n    cert_export_dir /b\n}\nexample.com {\n    respond \"ok\"\n}",
+        ] {
+            assert!(
+                crate::compile(invalid).is_err(),
+                "expected refusal for:\n{invalid}"
+            );
+        }
+
+        // 🔀 Two files merged with `compile_multiple_files` declaring
+        // `cert_export_dir` must conflict cleanly.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let a = temp.path().join("a.pingclair");
+        let b = temp.path().join("b.pingclair");
+        std::fs::write(&a, "{\n    cert_export_dir /srv/export-a\n}\n").unwrap();
+        std::fs::write(
+            &b,
+            "{\n    cert_export_dir /srv/export-b\n}\nexample.com {\n    respond \"ok\"\n}\n",
+        )
+        .unwrap();
+        let conflict = crate::compile_multiple_files(&[&a, &b])
+            .expect_err("conflicting multi-file cert_export_dir must be refused")
+            .to_string();
+        assert!(conflict.contains("cert_export_dir"), "{conflict}");
+
+        // 🛡️ Direct `compiler::validate_config` checks match the Admin JSON path.
+        for bad_export in [
+            "",
+            "   ",
+            "/srv/bad\0dir",
+            "/srv/store",
+            "/../srv/store",
+            "/srv",
+            "/srv/store/certificates",
+            "/srv/store/sub/../certificates/local",
+            "/srv/store/pki",
+            "/srv/store/acme",
+        ] {
+            let mut candidate = config.clone();
+            candidate.global.storage_path = Some("/srv/store".to_string());
+            candidate.global.cert_export_dir = Some(bad_export.to_string());
+            assert!(
+                crate::compiler::validate_config(&candidate).is_err(),
+                "expected validate_config refusal for cert_export_dir={bad_export:?}"
+            );
+        }
+
+        let mut sibling = config.clone();
+        sibling.global.storage_path = Some("/srv/store".to_string());
+        sibling.global.cert_export_dir = Some("/srv/store-export".to_string());
+        crate::compiler::validate_config(&sibling)
+            .expect("sibling prefix directory must not falsely collide with storage_path");
+    }
+
     /// 🌐 Caddy 2.11 reads the first `trusted_proxies` token as the name of an
     /// ip_source module, so `static` must be stripped and its ranges kept.
     ///

@@ -28,6 +28,70 @@ pub(super) struct PreparedCertificates {
     pub(super) manual: Vec<(String, String, String)>,
 }
 
+/// 🧹 Strips trailing `/` separators (preserving root `"/"`) on Unix so POSIX
+/// `symlink_metadata` inspects a symlink itself rather than following it.
+fn trim_trailing_slashes(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        let trimmed = raw
+            .iter()
+            .rposition(|byte| *byte != b'/')
+            .map_or(if raw.is_empty() { raw } else { &raw[..1] }, |idx| {
+                &raw[..=idx]
+            });
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(trimmed))
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// 🧭 Canonicalizes the deepest existing ancestor of `path` and appends any
+/// non-existent tail so overlap checks run before `create_dir_all`.
+fn resolve_with_missing_tail(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    let mut cursor = normalized.as_path();
+    let mut tail = Vec::new();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cursor)?;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
 /// 🔐 Whether any configured site terminates TLS on any of its listeners.
 ///
 /// This asks the runtime's own rule, `ServerConfig::requires_tls_on`, for
@@ -159,6 +223,48 @@ pub(super) fn prepare(
     let _ = std::fs::remove_file(&probe);
 
     let mut auto_https_config = pingclair_tls::auto_https::AutoHttpsConfig::default();
+    if let Some(raw_export_dir) = &config.global.cert_export_dir {
+        let export_path = std::path::Path::new(raw_export_dir);
+        let trimmed_export = trim_trailing_slashes(export_path);
+        tracing::info!("📤 TLS certificate export directory: {raw_export_dir}");
+        if let Ok(meta) = std::fs::symlink_metadata(&trimmed_export)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!("📤 `cert_export_dir` {raw_export_dir} must not be a symlink");
+        }
+        // 🛡️ Check overlap using the deepest existing ancestor BEFORE calling
+        // `create_dir_all`, so a symlinked ancestor cannot create a directory
+        // inside the TLS store prior to rejecting startup.
+        let canonical_store = std::fs::canonicalize(tls_store_path).map_err(|error| {
+            anyhow::anyhow!("🔐 TLS store {tls_store_path_str} cannot be resolved: {error}")
+        })?;
+        let resolved_export = resolve_with_missing_tail(&trimmed_export).map_err(|error| {
+            anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} cannot be resolved: {error}")
+        })?;
+        let overlaps_store = resolved_export == canonical_store
+            || canonical_store.starts_with(&resolved_export)
+            || ["certificates", "pki", "acme"]
+                .into_iter()
+                .any(|subdir| resolved_export.starts_with(canonical_store.join(subdir)));
+        if overlaps_store {
+            anyhow::bail!(
+                "📤 `cert_export_dir` {raw_export_dir} must be separate from the TLS store \
+                 {tls_store_path_str} and its internal `certificates`, `pki`, and `acme` directories"
+            );
+        }
+        if !export_path.exists() {
+            std::fs::create_dir_all(export_path).map_err(|error| {
+                anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} cannot be created: {error}")
+            })?;
+        }
+        // 💾 Probe writeability before issuance so a read-only mount fails loudly at startup.
+        let export_probe = export_path.join(format!(".write-probe-{}", std::process::id()));
+        std::fs::write(&export_probe, b"ok").map_err(|error| {
+            anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} is not writable: {error}")
+        })?;
+        let _ = std::fs::remove_file(&export_probe);
+        auto_https_config.export_path = Some(trimmed_export);
+    }
     if let Some(email) = &config.global.email {
         auto_https_config.email = Some(email.clone());
     }
@@ -197,11 +303,14 @@ pub(super) fn prepare(
     // 🧰 Reuse one temporary runtime for manager initialization and eager local issuance.
     let tls_runtime = tokio::runtime::Runtime::new()
         .expect("Failed to create runtime for TLS manager initialization");
-    let tls_manager = std::sync::Arc::new(tls_runtime.block_on(async {
-        pingclair_tls::manager::TlsManager::new(Some(auto_https_config), tls_store_path)
-            .await
-            .expect("Failed to create TLS manager with persistent challenge handler")
-    }));
+    let tls_manager = std::sync::Arc::new(
+        tls_runtime
+            .block_on(pingclair_tls::manager::TlsManager::new(
+                Some(auto_https_config),
+                tls_store_path,
+            ))
+            .map_err(|error| anyhow::anyhow!("failed to initialize TLS manager: {error}"))?,
+    );
 
     // 🌐 Publish the names a public CA may be asked about, before anything can
     // accept a handshake.

@@ -62,13 +62,13 @@ jobs:
             sysctl hw.ncpu hw.physmem
             df -h /
 
-            # 🦀 FreeBSD has no rustup host builds, so the pinned 1.99.0
+            # 🦀 FreeBSD has no rustup host builds, so the pinned 1.100.1
             # toolchain arrives as the official bundle, checked against the
             # hash rust-lang.org publishes for it.
             echo "🦀 Installing Rust"
-            fetch -q -o /tmp/rust.tar.xz https://static.rust-lang.org/dist/rust-1.99.0-x86_64-unknown-freebsd.tar.xz
+            fetch -q -o /tmp/rust.tar.xz https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-freebsd.tar.xz
             got=$(sha256 -q /tmp/rust.tar.xz)
-            [ "${got}" = "5ec01753738592b7781a7a39228f1e8a6f9f5e01a2cd6be4736e8b4239b0b986" ]
+            [ "${got}" = "864571c768d7ef4355be8c65c630333293ff2c3ce40a2af2d74078b7473a1b57" ]
             mkdir -p /tmp/rust
             tar -xJf /tmp/rust.tar.xz -C /tmp/rust --strip-components=1
             /tmp/rust/install.sh --prefix=/usr/local --disable-ldconfig --components=rustc,cargo,rust-std-x86_64-unknown-freebsd

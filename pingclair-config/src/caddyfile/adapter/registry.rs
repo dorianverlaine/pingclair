@@ -478,6 +478,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("admin"),
     implemented("allow_empty"),
     implemented("auto_https"),
+    implemented("cert_export_dir"),
     implemented("client_ip_headers"),
     implemented("debug"),
     implemented("default_bind"),

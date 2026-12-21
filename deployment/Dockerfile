@@ -2,7 +2,7 @@
 #
 # 🧊 The environment is `deployment/Builder.Dockerfile`, the same image CI and
 # every Linux builder runs — which is also what makes this image's build
-# artifacts interchangeable with theirs. It pins Ubuntu 24.04, Rust 1.99.0,
+# artifacts interchangeable with theirs. It pins Ubuntu 24.04, Rust 1.100.1,
 # clang/cmake/BoringSSL's dependencies, and the workspace path; the apt list
 # that used to live here is defined once, there.
 #
@@ -16,7 +16,10 @@ COPY . .
 
 # 🔒 `--locked` so the image is built from the resolved versions the tests ran
 # against, not whatever the registry offers today.
-RUN cargo build --release --locked
+# 🦀 Explicit toolchain pin so a pull request bumping Rust builds against the
+# new compiler even while the published `:v1` builder image still holds the
+# previous one; once `:v1` republishes on `main`, the pin is already installed.
+RUN cargo +1.100.1 build --release --locked
 
 # 🚀 Runtime Stage — same pinned LTS as the builder and the CI runners.
 FROM ubuntu:24.04

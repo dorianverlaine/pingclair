@@ -57,7 +57,7 @@ while [ $# -gt 0 ]; do
             echo "  (default)  Install the latest stable release binary."
             echo "  --prerelease"
             echo "             Install the latest alpha, beta, or release candidate."
-            echo "  --main     Clone main and compile it locally (requires Rust 1.99+)."
+            echo "  --main     Clone main and compile it locally (requires Rust 1.100+)."
             exit 0
             ;;
         *)
@@ -141,7 +141,7 @@ if [ "$INSTALL_MODE" = "main" ]; then
     # 🧭 Local build of the latest main; `--locked` pins the resolved
     # versions the tests ran against.
     if ! command -v cargo >/dev/null 2>&1; then
-        echo -e "${RED}Error: --main builds from source and requires Rust 1.99 or newer.${NC}"
+        echo -e "${RED}Error: --main builds from source and requires Rust 1.100 or newer.${NC}"
         echo "Install Rust first (https://rustup.rs), or install a released binary"
         echo "by running this script with no flag."
         exit 1
@@ -151,7 +151,7 @@ if [ "$INSTALL_MODE" = "main" ]; then
     # message promised to reject, and the build then failed deep inside
     # BoringSSL with nothing pointing back here.
     REQUIRED_RUST_MAJOR=1
-    REQUIRED_RUST_MINOR=99
+    REQUIRED_RUST_MINOR=100
     RUST_VERSION=$(cargo --version | sed -n 's/^cargo \([0-9]*\)\.\([0-9]*\).*/\1.\2/p')
     RUST_MAJOR=${RUST_VERSION%%.*}
     RUST_MINOR=${RUST_VERSION#*.}

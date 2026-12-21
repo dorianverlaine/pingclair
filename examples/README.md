@@ -70,7 +70,7 @@ https://geo.example.test:8443 {
 - any example is not already formatted, so the corpus is also the style guide.
 
 ```bash
-cargo +1.99.0 nextest run -p pingclair-config --test documentation
+cargo +1.100.1 nextest run -p pingclair-config --test documentation
 ```
 
 ## ✍️ Adding an example

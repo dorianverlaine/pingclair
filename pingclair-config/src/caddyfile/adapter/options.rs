@@ -475,6 +475,31 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                         ));
                     }
                 },
+                // 📤 `cert_export_dir <path>` publishes plain PEM copies for
+                // other daemons on the host (`<path>/<domain>/{fullchain,privkey}.pem`).
+                // Off by default because it writes a second copy of each private key.
+                "cert_export_dir" => {
+                    if sub.block.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "cert_export_dir".into(),
+                            "cert_export_dir takes a directory path, not a block".into(),
+                        ));
+                    }
+                    let [path] = sub.args.as_slice() else {
+                        return Err(AdapterError::ArgumentCount(
+                            "cert_export_dir".into(),
+                            1,
+                            sub.args.len(),
+                        ));
+                    };
+                    if global.cert_export_dir.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "cert_export_dir".into(),
+                            "a second `cert_export_dir` global option is not allowed".into(),
+                        ));
+                    }
+                    global.cert_export_dir = Some(path.clone());
+                }
                 // 🌐 Addresses every site without its own `bind` inherits.
                 "default_bind" => {
                     global.default_bind = vec![super::listen_directive::single_bind_address(
