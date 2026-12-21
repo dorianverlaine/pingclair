@@ -305,6 +305,8 @@ jobs:
           push: true
           tags: |
             ghcr.io/dorianverlaine/pingclair:${{ needs.verify-tag.outputs.version }}-${{ matrix.platform.tag }}
+          cache-from: type=gha,scope=docker-release-${{ matrix.platform.tag }}
+          cache-to: type=gha,scope=docker-release-${{ matrix.platform.tag }},mode=max
 
       - name: Smoke the ${{ matrix.platform.name }} image
         run: |

@@ -20,6 +20,14 @@ jobs:
         with:
           toolchain: 1.100.1
 
+      - name: Cache cargo-deny and the advisory database
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/advisory-db
+          key: cargo-deny-${{ runner.os }}
+
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
