@@ -374,14 +374,20 @@ pub struct GlobalConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_bind: Vec<String>,
 
+    /// 🏛️ Default ACME directory URL (`acme_ca <directory_url>`).
+    /// `None` selects Let's Encrypt production.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_ca: Option<String>,
+
+    /// 🔐 PEM bundle of root CA certificate(s) trusted when connecting to the
+    /// ACME server (`acme_ca_root <pem_file>`). `None` uses the default WebPKI
+    /// trust roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_ca_root: Option<String>,
+
     /// 🔗 The ACME issuer chain an operator prefers, from `preferred_chains`.
-    ///
-    /// ⚠️ Recorded and reported at startup, never acted on: `instant-acme`
-    /// 0.8.5 — checked 2026-08-12, no `alternate`/`preferred_chain` in its
-    /// public API — downloads the default chain the CA offers and exposes no
-    /// way to ask for another. Stored rather than refused because serving the
-    /// default chain still works, and refused-at-startup would turn a
-    /// preference into an outage.
+    /// When the authority offers alternate chains, Pingclair selects the first
+    /// matching chain and falls back to the authority's default when none matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_chains: Option<PreferredChains>,
     /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
@@ -429,7 +435,7 @@ pub struct Geoip2VarsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferredChains {
-    /// The chain with the fewest certificates in it.
+    /// The chain with the fewest PEM bytes (certmagic v0.25.6, ACMEIssuer.selectPreferredChain).
     Smallest,
     /// Any chain whose issuers include one of these common names.
     AnyCommonName(Vec<String>),
@@ -634,6 +640,8 @@ impl Default for GlobalConfig {
             grace_period_secs: None,
             renewal_window_ratio: None,
             default_bind: Vec::new(),
+            acme_ca: None,
+            acme_ca_root: None,
             preferred_chains: None,
             geoip2: None,
         }
@@ -1032,8 +1040,24 @@ pub struct TlsConfig {
     /// 🔑 Identifies the private key file path.
     pub key: Option<String>,
 
-    /// 📧 Identifies the ACME account email for Let's Encrypt.
+    /// 📧 Identifies the ACME account email for Let's Encrypt or a custom CA.
     pub acme_email: Option<String>,
+
+    /// 🏛️ Per-site ACME directory URL (`tls { ca <directory_url> }`),
+    /// overriding [`GlobalConfig::acme_ca`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+
+    /// 🔐 Per-site PEM root bundle(s) for verifying the ACME server's TLS
+    /// certificate (`tls { ca_root <pem_file> }`), overriding
+    /// [`GlobalConfig::acme_ca_root`] when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ca_roots: Vec<String>,
+
+    /// 🔗 Per-site ACME alternate-chain preference (`tls { preferred_chains … }`),
+    /// overriding [`GlobalConfig::preferred_chains`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_chains: Option<PreferredChains>,
 
     /// 🚀 Serves this site over HTTP/3.
     ///
@@ -3620,6 +3644,9 @@ impl Default for TlsConfig {
             cert: None,
             key: None,
             acme_email: None,
+            ca: None,
+            ca_roots: Vec::new(),
+            preferred_chains: None,
             http3: true,
             client_auth: None,
             dns_challenge: None,

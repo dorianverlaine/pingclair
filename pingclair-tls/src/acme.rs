@@ -5,16 +5,23 @@
 //!
 //! 🔐 Provides automatic certificate issuance and renewal via Let's Encrypt (or compatible ACME providers).
 //! Encapsulates the complexity of the ACME RFC 8555 state machine:
-//! - Account registration
+//! - Account registration (keyed per directory)
 //! - Order creation
-//! - Challenge solving (HTTP-01)
-//! - Certificate finalization and download.
+//! - Challenge solving (HTTP-01 / DNS-01)
+//! - Certificate finalization, alternate-chain selection, and download.
+
+mod chains;
+mod http;
+
+pub use chains::ChainPreference;
+pub use http::load_trust_roots;
 
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType as AcmeChallengeType,
     Identifier, NewAccount, NewOrder, OrderStatus,
 };
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -519,10 +526,68 @@ impl CertificateIssuer for AcmeClient {
 
 // MARK: - ACME Client
 
+/// 🔒 Shared lock table serializing `ensure_account` per credentials file path
+/// so concurrent issuances targeting the same directory never register duplicate
+/// ACME accounts.
+pub type AccountLockTable = Arc<parking_lot::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// 🏛️ Routes certificate issuance requests to the default ACME client or a
+/// per-site override (exact name, then one-label wildcard, then default).
+pub struct IssuerPolicy {
+    default: Arc<dyn CertificateIssuer>,
+    overrides: HashMap<String, Arc<dyn CertificateIssuer>>,
+}
+
+impl IssuerPolicy {
+    /// 🌐 A policy where every site shares one issuer.
+    pub fn uniform(default: Arc<dyn CertificateIssuer>) -> Self {
+        Self {
+            default,
+            overrides: HashMap::new(),
+        }
+    }
+
+    /// 🏛️ Overrides the issuer used for `domain` (or a `*.suffix` pattern).
+    pub fn with_override(
+        mut self,
+        domain: impl Into<String>,
+        issuer: Arc<dyn CertificateIssuer>,
+    ) -> Self {
+        self.overrides.insert(domain.into(), issuer);
+        self
+    }
+
+    /// 🔎 Returns the issuer configured for `domain` (normalized for case and trailing dot).
+    pub fn issuer_for(&self, domain: &str) -> &Arc<dyn CertificateIssuer> {
+        let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(issuer) = self.overrides.get(&normalized) {
+            return issuer;
+        }
+        self.overrides
+            .iter()
+            .find_map(|(pattern, issuer)| pattern_covers(pattern, &normalized).then_some(issuer))
+            .unwrap_or(&self.default)
+    }
+}
+
+#[async_trait::async_trait]
+impl CertificateIssuer for IssuerPolicy {
+    async fn obtain_certificate(
+        &self,
+        domains: &[String],
+        solver: &ChallengeSolver,
+    ) -> Result<Certificate, AcmeError> {
+        let primary = domains.first().map(String::as_str).unwrap_or("");
+        self.issuer_for(primary)
+            .obtain_certificate(domains, solver)
+            .await
+    }
+}
+
 /// The high-level client for ACME operations.
 pub struct AcmeClient {
-    /// If true, uses the Let's Encrypt Staging environment.
-    staging: bool,
+    /// 🌐 ACME directory URL (Let's Encrypt production/staging or custom CA).
+    directory_url: String,
 
     /// Contact email for account registration and expiration notices.
     email: Option<String>,
@@ -530,24 +595,37 @@ pub struct AcmeClient {
     /// Root directory of the TLS store where the ACME account credentials
     /// are persisted. When `None`, the account is not persisted.
     account_store_root: Option<PathBuf>,
+
+    /// 🔐 Optional custom trust roots replacing WebPKI roots for ACME HTTPS calls.
+    trust_roots: Option<Arc<rustls::RootCertStore>>,
+
+    /// 🔗 Optional alternate-chain selection preference (`preferred_chains`).
+    preferred_chains: Option<ChainPreference>,
+
+    /// 🔒 Shared lock table serializing account creation per directory file path.
+    account_locks: AccountLockTable,
 }
 
 impl AcmeClient {
     /// Creates a client configured for the Production environment.
     pub fn new() -> Self {
-        Self {
-            staging: false,
-            email: None,
-            account_store_root: None,
-        }
+        Self::with_directory_url(directory::LETS_ENCRYPT_PRODUCTION)
     }
 
     /// Creates a client configured for the Staging environment.
     pub fn staging() -> Self {
+        Self::with_directory_url(directory::LETS_ENCRYPT_STAGING)
+    }
+
+    /// 🏛️ Creates a client targeting an explicit ACME directory URL.
+    pub fn with_directory_url(directory_url: impl Into<String>) -> Self {
         Self {
-            staging: true,
+            directory_url: directory_url.into(),
             email: None,
             account_store_root: None,
+            trust_roots: None,
+            preferred_chains: None,
+            account_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
 
@@ -564,33 +642,50 @@ impl AcmeClient {
         self
     }
 
+    /// 🔐 Sets custom trust roots for verifying the ACME server's TLS certificate.
+    pub fn with_trust_roots(mut self, trust_roots: Arc<rustls::RootCertStore>) -> Self {
+        self.trust_roots = Some(trust_roots);
+        self
+    }
+
+    /// 🔗 Sets the preferred alternate certificate chain policy.
+    pub fn with_preferred_chains(mut self, preference: ChainPreference) -> Self {
+        self.preferred_chains = Some(preference);
+        self
+    }
+
+    /// 🔒 Shares an account-registration lock table across sibling ACME clients.
+    pub fn with_account_locks(mut self, locks: AccountLockTable) -> Self {
+        self.account_locks = locks;
+        self
+    }
+
     /// Obtains a certificate for the specified domains.
     ///
     /// This method executes the full ACME workflow:
-    /// 1. Account creation/retrieval.
+    /// 1. Account creation/retrieval (per directory).
     /// 2. Order placement.
     /// 3. Authorization & Challenge solving.
     /// 4. Polling for validity.
-    /// 5. Certificate finalization & download.
+    /// 5. Certificate finalization, optional alternate-chain selection, & download.
     pub async fn obtain_certificate(
         &self,
         domains: &[String],
         solver: &ChallengeSolver,
     ) -> Result<Certificate, AcmeError> {
         let handler = solver.handler.as_ref();
-        tracing::info!("🔐 Starting ACME flow for domains: {:?}", domains);
+        let directory_url = self.directory_url.as_str();
+        tracing::info!(
+            directory = %directory_url,
+            domains = ?domains,
+            "🔐 Starting ACME flow"
+        );
 
-        // 1. Select Directory
-        let directory_url = if self.staging {
-            tracing::info!("🧪 Environment: Staging (Untrusted)");
-            directory::LETS_ENCRYPT_STAGING
-        } else {
-            tracing::info!("🏭 Environment: Production (Trusted)");
-            directory::LETS_ENCRYPT_PRODUCTION
-        };
+        // 1. Build bounded HTTPS transport (explicit `ring` CryptoProvider).
+        let http = http::AcmeHttpClient::new(self.directory_url.clone(), self.trust_roots.clone())?;
 
-        // 2. Account Setup
-        let account = self.ensure_account(directory_url).await?;
+        // 2. Account Setup (serialized per directory account file).
+        let (account, credentials) = self.ensure_account(directory_url, &http).await?;
 
         // 3. Create Order
         let identifiers: Vec<Identifier> =
@@ -696,18 +791,50 @@ impl AcmeClient {
             .await
             .map_err(|e| AcmeError::CertGeneration(format!("Finalization failed: {e}")))?;
 
-        let cert_pem = order
+        let default_cert_pem = order
             .poll_certificate(&retry_policy)
             .await
             .map_err(|e| AcmeError::CertGeneration(format!("Download failed: {e}")))?;
+
+        let default_cert_url = order.state().certificate.clone().unwrap_or_default();
+        let captured = http.take_captured(&default_cert_url);
+        let (cert_pem, cert_url) = if let Some(preference) = &self.preferred_chains {
+            let alt_urls = chains::parse_alternate_links(&default_cert_url, &captured.links);
+            if alt_urls.is_empty() {
+                let single = [chains::FetchedChain {
+                    url: default_cert_url.clone(),
+                    pem: default_cert_pem,
+                }];
+                let _ = chains::select_preferred_chain(&single, preference);
+                (single[0].pem.clone(), default_cert_url)
+            } else {
+                let mut candidates = vec![chains::FetchedChain {
+                    url: default_cert_url,
+                    pem: default_cert_pem,
+                }];
+                let alternates = chains::fetch_alternate_chains(
+                    &http,
+                    &credentials,
+                    account.id(),
+                    captured.replay_nonce,
+                    &alt_urls,
+                )
+                .await;
+                candidates.extend(alternates);
+                let chosen = chains::select_preferred_chain(&candidates, preference);
+                let selected = candidates.swap_remove(chosen);
+                (selected.pem, selected.url)
+            }
+        } else {
+            (default_cert_pem, default_cert_url)
+        };
 
         tracing::info!("🎉 Certificate acquired for {:?}", domains);
 
         // 📅 Renewal decisions use the CA-signed leaf certificate's real expiry.
         let expires_at = certificate_expiry(&cert_pem)?;
-        // 🔗 Preserve the ACME resource URL, CA directory, and account URL so
-        // the metadata sidecar carries issuer provenance for future renewals.
-        let cert_url = order.state().certificate.clone().unwrap_or_default();
+        // 🔗 Preserve the selected ACME resource URL, CA directory, and account
+        // URL so the metadata sidecar carries issuer provenance for future renewals.
         let account_url = account.id().to_string();
 
         Ok(Certificate {
@@ -724,54 +851,117 @@ impl AcmeClient {
         })
     }
 
-    /// Internal helper to ensure an account exists.
-    ///
-    /// Reuses the persisted account credentials when available so the same
-    /// ACME account survives restarts. Falls back to registering a new
-    /// account when the credentials file is missing, unreadable, or rejected
-    /// by the ACME provider, and persists the new credentials afterwards.
-    async fn ensure_account(&self, directory_url: &str) -> Result<Account, AcmeError> {
-        let credentials_path = self
-            .account_store_root
-            .as_ref()
-            .map(|root| crate::account_store::credentials_path(root, self.staging));
+    /// 🔑 Ensures an ACME account exists for `directory_url`, reusing persisted
+    /// credentials stored under `<store>/acme/<issuer_key>/account.json` (with
+    /// legacy fallback only for matching Let's Encrypt built-in directories).
+    async fn ensure_account(
+        &self,
+        directory_url: &str,
+        http: &http::AcmeHttpClient,
+    ) -> Result<(Account, AccountCredentials), AcmeError> {
+        let primary_path = match &self.account_store_root {
+            Some(root) => Some(
+                crate::account_store::credentials_path_for_directory(root, directory_url)
+                    .map_err(|e| AcmeError::Account(format!("Invalid ACME directory key: {e}")))?,
+            ),
+            None => None,
+        };
 
-        // 1. Try to restore the account from persisted credentials.
-        if let Some(path) = &credentials_path {
-            match Self::load_account_credentials(path) {
-                Ok(Some(credentials)) => {
-                    let builder = Account::builder()
-                        .map_err(|e| AcmeError::Account(format!("Builder init failed: {e}")))?;
-                    match builder.from_credentials(credentials).await {
-                        Ok(account) => {
-                            tracing::info!("🔑 Reusing persisted ACME account from {:?}", path);
-                            return Ok(account);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "⚠️ Stored ACME account rejected ({}); registering a new account",
-                                e
-                            );
+        // 🔒 Serialize load/register per directory file so concurrent orders
+        // do not register duplicate accounts against the authority.
+        let path_lock = primary_path.as_ref().map(|path| {
+            let mut locks = self.account_locks.lock();
+            Arc::clone(
+                locks
+                    .entry(path.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        });
+        let _guard = match &path_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+
+        // 1. Try to restore persisted credentials for this directory.
+        if let Some(root) = &self.account_store_root {
+            match crate::account_store::load_for_directory(root, directory_url) {
+                Ok(Some((loaded_path, json))) => {
+                    let stored_directory = serde_json::from_str::<serde_json::Value>(&json)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("directory")
+                                .and_then(|dir| dir.as_str())
+                                .map(str::to_owned)
+                        });
+                    let is_legacy_builtin =
+                        loaded_path.parent().is_some_and(|p| p.ends_with("acme"));
+                    let directory_ok = match stored_directory.as_deref() {
+                        Some(stored_dir) => stored_dir == directory_url,
+                        None => is_legacy_builtin,
+                    };
+                    if !directory_ok {
+                        tracing::warn!(
+                            path = ?loaded_path,
+                            stored_directory = ?stored_directory,
+                            requested_directory = %directory_url,
+                            "⚠️ Stored ACME account directory does not match requested directory; registering a new account"
+                        );
+                    } else {
+                        match serde_json::from_str::<AccountCredentials>(&json) {
+                            Ok(credentials) => {
+                                let builder = Account::builder_with_http(Box::new(http.clone()));
+                                match builder.from_credentials(credentials).await {
+                                    Ok(account) => {
+                                        // 🔑 `instant_acme::AccountCredentials` is not `Clone`,
+                                        // so re-parse once per issuance for JWS alternate-chain fetches.
+                                        let parsed: AccountCredentials =
+                                            serde_json::from_str(&json).map_err(|e| {
+                                                AcmeError::Account(format!(
+                                                    "Corrupt credentials: {e}"
+                                                ))
+                                            })?;
+                                        tracing::info!(
+                                            "🔑 Reusing persisted ACME account from {:?}",
+                                            loaded_path
+                                        );
+                                        return Ok((account, parsed));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "⚠️ Stored ACME account rejected ({}); registering a new account",
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "⚠️ Corrupt ACME account credentials at {:?}: {}; registering a new account",
+                                    loaded_path,
+                                    e
+                                );
+                            }
                         }
                     }
                 }
                 Ok(None) => {
                     tracing::debug!(
-                        "No persisted ACME account at {:?}; registering a new one",
-                        path
+                        "No persisted ACME account for {}; registering a new one",
+                        directory_url
                     );
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "⚠️ Failed to load ACME account credentials from {:?}: {}; registering a new account",
-                        path,
+                        "⚠️ Failed to load ACME account credentials for {}: {}; registering a new account",
+                        directory_url,
                         e
                     );
                 }
             }
         }
 
-        // 2. Register a new account.
+        // 2. Register a new account for this directory.
         let contact: Vec<String> = self
             .email
             .as_ref()
@@ -786,17 +976,16 @@ impl AcmeClient {
             only_return_existing: false,
         };
 
-        let builder = Account::builder()
-            .map_err(|e| AcmeError::Account(format!("Builder init failed: {e}")))?;
+        let builder = Account::builder_with_http(Box::new(http.clone()));
 
         let (account, credentials) = builder
             .create(&new_account, directory_url.to_string(), None)
             .await
             .map_err(|e| AcmeError::Account(format!("Registration failed: {e}")))?;
 
-        // 3. Persist the credentials for future restarts. A failure here is
-        //    non-fatal: issuance can proceed with the in-memory account.
-        if let Some(path) = &credentials_path {
+        // 3. Persist credentials under `<store>/acme/<issuer_key>/account.json`.
+        //    A failure here is non-fatal: issuance can proceed in memory.
+        if let Some(path) = &primary_path {
             if let Err(e) = Self::store_account_credentials(path, &credentials) {
                 tracing::warn!(
                     "⚠️ Failed to persist ACME account credentials to {:?}: {}",
@@ -808,14 +997,11 @@ impl AcmeClient {
             }
         }
 
-        Ok(account)
+        Ok((account, credentials))
     }
 
     /// Loads and deserializes persisted account credentials.
-    ///
-    /// - Returns: `Ok(Some(_))` when valid credentials exist, `Ok(None)` when
-    ///   the file is missing, or an `Err` when the file is unreadable or
-    ///   corrupt.
+    #[cfg(test)]
     fn load_account_credentials(
         path: &std::path::Path,
     ) -> Result<Option<AccountCredentials>, AcmeError> {

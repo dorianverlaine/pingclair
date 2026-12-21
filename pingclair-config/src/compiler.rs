@@ -370,9 +370,14 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     if !global.default_bind.is_empty() {
         config.global.default_bind = global.default_bind.clone();
     }
-    // 🔗 Recorded so the configuration round-trips; `run.rs` says at startup
-    // that it is not acted on, because the ACME client cannot ask for a
-    // particular chain.
+    // 🏛️ Custom ACME directory URL and root CA bundle.
+    if let Some(ca) = &global.acme_ca {
+        config.global.acme_ca = Some(ca.clone());
+    }
+    if let Some(ca_root) = &global.acme_ca_root {
+        config.global.acme_ca_root = Some(ca_root.clone());
+    }
+    // 🔗 Alternate-chain preference applied when an ACME CA offers multiple chains.
     if let Some(preference) = &global.preferred_chains {
         config.global.preferred_chains = Some(preference.clone());
     }
@@ -656,6 +661,15 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         if tls.acme_email.is_some() {
             merged.acme_email = tls.acme_email.clone();
         }
+        if tls.ca.is_some() {
+            merged.ca = tls.ca.clone();
+        }
+        if !tls.ca_roots.is_empty() {
+            merged.ca_roots = tls.ca_roots.clone();
+        }
+        if tls.preferred_chains.is_some() {
+            merged.preferred_chains = tls.preferred_chains.clone();
+        }
         if let Some(http3) = tls.http3 {
             merged.http3 = http3;
         }
@@ -679,10 +693,15 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         // not to stop it — `tls you@example.com` and
         // `tls { acme_email you@example.com }` both mean "issue
         // automatically as this account".
-        // 📡 A DNS-01 challenge (`tls { dns … }` or its options) is likewise
-        // an ACME challenge configuration, so without a manual cert or
-        // `internal` it enables automatic certificate management.
-        if (merged.acme_email.is_some() || merged.dns_challenge.is_some())
+        // 📡 A DNS-01 challenge (`tls { dns … }` or its options) and per-site
+        // ACME issuer overrides (`ca`, `ca_root`, `preferred_chains`) likewise
+        // imply automatic certificate management when neither a manual cert nor
+        // `internal` is configured.
+        if (merged.acme_email.is_some()
+            || merged.ca.is_some()
+            || !merged.ca_roots.is_empty()
+            || merged.preferred_chains.is_some()
+            || merged.dns_challenge.is_some())
             && merged.cert.is_none()
             && !merged.internal
         {
@@ -1264,6 +1283,252 @@ pub fn jwt_token_headers(config: &PingclairConfig) -> Vec<String> {
 
 // 📡 DNS-01 providers and challenge settings are validated in `crate::dns_providers`.
 
+/// 🏛️ Validates global and per-site ACME issuer options across both the
+/// Pingclairfile and Admin JSON `/load` paths.
+fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
+    if let Some(url) = config.global.acme_ca.as_deref() {
+        validate_acme_directory_url("acme_ca", url)?;
+    }
+    if let Some(root) = config.global.acme_ca_root.as_deref() {
+        validate_ca_root_path("acme_ca_root", root)?;
+    }
+    if let Some(preference) = &config.global.preferred_chains {
+        validate_preferred_chains_value("preferred_chains", preference)?;
+    }
+
+    type EffectiveIssuer<'a> = (
+        &'a str,
+        Vec<&'a str>,
+        Option<&'a str>,
+        Option<&'a pingclair_core::config::PreferredChains>,
+    );
+    const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
+        "https://acme-v02.api.letsencrypt.org/directory";
+    let ignore_loaded =
+        config.global.auto_https == pingclair_core::config::AutoHttpsMode::IgnoreLoadedCerts;
+    let mut issuers_by_host: std::collections::HashMap<String, EffectiveIssuer<'_>> =
+        std::collections::HashMap::new();
+
+    for server in &config.servers {
+        let Some(tls) = &server.tls else {
+            continue;
+        };
+        if let Some(url) = tls.ca.as_deref() {
+            validate_acme_directory_url("tls.ca", url)?;
+        }
+        for root in &tls.ca_roots {
+            validate_ca_root_path("tls.ca_roots", root)?;
+        }
+        if let Some(preference) = &tls.preferred_chains {
+            validate_preferred_chains_value("tls.preferred_chains", preference)?;
+        }
+        if tls.internal
+            && (tls.ca.is_some()
+                || !tls.ca_roots.is_empty()
+                || tls.preferred_chains.is_some()
+                || tls.acme_email.is_some()
+                || tls.dns_challenge.is_some())
+        {
+            return Err(CompileError::InvalidServer {
+                message: "`tls.internal` cannot be combined with ACME issuer options \
+                          (`ca`, `ca_roots`, `preferred_chains`, `acme_email`, or `dns_challenge`)"
+                    .to_string(),
+            });
+        }
+
+        let uses_public_acme = if tls.internal {
+            false
+        } else if ignore_loaded {
+            tls.auto || tls.cert.is_some()
+        } else {
+            tls.auto && tls.cert.is_none()
+        };
+        if !uses_public_acme {
+            continue;
+        }
+        let effective_ca = tls
+            .ca
+            .as_deref()
+            .or(config.global.acme_ca.as_deref())
+            .unwrap_or(LETS_ENCRYPT_PRODUCTION_DIRECTORY);
+        // Only inherit `global.acme_ca_root` when the site stays on the global
+        // ACME directory; overriding `tls.ca` to another authority without
+        // `ca_root` uses default WebPKI roots.
+        let overrides_global_ca =
+            tls.ca.is_some() && tls.ca.as_deref() != config.global.acme_ca.as_deref();
+        let mut effective_roots: Vec<&str> = if !tls.ca_roots.is_empty() {
+            tls.ca_roots.iter().map(String::as_str).collect()
+        } else if overrides_global_ca {
+            Vec::new()
+        } else {
+            config.global.acme_ca_root.as_deref().into_iter().collect()
+        };
+        effective_roots.sort_unstable();
+        effective_roots.dedup();
+        let effective_email = tls.acme_email.as_deref().or(config.global.email.as_deref());
+        let effective_chains = tls
+            .preferred_chains
+            .as_ref()
+            .or(config.global.preferred_chains.as_ref());
+        let candidate: EffectiveIssuer<'_> = (
+            effective_ca,
+            effective_roots,
+            effective_email,
+            effective_chains,
+        );
+        for name in server.site_names() {
+            if !pingclair_core::config::is_valid_public_issuance_name(name) {
+                continue;
+            }
+            let key = name.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(existing) = issuers_by_host.get(&key) {
+                if existing != &candidate {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "site `{key}` has conflicting ACME issuer settings across server blocks"
+                        ),
+                    });
+                }
+            } else {
+                issuers_by_host.insert(key, candidate.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 🔐 Ensures an ACME directory URL is strictly HTTPS, credential-free, and maps
+/// to a safe issuer storage key without traversal segments.
+fn validate_acme_directory_url(field: &str, raw: &str) -> CompileResult<()> {
+    if raw.trim().is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "`{field}` must be a valid HTTPS URL without whitespace or control characters"
+            ),
+        });
+    }
+    let uri: http::Uri = raw.parse().map_err(|error| CompileError::InvalidServer {
+        message: format!("`{field}` is not a valid URL: {error}"),
+    })?;
+    if uri.scheme_str() != Some("https") {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must use the `https://` scheme"),
+        });
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must include a host"),
+        });
+    };
+    if authority.host().is_empty() {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must include a host"),
+        });
+    }
+    if authority.as_str().contains('@') {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must not embed userinfo credentials"),
+        });
+    }
+    if uri.query().is_some() || raw.contains('#') {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must not contain a query string or fragment"),
+        });
+    }
+    let host_port = authority.as_str();
+    let replaced_path = uri.path().replace(['/', '\\'], "-");
+    let trimmed_path = replaced_path.trim_matches('-');
+    let key_input = if trimmed_path.is_empty() {
+        host_port.to_string()
+    } else {
+        format!("{host_port}-{trimmed_path}")
+    };
+    // Match `pingclair_tls::cert_store::storage_safe_key` + `validated_safe_key`
+    // so URLs like `https://acme.test/.!./directory` fail during `validate_config`.
+    let key = sanitize_issuer_storage_key(&key_input);
+    if key.is_empty() || key == "." || key == ".." || key.contains("..") {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` does not produce a safe issuer storage key"),
+        });
+    }
+    Ok(())
+}
+
+/// 🧭 Mirrors `pingclair_tls::cert_store::storage_safe_key` so config validation
+/// refuses every directory URL that the certificate/account store would reject.
+fn sanitize_issuer_storage_key(input: &str) -> String {
+    let lowered = input.trim().to_lowercase();
+    let bytes = lowered.as_bytes();
+    let mut output = String::with_capacity(lowered.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let rest = &lowered[index..];
+        if rest.starts_with("..") {
+            index += 2;
+        } else if rest.starts_with(' ') {
+            output.push('_');
+            index += 1;
+        } else if rest.starts_with('+') {
+            output.push_str("_plus_");
+            index += 1;
+        } else if rest.starts_with('*') {
+            output.push_str("wildcard_");
+            index += 1;
+        } else if rest.starts_with(':') {
+            output.push('-');
+            index += 1;
+        } else {
+            let ch = rest.chars().next().expect("index is on a UTF-8 boundary");
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@' | '.' | '-') {
+                output.push(ch);
+            }
+            index += ch.len_utf8();
+        }
+    }
+
+    output
+}
+
+/// 🔐 Ensures a CA root bundle path is non-empty and contains no NUL bytes.
+fn validate_ca_root_path(field: &str, raw: &str) -> CompileResult<()> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}` must be a non-empty PEM file path without NUL bytes"),
+        });
+    }
+    Ok(())
+}
+
+/// 🔗 Ensures common-name lists inside `preferred_chains` are non-empty and NUL-free.
+fn validate_preferred_chains_value(
+    field: &str,
+    preference: &pingclair_core::config::PreferredChains,
+) -> CompileResult<()> {
+    use pingclair_core::config::PreferredChains;
+    match preference {
+        PreferredChains::Smallest => Ok(()),
+        PreferredChains::AnyCommonName(names) | PreferredChains::RootCommonName(names) => {
+            if names.is_empty()
+                || names
+                    .iter()
+                    .any(|name| name.trim().is_empty() || name.contains('\0'))
+            {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "`{field}` must list at least one non-empty common name without NUL bytes"
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 📤 Validates the global `cert_export_dir` option for both Pingclairfile and
 /// Admin JSON `/load` configurations. When `storage_path` is unset, overlap
 /// with `$PINGCLAIR_TLS_STORE` or the platform default store is checked at
@@ -1602,20 +1867,10 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     for provider in global_providers.chain(site_providers) {
         crate::dns_providers::validate_dns_provider(provider)?;
     }
-    // 🔗 Refused rather than warned about. This build's ACME client downloads
-    // whichever chain the authority offers first and cannot ask for another
-    // (`instant-acme` 0.8.5, verified 2026-08-12), so honouring the setting is
-    // not possible — and an operator who asked for a specific issuer chain,
-    // received a different one, and got a single startup log line has not been
-    // told anything they will notice. Misconfiguration fails closed here.
-    if config.global.preferred_chains.is_some() {
-        return Err(CompileError::InvalidServer {
-            message: "`preferred_chains` cannot be honoured by this build: its ACME client \
-                      takes whichever issuer chain the authority offers first. Remove the \
-                      setting rather than leaving a preference that does not apply."
-                .to_string(),
-        });
-    }
+    // 🏛️ Validate global and per-site ACME issuer options (`acme_ca`,
+    // `acme_ca_root`, `preferred_chains`, and `tls.{ca,ca_roots,preferred_chains}`)
+    // for both Pingclairfile and Admin JSON `/load`.
+    validate_acme_issuer_options(config)?;
 
     // 🚫 One address, as the Pingclairfile adapter insists: each listener sits
     // on one interface, and taking the first of a JSON list would silently
@@ -5441,28 +5696,101 @@ mod tests {
         assert!(validate_config(&config).is_ok());
     }
 
-    /// 🔗 `preferred_chains` is refused rather than warned about.
-    ///
-    /// The setting parsed, compiled and was stored, and the only sign it did
-    /// nothing was one line in the log at startup. This project's rule is that a
-    /// setting which cannot be honoured fails closed — an operator who asked for a
-    /// specific issuer chain and got whichever one the authority offered first has
-    /// not been told anything they will notice.
+    /// 🔗 Well-formed ACME issuer options (`acme_ca`, `acme_ca_root`,
+    /// `preferred_chains`, and per-site `tls.{ca,ca_roots,preferred_chains}`)
+    /// pass `validate_config`, while insecure, credentialed, empty, or
+    /// conflicting values are refused on both Pingclairfile and JSON paths.
     #[test]
-    fn preferred_chains_is_refused_while_it_cannot_be_honoured() {
+    fn acme_issuer_options_validate_and_fail_closed() {
+        use pingclair_core::config::{PreferredChains, ServerConfig, TlsConfig};
+
         let mut config = PingclairConfig::default();
-        // 🧪 This test is about a global option, not about serving; the
-        // explicitly empty document says so.
         config.global.allow_empty = true;
+        config.global.acme_ca = Some("https://acme.sandbox.test/directory".to_string());
+        config.global.acme_ca_root = Some("/etc/pingclair/acme-root.pem".to_string());
+        config.global.preferred_chains = Some(PreferredChains::RootCommonName(vec![
+            "ISRG Root X1".to_string(),
+        ]));
         assert!(validate_config(&config).is_ok());
 
-        config.global.preferred_chains =
-            Some(pingclair_core::config::PreferredChains::RootCommonName(
-                vec!["ISRG Root X1".to_string()],
-            ));
+        for bad_url in [
+            "http://acme.sandbox.test/directory",
+            "https://user:pass@acme.sandbox.test/directory",
+            "https:///directory",
+            "https://acme.sandbox.test/dir\nnewline",
+            "https://acme.sandbox.test/directory?foo=bar",
+            "https://acme.sandbox.test/directory#frag",
+            "https://acme.sandbox.test/.!./directory",
+            "not-a-url",
+            "",
+        ] {
+            let mut candidate = config.clone();
+            candidate.global.acme_ca = Some(bad_url.to_string());
+            assert!(
+                validate_config(&candidate).is_err(),
+                "expected refusal for acme_ca={bad_url:?}"
+            );
+        }
+
+        for bad_root in ["", "   ", "/tmp/root\0.pem"] {
+            let mut candidate = config.clone();
+            candidate.global.acme_ca_root = Some(bad_root.to_string());
+            assert!(
+                validate_config(&candidate).is_err(),
+                "expected refusal for acme_ca_root={bad_root:?}"
+            );
+        }
+
+        for bad_pref in [
+            PreferredChains::RootCommonName(vec![]),
+            PreferredChains::AnyCommonName(vec!["  ".to_string()]),
+            PreferredChains::RootCommonName(vec!["Root\0CN".to_string()]),
+        ] {
+            let mut candidate = config.clone();
+            candidate.global.preferred_chains = Some(bad_pref);
+            assert!(
+                validate_config(&candidate).is_err(),
+                "expected refusal for malformed preferred_chains"
+            );
+        }
+
+        let mut mixed_internal = PingclairConfig::default();
+        mixed_internal.servers.push(ServerConfig {
+            name: Some("internal.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                internal: true,
+                ca: Some("https://acme.sandbox.test/directory".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         assert!(
-            validate_config(&config).is_err(),
-            "a chain preference this build cannot request must be refused, not logged"
+            validate_config(&mixed_internal).is_err(),
+            "tls.internal combined with tls.ca must be refused in validate_config"
+        );
+
+        let mut conflicting = PingclairConfig::default();
+        conflicting.servers.push(ServerConfig {
+            name: Some("dup.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                ca: Some("https://acme-a.sandbox.test/directory".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        conflicting.servers.push(ServerConfig {
+            name: Some("DUP.sandbox.test.".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                ca: Some("https://acme-b.sandbox.test/directory".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&conflicting).is_err(),
+            "conflicting ACME directories for the same hostname must fail closed"
         );
     }
 

@@ -1025,6 +1025,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
 
             crate::certs::validate_tls_certificate_sources(&compiled)
                 .map_err(|error| anyhow::anyhow!("🔐 {error}"))?;
+            crate::certs::validate_acme_ca_roots(&compiled)?;
 
             // 🔐 Read and match manual pairs through the startup loader without
             // opening listeners or provisioning automatic certificates.
@@ -1104,8 +1105,8 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             //
             // 🤡 It used to convert and stop there, which made a green `adapt`
             // mean "this parses" and nothing more. A migration script that ran
-            // `adapt` to see whether a Caddyfile was ready got exit 0 for
-            // `preferred_chains`, loaded the server, and watched it refuse to
+            // `adapt` to see whether a Caddyfile was ready got exit 0 for an
+            // unsupported option, loaded the server, and watched it refuse to
             // start with `Cannot honour this setting` — the worst possible
             // ordering, because the refusal arrives after the cutover.
             //

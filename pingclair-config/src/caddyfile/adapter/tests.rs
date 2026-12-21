@@ -3684,44 +3684,141 @@ mod fail_closed_tests {
         }
     }
 
-    /// 🔗 The two `preferred_chains` spellings, and the combinations upstream
-    /// refuses because they contradict each other.
+    /// 🔗 Well-formed `preferred_chains`, `acme_ca`, `acme_ca_root`, and per-site
+    /// `tls { ca … ca_root … preferred_chains … }` compile cleanly, while
+    /// contradictory forms, multi-file conflicts, and `on_demand*` stay refused.
     #[test]
-    fn preferred_chains_is_refused_whichever_way_it_is_spelled() {
-        // 🔗 Every spelling is refused now, because this build's ACME client
-        // cannot request an alternate issuer chain at all. The two failure modes
-        // still have to be told apart, though: a *well-formed* preference is
-        // refused for being unimplementable, and a contradictory one is refused
-        // for being contradictory — an operator who wrote `largest` needs to hear
-        // about `largest`, not about a limitation they did not hit.
-        for well_formed in [
-            "{\n preferred_chains smallest\n}\nexample.com {\n respond \"x\"\n}",
+    fn preferred_chains_compiles_valid_forms_and_refuses_contradictions() {
+        use pingclair_core::config::PreferredChains;
+
+        let smallest =
+            crate::compile("{\n preferred_chains smallest\n}\nexample.com {\n respond \"x\"\n}")
+                .expect("preferred_chains smallest must compile");
+        assert_eq!(
+            smallest.global.preferred_chains,
+            Some(PreferredChains::Smallest)
+        );
+
+        let root_cn = crate::compile(
             "{\n preferred_chains {\n root_common_name \"ISRG Root X1\"\n }\n}\nexample.com {\n respond \"x\"\n}",
+        )
+        .expect("preferred_chains root_common_name must compile");
+        assert_eq!(
+            root_cn.global.preferred_chains,
+            Some(PreferredChains::RootCommonName(vec![
+                "ISRG Root X1".to_string()
+            ]))
+        );
+
+        let any_cn = crate::compile(
             "{\n preferred_chains {\n any_common_name \"R11\"\n }\n}\nexample.com {\n respond \"x\"\n}",
-        ] {
-            let error = compile_err(well_formed);
-            assert!(
-                error.contains("cannot be honoured"),
-                "a well-formed preference must be refused as unimplementable; got {error}"
-            );
-        }
+        )
+        .expect("preferred_chains any_common_name must compile");
+        assert_eq!(
+            any_cn.global.preferred_chains,
+            Some(PreferredChains::AnyCommonName(vec!["R11".to_string()]))
+        );
+
+        let full = crate::compile(
+            r#"{
+                acme_ca https://acme-global.sandbox.test/directory
+                acme_ca_root /etc/pingclair/global-root.pem
+                preferred_chains smallest
+            }
+            example.com {
+                tls {
+                    ca https://acme-site.sandbox.test/directory
+                    ca_root /etc/pingclair/site-root-1.pem
+                    ca_root /etc/pingclair/site-root-2.pem
+                    preferred_chains {
+                        root_common_name "Custom Root"
+                    }
+                }
+                respond "x"
+            }"#,
+        )
+        .expect("global and per-site ACME issuer options must compile");
+        assert_eq!(
+            full.global.acme_ca.as_deref(),
+            Some("https://acme-global.sandbox.test/directory")
+        );
+        assert_eq!(
+            full.global.acme_ca_root.as_deref(),
+            Some("/etc/pingclair/global-root.pem")
+        );
+        let site_tls = full.servers[0].tls.as_ref().expect("site tls");
+        assert!(
+            site_tls.auto,
+            "tls {{ ca … }} must imply automatic issuance"
+        );
+        assert_eq!(
+            site_tls.ca.as_deref(),
+            Some("https://acme-site.sandbox.test/directory")
+        );
+        assert_eq!(
+            site_tls.ca_roots,
+            vec![
+                "/etc/pingclair/site-root-1.pem".to_string(),
+                "/etc/pingclair/site-root-2.pem".to_string(),
+            ]
+        );
+        assert_eq!(
+            site_tls.preferred_chains,
+            Some(PreferredChains::RootCommonName(vec![
+                "Custom Root".to_string()
+            ]))
+        );
 
         for contradictory in [
             "{\n preferred_chains largest\n}\nexample.com {\n respond \"x\"\n}",
             "{\n preferred_chains smallest {\n root_common_name X\n }\n}\nexample.com {\n respond \"x\"\n}",
             "{\n preferred_chains {\n root_common_name X\n any_common_name Y\n }\n}\nexample.com {\n respond \"x\"\n}",
             "{\n preferred_chains {\n }\n}\nexample.com {\n respond \"x\"\n}",
+            "{\n preferred_chains {\n root_common_name X {\n bad\n }\n }\n}\nexample.com {\n respond \"x\"\n}",
+            "{\n preferred_chains smallest\n preferred_chains smallest\n}\nexample.com {\n respond \"x\"\n}",
         ] {
             let error = compile_err(contradictory);
             assert!(
                 error.contains("preferred_chains"),
                 "must be refused with its own name; got {error}"
             );
-            assert!(
-                !error.contains("cannot be honoured"),
-                "a contradiction must be reported as one, not as a missing feature; got {error}"
-            );
         }
+
+        // 🚫 Multi-file conflicting `acme_ca` and `acme_ca_root` must fail closed.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pingclair");
+        let b = dir.path().join("b.pingclair");
+        std::fs::write(&a, "{\n acme_ca https://acme-a.sandbox.test/dir\n}\n").unwrap();
+        std::fs::write(
+            &b,
+            "{\n acme_ca https://acme-b.sandbox.test/dir\n}\nexample.com {\n respond \"ok\"\n}\n",
+        )
+        .unwrap();
+        let ca_conflict = crate::compile_multiple_files(&[&a, &b])
+            .expect_err("conflicting multi-file acme_ca must fail")
+            .to_string();
+        assert!(ca_conflict.contains("acme_ca"), "{ca_conflict}");
+
+        std::fs::write(&a, "{\n acme_ca_root /etc/a.pem\n}\n").unwrap();
+        std::fs::write(
+            &b,
+            "{\n acme_ca_root /etc/b.pem\n}\nexample.com {\n respond \"ok\"\n}\n",
+        )
+        .unwrap();
+        let root_conflict = crate::compile_multiple_files(&[&a, &b])
+            .expect_err("conflicting multi-file acme_ca_root must fail")
+            .to_string();
+        assert!(root_conflict.contains("acme_ca_root"), "{root_conflict}");
+
+        // 🚫 On-demand issuance remains explicitly out of scope and refused by name.
+        assert!(
+            compile_err("{\n on_demand_tls {\n }\n}\nexample.com {\n respond \"x\"\n}")
+                .contains("on_demand_tls")
+        );
+        assert!(
+            compile_err("example.com {\n tls {\n on_demand\n }\n respond \"x\"\n}")
+                .contains("on_demand")
+        );
     }
 
     #[test]

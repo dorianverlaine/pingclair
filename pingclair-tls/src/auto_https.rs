@@ -37,6 +37,19 @@ pub enum AutoHttpsError {
 
 // MARK: - Configuration
 
+/// 🏛️ Per-site ACME issuer settings overriding the process-wide defaults.
+#[derive(Debug, Clone)]
+pub struct SiteAcmeIssuerConfig {
+    /// ACME directory URL for this site.
+    pub directory_url: String,
+    /// Optional ACME contact email for this site.
+    pub email: Option<String>,
+    /// Optional PEM root bundle paths replacing WebPKI roots for this site's CA.
+    pub ca_roots: Vec<std::path::PathBuf>,
+    /// Optional alternate-chain selection preference for this site.
+    pub preferred_chains: Option<crate::acme::ChainPreference>,
+}
+
 /// Configuration for the Automatic HTTPS system.
 #[derive(Debug, Clone)]
 pub struct AutoHttpsConfig {
@@ -45,6 +58,19 @@ pub struct AutoHttpsConfig {
 
     /// If true, uses the Let's Encrypt Staging environment (Unstrusted roots).
     pub staging: bool,
+
+    /// 🏛️ Custom ACME directory URL (`acme_ca <directory_url>`).
+    /// When `None`, `staging` selects Let's Encrypt staging or production.
+    pub acme_ca: Option<String>,
+
+    /// 🔐 PEM root bundle file paths trusted when connecting to the default ACME CA.
+    pub ca_roots: Vec<std::path::PathBuf>,
+
+    /// 🔗 Preferred alternate certificate chain for the default ACME issuer.
+    pub preferred_chains: Option<crate::acme::ChainPreference>,
+
+    /// 🏛️ Per-site ACME issuer overrides keyed by configured site hostname or wildcard.
+    pub site_issuers: HashMap<String, SiteAcmeIssuerConfig>,
 
     /// Email used for ACME account registration and expiry notices.
     pub email: Option<String>,
@@ -88,6 +114,10 @@ impl Default for AutoHttpsConfig {
         Self {
             enabled: true,
             staging: false,
+            acme_ca: None,
+            ca_roots: Vec::new(),
+            preferred_chains: None,
+            site_issuers: HashMap::new(),
             email: None,
             renewal_interval: Duration::from_secs(12 * 60 * 60), // Check every 12 hours
             renewal_window_ratio: crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
@@ -102,9 +132,11 @@ impl Default for AutoHttpsConfig {
 }
 
 impl AutoHttpsConfig {
-    /// 🌐 Returns the ACME directory URL selected by this configuration.
-    pub fn directory_url(&self) -> &'static str {
-        if self.staging {
+    /// 🌐 Returns the default ACME directory URL selected by this configuration.
+    pub fn directory_url(&self) -> &str {
+        if let Some(url) = self.acme_ca.as_deref() {
+            url
+        } else if self.staging {
             crate::acme::directory::LETS_ENCRYPT_STAGING
         } else {
             crate::acme::directory::LETS_ENCRYPT_PRODUCTION
@@ -294,31 +326,114 @@ impl AutoHttps {
     ///   - store: The backing `CertStore` for persistence.
     pub fn new(config: AutoHttpsConfig, store: Arc<CertStore>) -> Self {
         tracing::info!("🔐 Initializing AutoHTTPS Manager");
+        let issuer = Self::build_issuer_policy(&config, store.path(), false)
+            .expect("fallback fail-closed issuer construction never errors");
+        Self::with_issuer(config, store, issuer)
+    }
 
-        // Initialize ACME Client
-        // TODO(v0.3): try a fallback issuer (ZeroSSL) after Let's Encrypt
-        // fails; requires external-account-binding support.
-        let acme = if config.staging {
-            tracing::info!("🧪 ACME Environment: Staging");
-            AcmeClient::staging()
-        } else {
-            tracing::info!("🏭 ACME Environment: Production");
-            AcmeClient::new()
+    /// 🏗️ Creates a new AutoHttps manager, failing closed if any configured
+    /// `acme_ca_root` or per-site `ca_root` PEM bundle cannot be loaded.
+    pub fn try_new(config: AutoHttpsConfig, store: Arc<CertStore>) -> Result<Self, AutoHttpsError> {
+        tracing::info!("🔐 Initializing AutoHTTPS Manager");
+        let issuer = Self::build_issuer_policy(&config, store.path(), true)?;
+        Ok(Self::with_issuer(config, store, issuer))
+    }
+
+    /// 🏛️ Builds the deduplicated `IssuerPolicy` covering the global default
+    /// ACME client and all per-site overrides, sharing one account-lock table.
+    fn build_issuer_policy(
+        config: &AutoHttpsConfig,
+        store_root: &std::path::Path,
+        fail_on_bad_roots: bool,
+    ) -> Result<Arc<dyn CertificateIssuer>, AutoHttpsError> {
+        let account_locks: crate::acme::AccountLockTable =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let mut root_cache: HashMap<Vec<std::path::PathBuf>, Arc<rustls::RootCertStore>> =
+            HashMap::new();
+
+        let load_roots = |paths: &[std::path::PathBuf],
+                          cache: &mut HashMap<
+            Vec<std::path::PathBuf>,
+            Arc<rustls::RootCertStore>,
+        >|
+         -> Result<Option<Arc<rustls::RootCertStore>>, AutoHttpsError> {
+            if paths.is_empty() {
+                return Ok(None);
+            }
+            if let Some(existing) = cache.get(paths) {
+                return Ok(Some(Arc::clone(existing)));
+            }
+            match crate::acme::load_trust_roots(paths) {
+                Ok(store) => {
+                    let arc = Arc::new(store);
+                    cache.insert(paths.to_vec(), Arc::clone(&arc));
+                    Ok(Some(arc))
+                }
+                Err(error) if fail_on_bad_roots => Err(AutoHttpsError::Acme(error)),
+                Err(error) => {
+                    // 🔐 Fail closed with an empty trust store when invoked via
+                    // the infallible constructor so TLS verification never widens.
+                    tracing::error!(
+                        %error,
+                        "🔐 Failed to load ACME CA root bundle; failing closed with empty trust store"
+                    );
+                    let empty = Arc::new(rustls::RootCertStore::empty());
+                    cache.insert(paths.to_vec(), Arc::clone(&empty));
+                    Ok(Some(empty))
+                }
+            }
         };
 
-        // Attach Email if provided
-        let acme = if let Some(email) = &config.email {
+        let make_client =
+            |directory_url: &str,
+             email: Option<&str>,
+             roots: Option<Arc<rustls::RootCertStore>>,
+             preferred: Option<&crate::acme::ChainPreference>| {
+                let mut client = AcmeClient::with_directory_url(directory_url)
+                    .with_account_store(store_root.to_path_buf())
+                    .with_account_locks(Arc::clone(&account_locks));
+                if let Some(email) = email {
+                    client = client.with_email(email);
+                }
+                if let Some(roots) = roots {
+                    client = client.with_trust_roots(roots);
+                }
+                if let Some(pref) = preferred {
+                    client = client.with_preferred_chains(pref.clone());
+                }
+                Arc::new(client) as Arc<dyn CertificateIssuer>
+            };
+
+        let default_url = config.directory_url();
+        if let Some(email) = &config.email {
             tracing::info!("📧 ACME Account Email: {}", email);
-            acme.with_email(email)
-        } else {
-            acme
-        };
+        }
+        tracing::info!(directory = %default_url, "🏛️ Default ACME directory");
+        let default_roots = load_roots(&config.ca_roots, &mut root_cache)?;
+        let default_client = make_client(
+            default_url,
+            config.email.as_deref(),
+            default_roots,
+            config.preferred_chains.as_ref(),
+        );
 
-        // 💾 Persist the ACME account next to the certificates so it is reused
-        // across restarts instead of re-registering on every issuance.
-        let acme = acme.with_account_store(store.path().to_path_buf());
-
-        Self::with_issuer(config, store, Arc::new(acme))
+        let mut policy = crate::acme::IssuerPolicy::uniform(default_client);
+        for (domain, site) in &config.site_issuers {
+            let roots = load_roots(&site.ca_roots, &mut root_cache)?;
+            let client = make_client(
+                &site.directory_url,
+                site.email.as_deref(),
+                roots,
+                site.preferred_chains.as_ref(),
+            );
+            tracing::info!(
+                domain = %domain,
+                directory = %site.directory_url,
+                "🏛️ Per-site ACME issuer override"
+            );
+            policy = policy.with_override(domain.clone(), client);
+        }
+        Ok(Arc::new(policy))
     }
 
     /// 🧪 Builds the manager around a given issuer.

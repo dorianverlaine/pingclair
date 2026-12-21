@@ -92,6 +92,99 @@ fn resolve_with_missing_tail(path: &std::path::Path) -> std::io::Result<std::pat
     Ok(resolved)
 }
 
+/// 🔗 Converts the core configuration's `PreferredChains` into the TLS crate's
+/// ACME chain-selection preference.
+fn convert_preferred_chains(
+    preference: &pingclair_core::config::PreferredChains,
+) -> pingclair_tls::acme::ChainPreference {
+    use pingclair_core::config::PreferredChains;
+    use pingclair_tls::acme::ChainPreference;
+    match preference {
+        PreferredChains::Smallest => ChainPreference::Smallest,
+        PreferredChains::AnyCommonName(names) => ChainPreference::AnyCommonName(names.clone()),
+        PreferredChains::RootCommonName(names) => ChainPreference::RootCommonName(names.clone()),
+    }
+}
+
+/// 🏛️ Collects per-site ACME issuer overrides resolved against the global defaults.
+fn site_acme_issuers(
+    config: &pingclair_core::config::PingclairConfig,
+) -> std::collections::HashMap<String, pingclair_tls::auto_https::SiteAcmeIssuerConfig> {
+    let ignore_loaded =
+        config.global.auto_https == pingclair_core::config::AutoHttpsMode::IgnoreLoadedCerts;
+    let default_directory = config
+        .global
+        .acme_ca
+        .as_deref()
+        .unwrap_or(pingclair_tls::acme::directory::LETS_ENCRYPT_PRODUCTION);
+    let mut issuers = std::collections::HashMap::new();
+
+    for server in &config.servers {
+        let Some(tls) = &server.tls else {
+            continue;
+        };
+        let uses_public_acme = if tls.internal {
+            false
+        } else if ignore_loaded {
+            tls.auto || tls.cert.is_some()
+        } else {
+            tls.auto && tls.cert.is_none()
+        };
+        if !uses_public_acme {
+            continue;
+        }
+        let has_override = tls.ca.is_some()
+            || !tls.ca_roots.is_empty()
+            || tls.acme_email.is_some()
+            || tls.preferred_chains.is_some();
+        if !has_override {
+            continue;
+        }
+        let directory_url = tls.ca.as_deref().unwrap_or(default_directory).to_string();
+        let email = tls
+            .acme_email
+            .clone()
+            .or_else(|| config.global.email.clone());
+        // 🔐 Only inherit `global.acme_ca_root` when the site stays on the
+        // global ACME directory; switching `tls.ca` to another CA without
+        // `ca_root` must use default WebPKI roots rather than the global private root.
+        let overrides_global_ca =
+            tls.ca.is_some() && tls.ca.as_deref() != config.global.acme_ca.as_deref();
+        let ca_roots = if !tls.ca_roots.is_empty() {
+            tls.ca_roots.iter().map(std::path::PathBuf::from).collect()
+        } else if overrides_global_ca {
+            Vec::new()
+        } else {
+            config
+                .global
+                .acme_ca_root
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect()
+        };
+        let preferred_chains = tls
+            .preferred_chains
+            .as_ref()
+            .or(config.global.preferred_chains.as_ref())
+            .map(convert_preferred_chains);
+        let site_config = pingclair_tls::auto_https::SiteAcmeIssuerConfig {
+            directory_url,
+            email,
+            ca_roots,
+            preferred_chains,
+        };
+        for name in site_names(server) {
+            if pingclair_core::config::is_valid_public_issuance_name(name) {
+                issuers.insert(
+                    name.trim_end_matches('.').to_ascii_lowercase(),
+                    site_config.clone(),
+                );
+            }
+        }
+    }
+    issuers
+}
+
 /// 🔐 Whether any configured site terminates TLS on any of its listeners.
 ///
 /// This asks the runtime's own rule, `ServerConfig::requires_tls_on`, for
@@ -268,6 +361,23 @@ pub(super) fn prepare(
     if let Some(email) = &config.global.email {
         auto_https_config.email = Some(email.clone());
     }
+    // 🏛️ Wire global ACME directory, custom trust roots, chain preference, and
+    // per-site overrides. Trust-root PEM bundles are validated upfront so a
+    // missing or malformed root fails startup before any listener binds.
+    crate::certs::validate_acme_ca_roots(config)?;
+    if let Some(ca) = &config.global.acme_ca {
+        auto_https_config.acme_ca = Some(ca.clone());
+        tracing::info!(directory = %ca, "🏛️ Custom ACME directory configured");
+    }
+    if let Some(root) = &config.global.acme_ca_root {
+        auto_https_config.ca_roots = vec![std::path::PathBuf::from(root)];
+        tracing::info!(root = %root, "🔐 Custom ACME CA trust root configured");
+    }
+    if let Some(preference) = &config.global.preferred_chains {
+        auto_https_config.preferred_chains = Some(convert_preferred_chains(preference));
+        tracing::info!(preference = ?preference, "🔗 ACME preferred certificate chain configured");
+    }
+    auto_https_config.site_issuers = site_acme_issuers(config);
     if config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off {
         auto_https_config.enabled = false;
     }
@@ -293,12 +403,6 @@ pub(super) fn prepare(
                 .join(", ")
         );
     }
-    // 🔗 `preferred_chains` is refused by `validate_config` — the ACME client
-    // this build uses downloads whichever chain the authority offers first and
-    // cannot ask for another (`instant-acme` 0.8.5, verified 2026-08-12), so a
-    // preference here is a setting that silently does nothing. A warning used to
-    // live at this point instead; it went into a log an operator reads once, and
-    // the certificate they got was not the one they asked for.
 
     // 🧰 Reuse one temporary runtime for manager initialization and eager local issuance.
     let tls_runtime = tokio::runtime::Runtime::new()

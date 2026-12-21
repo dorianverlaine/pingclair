@@ -510,6 +510,38 @@ pub(crate) fn validate_tls_certificate_sources(
     Ok(())
 }
 
+/// 🔐 Validates the global and per-site ACME CA root PEM bundles on disk before
+/// listeners start.
+pub(crate) fn validate_acme_ca_roots(
+    config: &pingclair_core::config::PingclairConfig,
+) -> anyhow::Result<()> {
+    if let Some(root) = config.global.acme_ca_root.as_deref() {
+        let paths = [std::path::PathBuf::from(root)];
+        pingclair_tls::acme::load_trust_roots(&paths).map_err(|error| {
+            anyhow::anyhow!("🔐 global `acme_ca_root` {root} could not be loaded: {error}")
+        })?;
+    }
+    for server in &config.servers {
+        let Some(tls) = &server.tls else {
+            continue;
+        };
+        if tls.ca_roots.is_empty() {
+            continue;
+        }
+        let label = server
+            .name
+            .as_deref()
+            .or_else(|| server.names.first().map(String::as_str))
+            .unwrap_or("_");
+        let paths: Vec<std::path::PathBuf> =
+            tls.ca_roots.iter().map(std::path::PathBuf::from).collect();
+        pingclair_tls::acme::load_trust_roots(&paths).map_err(|error| {
+            anyhow::anyhow!("🔐 site `{label}` `tls.ca_root` bundle could not be loaded: {error}")
+        })?;
+    }
+    Ok(())
+}
+
 /// 🚫 Collects the site names that asked to stay off HTTP/3.
 ///
 /// A QUIC listener belongs to a port, not to a site, and it keeps serving every

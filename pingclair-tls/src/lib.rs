@@ -24,9 +24,10 @@ pub mod persistent_challenge_handler;
 pub mod secure_file;
 
 pub use acme::{
-    AcmeClient, AcmeError, Certificate, ChallengeHandler, ChallengeResponse, ChallengeType,
+    AcmeClient, AcmeError, Certificate, ChainPreference, ChallengeHandler, ChallengeResponse,
+    ChallengeType, IssuerPolicy, load_trust_roots,
 };
-pub use auto_https::{AutoHttps, AutoHttpsConfig, AutoHttpsError};
+pub use auto_https::{AutoHttps, AutoHttpsConfig, AutoHttpsError, SiteAcmeIssuerConfig};
 pub use cert_store::{CertStore, CertStoreError};
 pub use internal_ca::{InternalCa, InternalCaError};
 pub use manager::TlsManager;

@@ -357,6 +357,8 @@ fn merge_globals(
         grace_period_secs,
         renewal_window_ratio,
         default_bind,
+        acme_ca,
+        acme_ca_root,
         preferred_chains,
         geoip2,
     } = from;
@@ -407,6 +409,14 @@ fn merge_globals(
     if !default_bind.is_empty() {
         claims.claim("default_bind", path)?;
         into.default_bind = default_bind;
+    }
+    if acme_ca.is_some() {
+        claims.claim("acme_ca", path)?;
+        into.acme_ca = acme_ca;
+    }
+    if acme_ca_root.is_some() {
+        claims.claim("acme_ca_root", path)?;
+        into.acme_ca_root = acme_ca_root;
     }
     if preferred_chains.is_some() {
         claims.claim("preferred_chains", path)?;

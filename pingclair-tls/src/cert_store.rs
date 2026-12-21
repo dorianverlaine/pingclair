@@ -207,8 +207,11 @@ pub struct CertStore {
     /// Directory containing `<safe_site>/<safe_site>.{crt,key,json}` children.
     certificates_path: PathBuf,
 
-    /// Active ACME directory URL for public stores, or `None` for local stores.
+    /// Active default ACME directory URL for public stores, or `None` for local stores.
     issuer_directory_url: Option<String>,
+
+    /// 🏛️ Per-domain ACME directory URL overrides for public stores.
+    per_domain_issuer_directory_url: HashMap<String, String>,
 
     /// Write-through cache of loaded certificates.
     /// Key: Domain name (each SAN entry points to the cert).
@@ -267,6 +270,7 @@ impl CertStore {
             certificates_path: root.clone(),
             path: root,
             issuer_directory_url: None,
+            per_domain_issuer_directory_url: HashMap::new(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             renewal_window_ratio: crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
             per_domain_renewal_window: HashMap::new(),
@@ -291,6 +295,7 @@ impl CertStore {
             path: root,
             certificates_path,
             issuer_directory_url: Some(directory_url.to_string()),
+            per_domain_issuer_directory_url: HashMap::new(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             renewal_window_ratio,
             per_domain_renewal_window: HashMap::new(),
@@ -301,7 +306,7 @@ impl CertStore {
     }
 
     /// 🔄 A store configured with the renewal windows, export path, and ACME
-    /// directory URL selected by `config`.
+    /// directory URL(s) selected by `config`.
     pub fn from_auto_https(
         config: &crate::auto_https::AutoHttpsConfig,
         path: impl AsRef<Path>,
@@ -310,7 +315,39 @@ impl CertStore {
             Self::with_issuer_directory(path, config.renewal_window_ratio, config.directory_url());
         store.per_domain_renewal_window = config.renewal_windows.clone();
         store.export_path = config.export_path.clone();
+        store.per_domain_issuer_directory_url = config
+            .site_issuers
+            .iter()
+            .map(|(domain, site)| (domain.clone(), site.directory_url.clone()))
+            .collect();
         store
+    }
+
+    /// 🏛️ Returns the effective ACME directory URL for `domain` on public stores
+    /// (normalized for ASCII case and trailing root dot).
+    fn issuer_directory_for(&self, domain: &str) -> Option<&str> {
+        let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !self.per_domain_issuer_directory_url.is_empty() {
+            if let Some(url) = self.per_domain_issuer_directory_url.get(&normalized) {
+                return Some(url.as_str());
+            }
+            if let Some(url) =
+                self.per_domain_issuer_directory_url
+                    .iter()
+                    .find_map(|(pattern, url)| {
+                        crate::acme::pattern_covers(pattern, &normalized).then_some(url.as_str())
+                    })
+            {
+                return Some(url);
+            }
+        }
+        self.issuer_directory_url.as_deref()
+    }
+
+    /// 📁 Computes `<store_root>/certificates/<acme_issuer_key(url)>/` for a public issuer URL.
+    fn issuer_certificates_dir(&self, directory_url: &str) -> Result<PathBuf, CertStoreError> {
+        let key = acme_issuer_key(directory_url)?;
+        Ok(self.path.join("certificates").join(key))
     }
 
     /// 📤 Configures an optional directory where durable certificates are also
@@ -409,18 +446,62 @@ impl CertStore {
         Ok(())
     }
 
-    /// Loads every three-file certificate and migrates legacy flat bundles.
+    /// Loads every three-file certificate across active issuer directories and
+    /// migrates legacy flat bundles.
     async fn load_all(&self) -> Result<(), CertStoreError> {
-        let mut loaded = load_site_directories(&self.certificates_path).await?;
-        if let Some(issuer_url) = &self.issuer_directory_url {
+        let loaded = if let Some(default_url) = &self.issuer_directory_url {
+            let mut active_by_key: Vec<(String, String)> = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for url in
+                std::iter::once(default_url).chain(self.per_domain_issuer_directory_url.values())
+            {
+                let key = acme_issuer_key(url)?;
+                if seen_keys.insert(key.clone()) {
+                    active_by_key.push((key, url.clone()));
+                }
+            }
+            let mut collected = Vec::new();
+            for (dir_key, url) in &active_by_key {
+                let dir = self.path.join("certificates").join(dir_key);
+                for certificate in load_site_directories(&dir).await? {
+                    let belongs_here = certificate.domains.first().is_some_and(|primary| {
+                        self.issuer_directory_for(primary) == Some(url.as_str())
+                    });
+                    let sidecar_matches = certificate
+                        .issuer_data
+                        .as_ref()
+                        .and_then(|data| data.ca.as_deref())
+                        .is_none_or(|ca| {
+                            acme_issuer_key(ca).ok().as_deref() == Some(dir_key.as_str())
+                        });
+                    if belongs_here && sidecar_matches {
+                        collected.push(certificate);
+                    }
+                }
+            }
+            let before_migration = collected.len();
             migration::migrate_flat_certificates(
                 &self.path,
                 &self.certificates_path,
-                issuer_url,
-                &mut loaded,
+                default_url,
+                &mut collected,
             )
             .await?;
-        }
+            let mut idx = before_migration;
+            while idx < collected.len() {
+                let belongs_here = collected[idx].domains.first().is_some_and(|primary| {
+                    self.issuer_directory_for(primary) == Some(default_url.as_str())
+                });
+                if belongs_here {
+                    idx += 1;
+                } else {
+                    collected.remove(idx);
+                }
+            }
+            collected
+        } else {
+            load_site_directories(&self.certificates_path).await?
+        };
 
         let count = loaded.len();
         if self.export_on_init
@@ -465,7 +546,12 @@ impl CertStore {
 
         // 🔗 Attach issuer provenance for public ACME leaves when the caller
         // did not already provide one (such as test issuers).
-        let issuer_data = match (&cert.issuer_data, &self.issuer_directory_url) {
+        let target_issuer_url = cert
+            .issuer_data
+            .as_ref()
+            .and_then(|data| data.ca.as_deref())
+            .or_else(|| self.issuer_directory_for(&primary_domain));
+        let issuer_data = match (&cert.issuer_data, target_issuer_url) {
             (Some(data), _) => Some(data.clone()),
             (None, Some(ca_url)) => Some(crate::acme::AcmeIssuerData::for_authority(ca_url)),
             (None, None) => None,
@@ -477,8 +563,14 @@ impl CertStore {
             expires_at: cert.expires_at,
             issuer_data,
         };
+        let target_dir = if self.issuer_directory_url.is_some() {
+            let url = target_issuer_url.expect("public store always has an issuer URL");
+            self.issuer_certificates_dir(url)?
+        } else {
+            self.certificates_path.clone()
+        };
 
-        write_site_directory(&self.certificates_path, &stem, &stored_cert).await?;
+        write_site_directory(&target_dir, &stem, &stored_cert).await?;
 
         // 💾 Commit the primary store update to the in-memory cache before
         // publishing the secondary export pair so an export I/O error never
@@ -576,7 +668,18 @@ impl CertStore {
                     let key = validated_safe_key(primary)?;
                     // 🧹 Remove the whole site directory so no orphaned `.crt` or
                     // `.key` remains on disk without its siblings.
-                    let directory = self.certificates_path.join(&key);
+                    let base_dir = if self.issuer_directory_url.is_some() {
+                        let url = cert
+                            .issuer_data
+                            .as_ref()
+                            .and_then(|data| data.ca.as_deref())
+                            .or_else(|| self.issuer_directory_for(primary))
+                            .expect("public store always has an issuer URL");
+                        self.issuer_certificates_dir(url)?
+                    } else {
+                        self.certificates_path.clone()
+                    };
+                    let directory = base_dir.join(&key);
                     if directory.exists() {
                         tokio::fs::remove_dir_all(&directory).await?;
                     }
@@ -1998,5 +2101,86 @@ mod tests {
                 .is_err()
         );
         assert!(victim_domain_dir.join("keep.pem").is_file());
+    }
+
+    /// 🏛️ Multi-issuer public stores isolate certificates per ACME directory URL
+    /// and ignore leaves issued by a previously configured authority for a site.
+    #[tokio::test]
+    async fn multi_issuer_store_isolates_directories_and_respects_active_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_a = "https://acme-a.sandbox.test/directory";
+        let ca_b = "https://acme-b.sandbox.test/directory";
+        let (cert_pem, key_pem) = self_signed("alpha.sandbox.test");
+
+        let mut config = crate::auto_https::AutoHttpsConfig {
+            acme_ca: Some(ca_a.to_string()),
+            ..Default::default()
+        };
+        config.site_issuers.insert(
+            "beta.sandbox.test".to_string(),
+            crate::auto_https::SiteAcmeIssuerConfig {
+                directory_url: ca_b.to_string(),
+                email: None,
+                ca_roots: Vec::new(),
+                preferred_chains: None,
+            },
+        );
+
+        let store = CertStore::from_auto_https(&config, dir.path());
+        store.init().await.unwrap();
+        store
+            .store(&Certificate {
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                domains: vec!["alpha.sandbox.test".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: Some(crate::acme::AcmeIssuerData::for_authority(ca_a)),
+            })
+            .await
+            .unwrap();
+        let (beta_cert, beta_key) = self_signed("beta.sandbox.test");
+        store
+            .store(&Certificate {
+                cert_pem: beta_cert,
+                key_pem: beta_key,
+                domains: vec!["beta.sandbox.test".to_string()],
+                expires_at: 4_000_000_000,
+                issuer_data: Some(crate::acme::AcmeIssuerData::for_authority(ca_b)),
+            })
+            .await
+            .unwrap();
+
+        let key_a = acme_issuer_key(ca_a).unwrap();
+        let key_b = acme_issuer_key(ca_b).unwrap();
+        assert!(
+            dir.path()
+                .join("certificates")
+                .join(&key_a)
+                .join("alpha.sandbox.test/alpha.sandbox.test.crt")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join("certificates")
+                .join(&key_b)
+                .join("beta.sandbox.test/beta.sandbox.test.crt")
+                .is_file()
+        );
+
+        // Switching `alpha.sandbox.test` to `ca_b` must not hydrate its old `ca_a` leaf.
+        let mut switched = config;
+        switched.site_issuers.insert(
+            "alpha.sandbox.test".to_string(),
+            crate::auto_https::SiteAcmeIssuerConfig {
+                directory_url: ca_b.to_string(),
+                email: None,
+                ca_roots: Vec::new(),
+                preferred_chains: None,
+            },
+        );
+        let reloaded = CertStore::from_auto_https(&switched, dir.path());
+        reloaded.init().await.unwrap();
+        assert!(reloaded.get("alpha.sandbox.test").await.is_none());
+        assert!(reloaded.get("beta.sandbox.test").await.is_some());
     }
 }
