@@ -98,7 +98,14 @@ impl CloudflareProvider {
         // it; otherwise ring, matching the workspace's own rustls feature.
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+            .unwrap_or_else(|| {
+                // `ring::default_provider` was deprecated in rustls 0.23.49 in favor
+                // of post-quantum providers; production installs `aws-lc-rs` in
+                // `main.rs`, and this fallback matches the workspace's `ring` feature
+                // for callers/tests that did not install a process default.
+                #[allow(deprecated)]
+                std::sync::Arc::new(rustls::crypto::ring::default_provider())
+            });
 
         // 🔐 `https_or_http` rather than `https_only`: the public API is HTTPS
         // and stays HTTPS, but a test points this at a loopback mock, and a
