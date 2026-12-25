@@ -14,6 +14,19 @@ fact.
 
 ## [Unreleased]
 
+### 🛡️ Security
+
+Backported the High-severity fixes from the 2026-12-25 security audit applicable to `0.2.x` (`H-01`, `H-02`, `H-04`, `H-05`, `H-06`, `H-07`, `H-08`, `H-10`). `H-03` (unbounded HTTP/3 `deferred` queue) does not affect `0.2.x` because `0.2.x` keeps a single deferred slot.
+
+- **Cross-tenant response cache isolation (`H-01`):** `reverse_proxy { cache }` now refuses non-static `header_up` placeholders (including `{header.*}` and `{http.vars.*}`), `headers_up_replace`, `subrequest.copy_headers`, and preceding `request_header`/`copy_headers` mutations in the same route.
+- **HTTP/3 `CF-Connecting-IP` rebuild (`H-02`):** HTTP/3 now overwrites `CF-Connecting-IP` with the verified client address when forwarding upstream, matching HTTP/1.1 and HTTP/2.
+- **`redir` header validation (`H-04`):** H1/H2/H3 now reject control bytes in resolved `Location` values with `500` instead of panicking/aborting.
+- **PROXY protocol IPv4-mapped IPv6 canonicalization (`H-05`):** inbound PROXY identities, `IpRanges::contains`, `connection_filter`, `access_control`, and `trusted_proxy` now canonicalize `::ffff:a.b.c.d` before CIDR matching.
+- **Inbound `proxy_protocol` and HTTP/3 (`H-06`):** listeners requiring `proxy_protocol` no longer bind UDP/QUIC or advertise `Alt-Svc`, and explicit `protocols ... h3` on those listeners is rejected at compile time.
+- **HTTP/3 header/Host normalization (`H-07`):** rejects OWS-padded field values and duplicate, invalid, or non-UTF-8 `Host` headers at ingress; `h3_element_matcher_verdict` and `h3_resolve_try_files` fall back to `:authority` when `Host` is absent.
+- **`file_server hide` lexical normalization (`H-08`):** normalizes trailing slashes, `.`, redundant separators, and `a/../b` segments and compares prefixes component-by-component with ASCII case folding.
+- **`tls.client_auth` plaintext listener rejection (`H-10`):** refuses any `ServerConfig` declaring `tls.client_auth` if any bound listener is plaintext (including `http_port` or mixed plaintext+TLS JSON configurations).
+
 ## [0.2.5] - 2026-12-07
 
 ### 🛡️ Security

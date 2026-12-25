@@ -219,9 +219,27 @@ pub(super) fn register(
                 // afterwards because the UDP socket — and the `Alt-Svc`
                 // advertisement that sends clients to it for a day — belong to
                 // the listener, not to the process.
-                let h3_here = pingclair_core::config::listener_options_for(listener_options, addr)
-                    .and_then(|options| options.http3)
-                    .unwrap_or(http3_globally_enabled);
+                let explicit_h3 =
+                    pingclair_core::config::listener_options_for(listener_options, addr)
+                        .and_then(|options| options.http3);
+                let h3_requested = explicit_h3.unwrap_or(http3_globally_enabled);
+                // 🚫 H-06: QUIC has no inbound PROXY protocol ingress, so a
+                // listener requiring PROXY protocol must not bind UDP/H3 or
+                // advertise Alt-Svc.
+                let h3_here = !requires_proxy_protocol && h3_requested;
+                if requires_proxy_protocol && h3_requested {
+                    if explicit_h3 == Some(true) {
+                        tracing::warn!(
+                            "🚫 Disabling HTTP/3 on {} because `proxy_protocol` is required on this listener",
+                            addr
+                        );
+                    } else {
+                        tracing::info!(
+                            "ℹ️  HTTP/3 disabled on {} because `proxy_protocol` is required on this listener",
+                            addr
+                        );
+                    }
+                }
                 let h3_address = h3_here
                     .then(|| addr.parse::<std::net::SocketAddr>())
                     .and_then(|parsed| {

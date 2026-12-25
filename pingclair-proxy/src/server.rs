@@ -856,7 +856,7 @@ impl RouteAccessControl {
         if self.invalid {
             return false;
         }
-        let ip = remote_ip.parse::<IpAddr>().ok();
+        let ip = remote_ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
         if self
             .denied_ips
             .iter()
@@ -4778,10 +4778,26 @@ impl PingclairProxy {
                     ctx.request_scheme,
                     &ctx.request_vars,
                 );
-                let mut response = ResponseHeader::build(*code, Some(3)).unwrap();
-                response
-                    .insert_header("Location", location.as_ref())
-                    .unwrap();
+                let Some(location_value) =
+                    crate::http_policy::validated_redirect_location(location.as_ref())
+                else {
+                    tracing::warn!(path, "⚠️ Redirect target contained an invalid header value");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Location".into());
+                    return Ok(true);
+                };
+                let Ok(mut response) = ResponseHeader::build(*code, Some(3)) else {
+                    tracing::warn!(path, code = *code, "⚠️ Redirect status code is invalid");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Status".into());
+                    return Ok(true);
+                };
+                if response.insert_header("Location", location_value).is_err() {
+                    tracing::warn!(path, "⚠️ Redirect Location header could not be inserted");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Location".into());
+                    return Ok(true);
+                }
                 self.write_local_response(session, ctx, response, LocalResponseBody::Empty, false)
                     .await?;
                 Ok(true)

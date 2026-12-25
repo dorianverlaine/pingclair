@@ -165,10 +165,8 @@ async fn test_a_reload_that_changes_site_vars_starts_the_route_cold() {
                 @readiness path __PINGCLAIR_TEST_READINESS_PATH__
                 respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
 
-                vars tenant {tenant}
-
                 reverse_proxy http://{origin} {{
-                    header_up X-Tenant {{http.vars.tenant}}
+                    header_up X-Tenant {tenant}
                     cache {{
                         ttl 60s
                     }}

@@ -734,6 +734,12 @@ fn parse_h3_request_with_policy(
         // is right for H1 and let an H3 client push them to the origin. HTTP/3
         // has no Upgrade mechanism at all (§4.5), so there is nothing to keep.
         // `TE` is the one exception, and only with the value `trailers`.
+        // 🛡️ H-07: Reject leading or trailing SP/HTAB in regular field values
+        // at ingress (RFC 9114 §10.3 / RFC 9110 §5.5) so matchers and origins
+        // observe identical bytes.
+        if crate::http_policy::trim_field_value_ows(h.value()).len() != h.value().len() {
+            return None;
+        }
         match name {
             b"connection" | b"upgrade" | b"keep-alive" | b"proxy-connection"
             | b"transfer-encoding" => return None,
@@ -783,11 +789,21 @@ fn parse_h3_request_with_policy(
     }
 
     // 🌐 `Host` is already lowercase here, because an uppercase field name was
-    // refused above.
-    let host = headers
-        .iter()
-        .find(|(name, _)| name == http::header::HOST)
-        .and_then(|(_, value)| value.to_str().ok());
+    // refused above. Reject duplicate, invalid, or non-UTF-8 `Host` values
+    // instead of skipping the `:authority` comparison (H-07).
+    let mut host: Option<&str> = None;
+    for (name, value) in &headers {
+        if name != http::header::HOST {
+            continue;
+        }
+        if host.is_some() {
+            return None;
+        }
+        if !crate::http_policy::request_host_is_valid(value.as_bytes()) {
+            return None;
+        }
+        host = Some(value.to_str().ok()?);
+    }
     match (authority.as_deref(), host) {
         (Some(authority), Some(host)) if !authority.eq_ignore_ascii_case(host) => return None,
         (None, Some(host)) => authority = Some(host.to_owned()),
@@ -2683,12 +2699,7 @@ fn h3_element_matcher_verdict(
     let Some(compiled) = element_precompile.and_then(|node| node.element_matcher.as_ref()) else {
         return MatcherVerdict::Match;
     };
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
@@ -2715,12 +2726,7 @@ fn h3_resolve_try_files(
     addresses: RequestAddresses,
     request_vars: &mut crate::http_policy::RequestVars,
 ) -> Option<String> {
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
@@ -4379,11 +4385,16 @@ async fn handle_request_inner(
                     .await
                 }
 
-                H3Terminal::Redirect { to, code } => {
+                H3Terminal::Redirect { to, code } => 'redirect_err: {
+                    let Some(value) = crate::http_policy::validated_redirect_location(&to) else {
+                        tracing::warn!(
+                            code,
+                            "⚠️ H3 redirect target contained an invalid header value"
+                        );
+                        break 'redirect_err Err((500, "Invalid Redirect Location"));
+                    };
                     let mut hdrs = http::HeaderMap::new();
-                    if let Ok(value) = http::HeaderValue::from_str(&to) {
-                        hdrs.insert("location", value);
-                    }
+                    hdrs.insert("location", value);
                     send_h3_local_response(
                         resp_tx,
                         stream_id,
@@ -6116,6 +6127,13 @@ async fn reverse_proxy_upstream(
         if !has_header_up("X-Real-IP") {
             up_req.insert_header("X-Real-IP", verified_client_ip).ok();
         }
+        // 🛡️ H-02: Rebuild `CF-Connecting-IP` from the verified identity on
+        // HTTP/3 just as HTTP/1.1 and HTTP/2 do, preventing client spoofing.
+        if !has_header_up("CF-Connecting-IP") {
+            up_req
+                .insert_header("CF-Connecting-IP", verified_client_ip)
+                .ok();
+        }
         // 🛡️ Rebuilt from the verified identity, because the client's own
         // `Forwarded` was dropped as unverifiable. HTTP/1.1 and HTTP/2 have
         // always set this; HTTP/3 dropped the client's copy and put nothing
@@ -7771,6 +7789,26 @@ mod tests {
         // reach the origin as the bytes the client sent, not as U+FFFD.
         let parsed = parse_h3_request(&request(b"x-probe", b"caf\xe9")).unwrap();
         assert_eq!(parsed.headers[0].1.as_bytes(), b"caf\xe9");
+    }
+
+    #[test]
+    fn parse_h3_request_refuses_ows_and_invalid_host() {
+        let request = |name: &'static [u8], value: &'static [u8]| {
+            vec![
+                quiche::h3::Header::new(b":method", b"GET"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"example.com"),
+                quiche::h3::Header::new(b":path", b"/"),
+                quiche::h3::Header::new(name, value),
+            ]
+        };
+        assert!(parse_h3_request(&request(b"x-token", b" secret")).is_none());
+        assert!(parse_h3_request(&request(b"x-token", b"secret ")).is_none());
+        assert!(parse_h3_request(&request(b"x-token", b"\tsecret")).is_none());
+        assert!(parse_h3_request(&request(b"te", b" trailers")).is_none());
+        assert!(parse_h3_request(&request(b"host", b"\x80")).is_none());
+        assert!(parse_h3_request(&request(b"host", b"bad host")).is_none());
+        assert!(parse_h3_request(&request(b"x-token", b"a b")).is_some());
     }
 
     #[test]

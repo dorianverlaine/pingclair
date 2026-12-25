@@ -53,7 +53,7 @@ mod validators;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use http::HeaderValue;
@@ -163,11 +163,12 @@ impl HidePolicy {
                 // so `hide .git` and `hide /srv/.git` mean the same thing for
                 // a site rooted at `/srv`.
                 let path = Path::new(pattern);
-                policy.prefixes.push(if path.is_absolute() {
-                    path.to_path_buf()
+                let resolved = if path.is_absolute() {
+                    normalize_lexical(path)
                 } else {
-                    root.join(path)
-                });
+                    normalize_lexical(&root.join(path))
+                };
+                policy.prefixes.push(resolved);
                 continue;
             }
             match ComponentGlob::new(&pattern.to_ascii_lowercase()) {
@@ -209,18 +210,62 @@ impl HidePolicy {
     }
 }
 
-/// 🙈 Compares a path prefix with ASCII case folded.
-///
-/// `Path::starts_with` is byte-exact, which on a case-insensitive filesystem
-/// lets a differently-cased request reach a prefix that `hide` meant to
-/// remove.
+/// 🙈 Lexically normalizes `.`, redundant separators, trailing separators, and
+/// `normal/..` segments without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+fn component_matches_case_insensitive(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Normal(left), Component::Normal(right)) => left
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(right.as_encoded_bytes()),
+        _ => a == b,
+    }
+}
+
+/// 🙈 Compares path prefixes component-by-component with ASCII case folded.
 fn prefix_matches_case_insensitive(prefix: &Path, path: &Path) -> bool {
-    let prefix = prefix.to_string_lossy().to_ascii_lowercase();
-    let path = path.to_string_lossy().to_ascii_lowercase();
-    path == prefix
-        || path
-            .strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
+    let mut prefix_components = prefix
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .peekable();
+    let mut path_components = path
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .peekable();
+    if prefix_components.peek().is_none() {
+        // A prefix consisting solely of `.` matches only relative paths under `.`.
+        return matches!(prefix.components().next(), Some(Component::CurDir))
+            && matches!(path_components.peek(), Some(Component::Normal(_)));
+    }
+    for prefix_component in prefix_components {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        if !component_matches_case_insensitive(prefix_component, path_component) {
+            return false;
+        }
+    }
+    true
 }
 
 impl FileServerConfig {
@@ -617,6 +662,27 @@ mod subdirective_tests {
         assert_eq!(config.status, Some(503));
         assert!(!config.canonical_uris);
         assert_eq!(config.etag_file_extensions, vec!["etag".to_string()]);
+    }
+
+    #[test]
+    fn prefix_hide_normalizes_trailing_curdir_and_redundant_separators() {
+        let root = Path::new("/srv");
+        for pattern in ["secret/", "./secret", "secret//", "a/../secret"] {
+            let policy = HidePolicy::new(&[pattern.to_string()], root);
+            assert!(policy.hides(Path::new("/srv/secret")), "{pattern}");
+            assert!(
+                policy.hides(Path::new("/srv/secret/token.txt")),
+                "{pattern}"
+            );
+            assert!(
+                policy.hides(Path::new("/srv/SECRET/token.txt")),
+                "{pattern}"
+            );
+            assert!(
+                !policy.hides(Path::new("/srv/secret2/token.txt")),
+                "{pattern}"
+            );
+        }
     }
 }
 

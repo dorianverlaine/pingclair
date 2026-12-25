@@ -85,9 +85,10 @@ impl IpRanges {
     /// 🏎️ Whether `address` falls inside any range. Runs on the request path:
     /// no parsing and no allocation, just a prefix comparison per range.
     pub fn contains(&self, address: IpAddr) -> bool {
+        let canonical = address.to_canonical();
         self.networks
             .iter()
-            .any(|network| network.contains(&address))
+            .any(|network| network.contains(&canonical))
     }
 
     /// 📝 The ranges as the configuration spelled them.
@@ -153,5 +154,13 @@ mod tests {
         let json = serde_json::to_string(&ranges).unwrap();
         assert_eq!(json, r#"["192.0.2.7","10.0.0.0/8"]"#);
         assert_eq!(serde_json::from_str::<IpRanges>(&json).unwrap(), ranges);
+    }
+
+    #[test]
+    fn matches_ipv4_mapped_ipv6_against_ipv4_cidr() {
+        let ranges = IpRanges::parse(["127.0.0.1/32"]).unwrap();
+        assert!(ranges.contains("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!ranges.contains("::ffff:127.0.0.2".parse().unwrap()));
+        assert!(!ranges.contains("::127.0.0.1".parse().unwrap()));
     }
 }

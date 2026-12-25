@@ -2671,32 +2671,96 @@ mod directory_merge_tests {
         );
     }
 
-    /// 🛡️ The other half of the cache/tenant check: a `header_up` that reads
-    /// the request changes what the origin returns while the key stays the
-    /// client's URL, so one tenant's response would answer another's request.
+    /// 🛡️ H-01: Any `header_up` carrying a placeholder (including `{header.*}`
+    /// shorthand and `{http.vars.*}`), `headers_up_replace`, or preceding
+    /// `request_header` cannot share a cached proxy.
     #[test]
     fn a_request_dependent_header_up_cannot_be_cached() {
-        let error = compile(
-            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"{http.request.header.X-Tenant}\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        for value in [
+            "\"{http.request.header.X-Tenant}\"",
+            "\"{header.X-Org}\"",
+            "\"{http.vars.tenant}\"",
+            "\"{query.tenant}\"",
+        ] {
+            let config = format!(
+                "http://127.0.0.1:8080 {{\n    reverse_proxy 127.0.0.1:9000 {{\n        header_up X-Tenant {value}\n        cache {{\n            ttl 60s\n        }}\n    }}\n}}"
+            );
+            let error = compile(&config).expect_err("the combination must be refused");
+            assert!(
+                error.to_string().contains("cache cannot be combined"),
+                "{value}: {error}"
+            );
+        }
+        let req_header = compile(
+            "http://127.0.0.1:8080 {\n    request_header X-Tenant {http.request.header.X-Org}\n    reverse_proxy 127.0.0.1:9000 {\n        cache {\n            ttl 60s\n        }\n    }\n}",
         )
-        .expect_err("the combination must be refused");
+        .expect_err("request_header before cache must be refused");
         assert!(
-            error.to_string().contains("cache cannot be combined"),
+            req_header.to_string().contains("cache cannot be combined"),
+            "{req_header}"
+        );
+    }
+
+    /// 🚫 H-10: `client_auth` on `http_port` or mixed plaintext+TLS listeners
+    /// must be refused at compile time.
+    #[test]
+    fn plaintext_or_mixed_listeners_cannot_claim_client_auth() {
+        let error = compile(
+            "{\n    admin off\n    http_port 19080\n    https_port 19081\n}\n:19080 {\n    tls {\n        client_auth {\n            mode require\n        }\n    }\n    respond \"PLAINTEXT-PROTECTED\"\n}",
+        )
+        .expect_err("http_port listener with client_auth must be refused");
+        assert!(
+            error.to_string().contains("client_auth") && error.to_string().contains("plaintext"),
+            "{error}"
+        );
+
+        let value = serde_json::json!({
+            "global": { "http_port": 18080, "https_port": 18443 },
+            "servers": [{
+                "name": "mixed.example",
+                "names": ["mixed.example"],
+                "listen": [":18080", ":18443"],
+                "tls": {
+                    "internal": true,
+                    "client_auth": { "mode": "require" }
+                },
+                "routes": [{
+                    "path": "/*",
+                    "handler": { "type": "respond", "status": 200, "body": "secret" }
+                }]
+            }]
+        });
+        let config: PingclairConfig = serde_json::from_value(value).expect("valid JSON");
+        let error = compiler::validate_config(&config)
+            .expect_err("mixed plaintext+TLS server with client_auth must be refused");
+        assert!(
+            error.to_string().contains("client_auth") && error.to_string().contains("plaintext"),
             "{error}"
         );
     }
 
-    /// ✅ A literal header and a site variable do not vary per client, so they
-    /// keep sharing one cached entry; refusing them would break working sites.
+    /// 🚫 H-06: explicitly enabling HTTP/3 on a `proxy_protocol` listener must
+    /// be refused at compile time.
     #[test]
-    fn static_and_site_variable_header_up_values_may_be_cached() {
-        for value in ["\"fixed\"", "\"{http.vars.tenant}\""] {
-            let config = format!(
-                "http://127.0.0.1:8080 {{\n    reverse_proxy 127.0.0.1:9000 {{\n        header_up X-Tenant {value}\n        cache {{\n            ttl 60s\n        }}\n    }}\n}}"
-            );
-            let compiled = compile(&config);
-            assert!(compiled.is_ok(), "{value}: {:?}", compiled.err());
-        }
+    fn proxy_protocol_listener_cannot_explicitly_enable_http3() {
+        let error = compile(
+            "{\n    admin off\n    trusted_proxies static 127.0.0.1/32\n    servers :19443 {\n        protocols h1 h2 h3\n        listener_wrappers {\n            proxy_protocol\n        }\n    }\n}\n:19443 {\n    tls internal\n    respond \"ok\"\n}",
+        )
+        .expect_err("proxy_protocol + explicit h3 must be refused");
+        assert!(
+            error.to_string().contains("proxy_protocol") && error.to_string().contains("HTTP/3"),
+            "{error}"
+        );
+    }
+
+    /// ✅ A literal `header_up` value does not vary per client, so it may
+    /// keep sharing one cached entry.
+    #[test]
+    fn static_literal_header_up_value_may_be_cached() {
+        let compiled = compile(
+            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"fixed\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        );
+        assert!(compiled.is_ok(), "{:?}", compiled.err());
     }
 
     /// 🪵 A log channel declared in one file must still exist after another
