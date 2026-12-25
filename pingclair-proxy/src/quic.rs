@@ -754,6 +754,13 @@ fn parse_h3_request_with_policy(
         if name.iter().any(|byte| byte.is_ascii_uppercase()) {
             return None;
         }
+        // 🛡️ RFC 9114 §10.3 forbids a field value that starts or ends with
+        // SP/HTAB. Rejecting it here keeps request matchers and the upstream
+        // from ever disagreeing about a padded value, and resets the stream
+        // with `H3_MESSAGE_ERROR`.
+        if crate::http_policy::trim_field_value_ows(h.value()).len() != h.value().len() {
+            return None;
+        }
         // 🔌 Connection-specific fields make the message malformed (§4.2).
         // They describe one hop of an HTTP/1.1 connection, and HTTP/3 has no
         // such hop. Refusing them here, rather than stripping them later,
@@ -811,11 +818,18 @@ fn parse_h3_request_with_policy(
     }
 
     // 🌐 `Host` is already lowercase here, because an uppercase field name was
-    // refused above.
-    let host = headers
-        .iter()
-        .find(|(name, _)| name == http::header::HOST)
-        .and_then(|(_, value)| value.to_str().ok());
+    // refused above. Refuse duplicate, invalid, or non-UTF-8 `Host` values
+    // rather than skipping the `:authority` comparison.
+    let mut host: Option<&str> = None;
+    for (name, value) in &headers {
+        if name != http::header::HOST {
+            continue;
+        }
+        if host.is_some() || !crate::http_policy::request_host_is_valid(value.as_bytes()) {
+            return None;
+        }
+        host = Some(value.to_str().ok()?);
+    }
     match (authority.as_deref(), host) {
         (Some(authority), Some(host)) if !authority.eq_ignore_ascii_case(host) => return None,
         (None, Some(host)) => authority = Some(host.to_owned()),
@@ -1225,6 +1239,130 @@ impl ResponseSink {
 /// still paces the actual wire rate.
 const BODY_QUEUE_CAP: usize = 128 * 1024;
 
+/// 🧮 Per-connection caps on response events parked in `deferred`.
+///
+/// Without a budget, draining `resp_rx` into `deferred` bypassed the channel's
+/// bound and let slow streams pin unbounded handler output. Once either cap is
+/// reached, the worker stops draining `resp_rx` so handlers block on the
+/// channel instead. Sized beside `RESP_CHANNEL_CAPACITY` (32 slots ≈ 2 MiB).
+const DEFERRED_MAX_EVENTS: usize = 64;
+const DEFERRED_MAX_BYTES: usize = BODY_QUEUE_CAP * 16;
+
+/// 🧮 Counts the payload bytes retained by one queued response event.
+fn resp_event_bytes(event: &RespEvent) -> usize {
+    fn headers_bytes(headers: &[quiche::h3::Header]) -> usize {
+        headers.iter().fold(0usize, |acc, header| {
+            acc.saturating_add(header.name().len())
+                .saturating_add(header.value().len())
+        })
+    }
+
+    match &event.msg {
+        RespMsg::Body(bytes, _) => bytes.len(),
+        RespMsg::Headers(headers, _)
+        | RespMsg::Informational(headers)
+        | RespMsg::Trailers(headers) => headers_bytes(headers),
+        RespMsg::HandlerDone | RespMsg::Abort(_) => 0,
+    }
+}
+
+/// 🧮 Bounded FIFO buffer of response events waiting on a stream's body cap.
+///
+/// All mutations keep `bytes` synchronized with `queue` so accounting cannot
+/// drift across pushes, selective pops, and dead-stream cleanups.
+#[derive(Default)]
+struct DeferredEvents {
+    queue: VecDeque<RespEvent>,
+    bytes: usize,
+}
+
+impl DeferredEvents {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 🧮 Whether parking another event stays within the connection budget.
+    fn can_defer(&self) -> bool {
+        self.queue.len() < DEFERRED_MAX_EVENTS && self.bytes < DEFERRED_MAX_BYTES
+    }
+
+    fn is_stream_blocked(&self, stream_id: u64) -> bool {
+        self.queue.iter().any(|event| event.stream_id == stream_id)
+    }
+
+    fn push(&mut self, event: RespEvent) {
+        self.bytes = self.bytes.saturating_add(resp_event_bytes(&event));
+        self.queue.push_back(event);
+    }
+
+    /// 🌊 Releases the first queued event of any stream that has room again,
+    /// preserving per-stream FIFO ordering.
+    fn take_next_fitting(&mut self, streams: &HashMap<u64, StreamState>) -> Option<RespEvent> {
+        let mut index = 0;
+        while index < self.queue.len() {
+            let stream_id = self.queue[index].stream_id;
+            let first_for_stream = !self
+                .queue
+                .iter()
+                .take(index)
+                .any(|event| event.stream_id == stream_id);
+            if first_for_stream && H3App::event_fits(streams, &self.queue[index]) {
+                let event = self.queue.remove(index)?;
+                self.bytes = self.bytes.saturating_sub(resp_event_bytes(&event));
+                return Some(event);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// 🧮 Checks parked events first, then drains `rx` only while budget remains.
+    fn take_appliable(
+        &mut self,
+        rx: &mut mpsc::Receiver<RespEvent>,
+        streams: &HashMap<u64, StreamState>,
+    ) -> Option<RespEvent> {
+        if let Some(event) = self.take_next_fitting(streams) {
+            return Some(event);
+        }
+
+        while self.can_defer() {
+            let Ok(event) = rx.try_recv() else {
+                break;
+            };
+            if !self.is_stream_blocked(event.stream_id) && H3App::event_fits(streams, &event) {
+                return Some(event);
+            }
+            self.push(event);
+        }
+        None
+    }
+
+    /// 🧹 Drops every parked event belonging to a closed or unknown stream.
+    fn drop_stream(&mut self, stream_id: u64) {
+        let mut bytes = self.bytes;
+        self.queue.retain(|event| {
+            if event.stream_id == stream_id {
+                bytes = bytes.saturating_sub(resp_event_bytes(event));
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = bytes;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 // MARK: - Connection / stream state
 
 /// Per-stream state owned by the event loop.
@@ -1306,9 +1444,10 @@ struct H3App {
     /// Events for different streams are independent, so one blocked stream
     /// must not stop a sibling from making progress. The queue keeps arrival
     /// order and [`Self::take_appliable_event`] only releases the first
-    /// deferred event for a stream; everything else stays in the bounded
-    /// `resp_rx`, whose capacity is the real backpressure.
-    deferred: std::collections::VecDeque<RespEvent>,
+    /// deferred event for a stream; once `DEFERRED_MAX_EVENTS` or
+    /// `DEFERRED_MAX_BYTES` is reached, remaining events stay in the bounded
+    /// `resp_rx`, whose capacity applies real backpressure.
+    deferred: DeferredEvents,
     /// 🌊 Events applied since the last flush still need a write pass.
     response_write_pending: bool,
     body_notify: Arc<Notify>,
@@ -1471,18 +1610,15 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
             }
         };
         tokio::select! {
-            event = self.resp_rx.recv() => {
+            event = self.resp_rx.recv(), if self.deferred.can_defer() => {
                 // 🧯 The sender is held by this app, so the channel outlives
                 // every handler; `None` cannot mean "no more work".
                 if let Some(event) = event {
-                    let blocked = self
-                        .deferred
-                        .iter()
-                        .any(|deferred| deferred.stream_id == event.stream_id);
+                    let blocked = self.deferred.is_stream_blocked(event.stream_id);
                     if !blocked && Self::event_fits(&self.streams, &event) {
                         self.apply_resp_event(event);
                     } else {
-                        self.deferred.push_back(event);
+                        self.deferred.push(event);
                     }
                 }
             }
@@ -1619,11 +1755,13 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // including anything that needed retransmitting — was discarded
         // although `grace_period` had time to spare.
         let lingering = &mut self.lingering;
+        let deferred = &mut self.deferred;
         self.streams.retain(|id, s| {
-            if s.dead
-                && let Some(token) = s.in_flight.take()
-            {
-                lingering.push((*id, token));
+            if s.dead {
+                if let Some(token) = s.in_flight.take() {
+                    lingering.push((*id, token));
+                }
+                deferred.drop_stream(*id);
             }
             !s.dead
         });
@@ -1905,7 +2043,7 @@ impl QuicServer {
                 streams: HashMap::with_capacity(32),
                 resp_tx,
                 resp_rx,
-                deferred: std::collections::VecDeque::new(),
+                deferred: DeferredEvents::new(),
                 response_write_pending: false,
                 body_notify: Arc::new(Notify::new()),
                 _slot: ConnectionSlot(Arc::clone(&live_connections)),
@@ -2496,6 +2634,7 @@ impl H3App {
     fn apply_resp_event(&mut self, ev: RespEvent) {
         {
             let Some(ss) = self.streams.get_mut(&ev.stream_id) else {
+                self.deferred.drop_stream(ev.stream_id);
                 return;
             };
             if ss.dead || ss.handler_cancelled {
@@ -2570,42 +2709,12 @@ impl H3App {
 
     /// 🧮 Returns the next response event that can be applied right now.
     ///
-    /// Deferred events are checked first; then the channel is drained until
-    /// an event fits, parking the blocked ones. Parking is bounded by the
-    /// channel capacity, so the bounded channel remains the backpressure.
+    /// Deferred events are checked first; then the channel is drained only
+    /// while the deferred budget has room, so the bounded channel remains the
+    /// real backpressure.
     fn take_appliable_event(&mut self) -> Option<RespEvent> {
-        // 🌊 A blocked stream does not own the connection. Release the first
-        // event of any stream that has room; a later event of the same stream
-        // must wait behind its earlier one, which is why only the first
-        // deferred event per stream is eligible.
-        let mut index = 0;
-        while index < self.deferred.len() {
-            let stream_id = self.deferred[index].stream_id;
-            let first_for_stream = !self
-                .deferred
-                .iter()
-                .take(index)
-                .any(|event| event.stream_id == stream_id);
-            if first_for_stream && Self::event_fits(&self.streams, &self.deferred[index]) {
-                return self.deferred.remove(index);
-            }
-            index += 1;
-        }
-
-        // Pull until an event can run, parking every blocked one. This is
-        // bounded by the channel capacity; the caller retries when a flush
-        // frees room.
-        while let Ok(event) = self.resp_rx.try_recv() {
-            let blocked = self
-                .deferred
-                .iter()
-                .any(|deferred| deferred.stream_id == event.stream_id);
-            if !blocked && Self::event_fits(&self.streams, &event) {
-                return Some(event);
-            }
-            self.deferred.push_back(event);
-        }
-        None
+        self.deferred
+            .take_appliable(&mut self.resp_rx, &self.streams)
     }
 
     /// 🧮 Whether a response event fits its stream's body-queue cap.
@@ -2955,12 +3064,7 @@ fn h3_element_matcher_verdict(
     let Some(compiled) = element_precompile.and_then(|node| node.element_matcher.as_ref()) else {
         return MatcherVerdict::Match;
     };
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
@@ -4988,11 +5092,16 @@ async fn handle_request_inner(
                     .await
                 }
 
-                H3Terminal::Redirect { to, code } => {
+                H3Terminal::Redirect { to, code } => 'redirect_err: {
+                    let Some(value) = crate::http_policy::validated_redirect_location(&to) else {
+                        tracing::warn!(
+                            code,
+                            "⚠️ H3 redirect target contained an invalid header value"
+                        );
+                        break 'redirect_err Err((500, "Invalid Redirect Location"));
+                    };
                     let mut hdrs = http::HeaderMap::new();
-                    if let Ok(value) = http::HeaderValue::from_str(&to) {
-                        hdrs.insert("location", value);
-                    }
+                    hdrs.insert("location", value);
                     send_h3_local_response(
                         resp_tx,
                         stream_id,
@@ -7055,6 +7164,16 @@ async fn reverse_proxy_upstream(
         }
         if !has_header_up("X-Real-IP") {
             up_req.insert_header("X-Real-IP", verified_client_ip).ok();
+        }
+        // 🛡️ `CF-Connecting-IP` is an identity header for deployments whose
+        // origin or WAF reads it. Rebuilt from the verified identity so an
+        // untrusted client cannot choose the address the origin trusts, while
+        // a configured `header_up CF-Connecting-IP` still wins. Matches H1/H2
+        // in `server.rs`.
+        if !has_header_up("CF-Connecting-IP") {
+            up_req
+                .insert_header("CF-Connecting-IP", verified_client_ip)
+                .ok();
         }
         // 🛡️ Rebuilt from the verified identity, because the client's own
         // `Forwarded` was dropped as unverifiable. HTTP/1.1 and HTTP/2 have
@@ -9255,6 +9374,128 @@ mod tests {
     }
 
     #[test]
+    fn parse_h3_request_refuses_ows_padded_field_values() {
+        let request = |name: &'static [u8], value: &'static [u8]| {
+            vec![
+                quiche::h3::Header::new(b":method", b"GET"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", b"example.com"),
+                quiche::h3::Header::new(b":path", b"/"),
+                quiche::h3::Header::new(name, value),
+            ]
+        };
+
+        for padded in [
+            b" secret".as_slice(),
+            b"secret ",
+            b"\tsecret",
+            b"secret\t",
+            b"   ",
+        ] {
+            assert!(
+                parse_h3_request(&request(b"x-token", padded)).is_none(),
+                "expected OWS-padded value {padded:?} to be refused"
+            );
+        }
+        assert!(parse_h3_request(&request(b"te", b" trailers")).is_none());
+        assert!(parse_h3_request(&request(b"x-token", b"a b")).is_some());
+    }
+
+    #[test]
+    fn parse_h3_request_refuses_non_utf8_invalid_or_duplicate_host() {
+        let with_headers = |authority: &'static [u8], extra: Vec<quiche::h3::Header>| {
+            let mut list = vec![
+                quiche::h3::Header::new(b":method", b"GET"),
+                quiche::h3::Header::new(b":scheme", b"https"),
+                quiche::h3::Header::new(b":authority", authority),
+                quiche::h3::Header::new(b":path", b"/"),
+            ];
+            list.extend(extra);
+            list
+        };
+
+        assert!(
+            parse_h3_request(&with_headers(
+                b"example.com",
+                vec![quiche::h3::Header::new(b"host", b"\x80")],
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_h3_request(&with_headers(
+                b"example.com",
+                vec![quiche::h3::Header::new(b"host", b"bad host")],
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_h3_request(&with_headers(
+                b"example.com",
+                vec![quiche::h3::Header::new(b"host", b"")],
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_h3_request(&with_headers(
+                b"example.com",
+                vec![
+                    quiche::h3::Header::new(b"host", b"example.com"),
+                    quiche::h3::Header::new(b"host", b"example.com"),
+                ],
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_h3_request(&with_headers(
+                b"[::1]:8443",
+                vec![quiche::h3::Header::new(b"host", b"[::1]:8443")],
+            ))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn h3_element_matcher_verdict_falls_back_to_uri_authority() {
+        let mut request_header =
+            RequestHeader::build_no_case(http::Method::GET, b"/v1", None).unwrap();
+        request_header.set_uri("https://api.example.com:8443/v1".parse().unwrap());
+        assert!(request_header.headers.get(http::header::HOST).is_none());
+
+        let matching = MatcherPrecompile {
+            element_matcher: Some(pingclair_core::server::CompiledMatcher::compile(
+                &pingclair_core::config::Matcher::Host(vec!["api.example.com".to_owned()]),
+            )),
+            children: Vec::new(),
+        };
+        let other = MatcherPrecompile {
+            element_matcher: Some(pingclair_core::server::CompiledMatcher::compile(
+                &pingclair_core::config::Matcher::Host(vec!["other.example.com".to_owned()]),
+            )),
+            children: Vec::new(),
+        };
+        let addresses = RequestAddresses {
+            client_ip: None,
+            remote_ip: None,
+        };
+        let mut vars = crate::http_policy::RequestVars::default();
+
+        assert_eq!(
+            h3_element_matcher_verdict(
+                Some(&matching),
+                &request_header,
+                "/v1",
+                addresses,
+                &mut vars,
+            ),
+            MatcherVerdict::Match
+        );
+        assert_eq!(
+            h3_element_matcher_verdict(Some(&other), &request_header, "/v1", addresses, &mut vars,),
+            MatcherVerdict::NoMatch
+        );
+    }
+
+    #[test]
     fn parse_h3_request_drops_underscore_named_fields() {
         let list = vec![
             quiche::h3::Header::new(b":method", b"GET"),
@@ -9791,6 +10032,105 @@ mod tests {
         assert!(!H3App::body_event_fits(&streams, 4, BODY_QUEUE_CAP));
         assert!(H3App::body_event_fits(&streams, 8, usize::MAX / 2));
         assert!(H3App::body_event_fits(&streams, 12, BODY_QUEUE_CAP * 4));
+    }
+
+    #[test]
+    fn deferred_events_respects_event_and_byte_caps_and_cleans_streams() {
+        let mut streams = HashMap::new();
+        streams.insert(
+            0,
+            StreamState {
+                pending_body_bytes: BODY_QUEUE_CAP,
+                ..Default::default()
+            },
+        );
+        streams.insert(
+            4,
+            StreamState {
+                pending_body_bytes: BODY_QUEUE_CAP,
+                ..Default::default()
+            },
+        );
+
+        let hdr_event = RespEvent {
+            stream_id: 0,
+            msg: RespMsg::Headers(vec![quiche::h3::Header::new(b"x-test", b"value")], false),
+        };
+        assert_eq!(resp_event_bytes(&hdr_event), 11);
+        assert_eq!(
+            resp_event_bytes(&RespEvent {
+                stream_id: 0,
+                msg: RespMsg::HandlerDone,
+            }),
+            0
+        );
+        assert_eq!(
+            resp_event_bytes(&RespEvent {
+                stream_id: 0,
+                msg: RespMsg::Abort(quiche::h3::WireErrorCode::RequestCancelled),
+            }),
+            0
+        );
+
+        // Event cap stops draining from `rx` once `DEFERRED_MAX_EVENTS` are parked.
+        let (tx, mut rx) = mpsc::channel(DEFERRED_MAX_EVENTS + 4);
+        for _ in 0..(DEFERRED_MAX_EVENTS + 2) {
+            tx.try_send(RespEvent {
+                stream_id: 0,
+                msg: RespMsg::Body(Bytes::from_static(b"x"), false),
+            })
+            .unwrap();
+        }
+        let mut deferred = DeferredEvents::new();
+        assert!(deferred.take_appliable(&mut rx, &streams).is_none());
+        assert_eq!(deferred.len(), DEFERRED_MAX_EVENTS);
+        assert_eq!(deferred.bytes(), DEFERRED_MAX_EVENTS);
+        assert!(!deferred.can_defer());
+        assert!(
+            rx.try_recv().is_ok(),
+            "events past DEFERRED_MAX_EVENTS must stay in resp_rx"
+        );
+
+        // Opening one stream releases only its first deferred event and updates byte count.
+        streams.get_mut(&0).unwrap().pending_body_bytes = 0;
+        let first = deferred.take_next_fitting(&streams).unwrap();
+        assert_eq!(first.stream_id, 0);
+        assert_eq!(deferred.len(), DEFERRED_MAX_EVENTS - 1);
+        assert_eq!(deferred.bytes(), DEFERRED_MAX_EVENTS - 1);
+        assert!(deferred.can_defer());
+
+        // Dropping a dead stream clears its parked events and leaves sibling accounting exact.
+        deferred.push(RespEvent {
+            stream_id: 4,
+            msg: RespMsg::Body(Bytes::from_static(b"keep"), false),
+        });
+        deferred.drop_stream(0);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred.bytes(), 4);
+
+        // Byte cap stops draining from `rx` once `DEFERRED_MAX_BYTES` is reached.
+        let (tx, mut rx) = mpsc::channel(4);
+        let chunk = Bytes::from(vec![b'a'; DEFERRED_MAX_BYTES / 2]);
+        for _ in 0..3 {
+            tx.try_send(RespEvent {
+                stream_id: 4,
+                msg: RespMsg::Body(chunk.clone(), false),
+            })
+            .unwrap();
+        }
+        let mut byte_capped = DeferredEvents::new();
+        assert!(byte_capped.take_appliable(&mut rx, &streams).is_none());
+        assert_eq!(byte_capped.len(), 2);
+        assert_eq!(byte_capped.bytes(), DEFERRED_MAX_BYTES);
+        assert!(!byte_capped.can_defer());
+        assert!(
+            rx.try_recv().is_ok(),
+            "events past DEFERRED_MAX_BYTES must stay in resp_rx"
+        );
+        byte_capped.drop_stream(4);
+        assert_eq!(byte_capped.len(), 0);
+        assert_eq!(byte_capped.bytes(), 0);
+        assert!(byte_capped.can_defer());
     }
 
     #[test]

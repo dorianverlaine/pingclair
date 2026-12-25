@@ -36,6 +36,19 @@ pub(crate) fn respond_status(status: Option<u16>, error_status: Option<u16>) -> 
     status.or(error_status).unwrap_or(200)
 }
 
+/// 🛡️ Parses a resolved `Location` header value for `redir` without panicking.
+///
+/// Rejects C0 control bytes (including CR, LF, NUL, and HTAB) and DEL before
+/// delegating to [`http::HeaderValue::from_str`], so every transport rejects
+/// malformed targets with the same error instead of aborting or sending a
+/// headerless redirect.
+pub(crate) fn validated_redirect_location(location: &str) -> Option<http::HeaderValue> {
+    if location.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    http::HeaderValue::from_str(location).ok()
+}
+
 /// 🧰 Request-scoped variables set by `vars` handlers and read by
 /// `{http.vars.*}` placeholders and the `vars` matcher.
 ///
@@ -640,6 +653,28 @@ fn collect_copied_headers(
 mod response_interception_tests {
     use super::*;
     use pingclair_core::config::{ResponseHandlerConfig, ResponseMatcher};
+
+    #[test]
+    fn validated_redirect_location_rejects_control_bytes() {
+        assert_eq!(
+            validated_redirect_location("https://example.com/ok?next=1")
+                .and_then(|v| v.to_str().ok().map(str::to_owned)),
+            Some("https://example.com/ok?next=1".to_string())
+        );
+        for bad in [
+            "https://example.com/\nX-Injected: yes",
+            "https://example.com/\r\nX-Injected: yes",
+            "https://example.com/\r",
+            "https://example.com/\0",
+            "https://example.com/\tfoo",
+            "https://example.com/\x7f",
+        ] {
+            assert!(
+                validated_redirect_location(bad).is_none(),
+                "must reject {bad:?}"
+            );
+        }
+    }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

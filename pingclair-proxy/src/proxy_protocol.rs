@@ -206,7 +206,11 @@ async fn handle_connection(
     )
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "PROXY protocol header timed out"))??;
-    let client_ip = crate::server::canonical_client_ip(client.ip());
+    let client = SocketAddr::new(
+        crate::server::canonical_client_ip(client.ip()),
+        client.port(),
+    );
+    let client_ip = client.ip();
     if blocked_clients
         .iter()
         .any(|network| network.contains(&client_ip))
@@ -217,6 +221,10 @@ async fn handle_connection(
         ));
     }
 
+    let transport_peer = SocketAddr::new(
+        crate::server::canonical_client_ip(transport_peer.ip()),
+        transport_peer.port(),
+    );
     let mut upstream = connect_internal(internal_listener).await?;
     let internal_peer = upstream.local_addr()?;
     registry.register(
@@ -409,6 +417,127 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(64);
         writer.write_all(&local).await.unwrap();
         assert!(read_proxy_protocol_header(&mut reader).await.is_err());
+    }
+
+    fn v2_ipv6_header(
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let mut header = V2_SIGNATURE.to_vec();
+        header.extend_from_slice(&[0x21, 0x21, 0, 36]);
+        header.extend_from_slice(&source.octets());
+        header.extend_from_slice(&destination.octets());
+        header.extend_from_slice(&src_port.to_be_bytes());
+        header.extend_from_slice(&dst_port.to_be_bytes());
+        header
+    }
+
+    async fn loopback_stream_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn blocks_mapped_ipv4_client_in_v1_and_v2_against_ipv4_cidr() {
+        let blocked: Vec<IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let unused_internal: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let peer: SocketAddr = "[::ffff:192.0.2.1]:9999".parse().unwrap();
+
+        let v1 = b"PROXY TCP6 ::ffff:127.0.0.1 ::1 4567 443\r\nGET".to_vec();
+        let v2 = {
+            let mut buf = v2_ipv6_header(
+                "::ffff:127.0.0.1".parse().unwrap(),
+                Ipv6Addr::LOCALHOST,
+                4567,
+                443,
+            );
+            buf.extend_from_slice(b"GET");
+            buf
+        };
+
+        for (label, payload) in [("v1", v1), ("v2", v2)] {
+            let (mut writer, downstream) = loopback_stream_pair().await;
+            writer.write_all(&payload).await.unwrap();
+            let Err(err) = handle_connection(
+                downstream,
+                peer,
+                unused_internal,
+                Arc::new(ProxyProtocolRegistry::default()),
+                &blocked,
+            )
+            .await
+            else {
+                panic!("{label} mapped IPv4 client must be blocked");
+            };
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn canonicalizes_mapped_ipv4_client_in_v1_and_v2_before_registering() {
+        let peer: SocketAddr = "[::ffff:192.0.2.1]:9999".parse().unwrap();
+        let v1 = b"PROXY TCP6 ::ffff:127.0.0.1 ::1 4567 443\r\nGET".to_vec();
+        let v2 = {
+            let mut buf = v2_ipv6_header(
+                "::ffff:127.0.0.1".parse().unwrap(),
+                Ipv6Addr::LOCALHOST,
+                4567,
+                443,
+            );
+            buf.extend_from_slice(b"GET");
+            buf
+        };
+
+        for (label, payload) in [("v1", v1), ("v2", v2)] {
+            let internal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let internal_addr = internal_listener.local_addr().unwrap();
+            let registry = Arc::new(ProxyProtocolRegistry::default());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let origin_registry = registry.clone();
+            let origin = tokio::spawn(async move {
+                let (mut stream, internal_peer) = internal_listener.accept().await.unwrap();
+                let mut buf = [0u8; 3];
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"GET");
+                let _ = tx.send(origin_registry.resolve(internal_peer, internal_addr));
+            });
+
+            let (mut writer, downstream) = loopback_stream_pair().await;
+            writer.write_all(&payload).await.unwrap();
+            let handle_task = tokio::spawn(handle_connection(
+                downstream,
+                peer,
+                internal_addr,
+                registry,
+                &[],
+            ));
+
+            let identity = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .expect("origin should observe registered identity")
+                .unwrap()
+                .expect("identity should be registered while tunnel is open");
+            assert_eq!(
+                identity,
+                ProxyProtocolIdentity {
+                    client: "127.0.0.1:4567".parse().unwrap(),
+                    transport_peer: "192.0.2.1:9999".parse().unwrap(),
+                },
+                "{label} identity must be canonicalized"
+            );
+
+            drop(writer);
+            origin.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), handle_task)
+                .await
+                .expect("tunnel should close cleanly")
+                .unwrap()
+                .unwrap();
+        }
     }
 }
 

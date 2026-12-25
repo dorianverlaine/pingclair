@@ -55,7 +55,7 @@ mod validators;
 
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use http::HeaderValue;
@@ -168,11 +168,12 @@ impl HidePolicy {
                 // so `hide .git` and `hide /srv/.git` mean the same thing for
                 // a site rooted at `/srv`.
                 let path = Path::new(pattern);
-                policy.prefixes.push(if path.is_absolute() {
-                    path.to_path_buf()
+                let resolved = if path.is_absolute() {
+                    normalize_lexical(path)
                 } else {
-                    root.join(path)
-                });
+                    normalize_lexical(&root.join(path))
+                };
+                policy.prefixes.push(resolved);
                 continue;
             }
             match ComponentGlob::new(&pattern.to_ascii_lowercase()) {
@@ -214,18 +215,96 @@ impl HidePolicy {
     }
 }
 
-/// 🙈 Compares a path prefix with ASCII case folded.
+/// 🙈 Lexically normalizes a path without touching the filesystem.
+///
+/// Hidden targets may not exist yet, so `fs::canonicalize` cannot be used.
+/// Folding `.`, redundant separators, trailing separators, and `a/..` keeps
+/// `hide secret/`, `hide ./secret`, `hide secret//`, and `hide a/../b`
+/// aligned with the lexically resolved paths served from the document root.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut saw_curdir = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => saw_curdir = true,
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // `..` above `/` stays at `/`.
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(_) | Component::ParentDir | Component::CurDir) | None => {
+                    out.push(component.as_os_str());
+                }
+            },
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    if out.as_os_str().is_empty() && saw_curdir {
+        out.push(Component::CurDir.as_os_str());
+    }
+    out
+}
+
+/// 🙈 Compares two path components with ASCII case folded.
+///
+/// Uses `as_encoded_bytes` so non-UTF-8 filenames compare by exact raw bytes
+/// without allocation or lossy replacement collisions.
+fn component_matches_case_insensitive(prefix: Component<'_>, path: Component<'_>) -> bool {
+    match (prefix, path) {
+        (Component::RootDir, Component::RootDir)
+        | (Component::ParentDir, Component::ParentDir)
+        | (Component::CurDir, Component::CurDir) => true,
+        (Component::Prefix(a), Component::Prefix(b)) => a
+            .as_os_str()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(b.as_os_str().as_encoded_bytes()),
+        (Component::Normal(a), Component::Normal(b)) => a
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(b.as_encoded_bytes()),
+        _ => false,
+    }
+}
+
+/// 🙈 Compares a path prefix component-by-component with ASCII case folded.
 ///
 /// `Path::starts_with` is byte-exact, which on a case-insensitive filesystem
 /// lets a differently-cased request reach a prefix that `hide` meant to
-/// remove.
+/// remove. Comparing components instead of raw strings ensures trailing or
+/// redundant separators cannot bypass a rule and prevents sibling prefixes
+/// (such as `secret2`) from matching `secret`.
 fn prefix_matches_case_insensitive(prefix: &Path, path: &Path) -> bool {
-    let prefix = prefix.to_string_lossy().to_ascii_lowercase();
-    let path = path.to_string_lossy().to_ascii_lowercase();
-    path == prefix
-        || path
-            .strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
+    let mut prefix_components = prefix
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir));
+    let mut path_components = path
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir));
+
+    let Some(first) = prefix_components.next() else {
+        // A prefix consisting solely of `.` matches relative paths inside `.`;
+        // an empty prefix matches nothing.
+        return prefix.components().next() == Some(Component::CurDir)
+            && matches!(
+                path.components().next(),
+                Some(Component::CurDir | Component::Normal(_))
+            );
+    };
+
+    if !path_components
+        .next()
+        .is_some_and(|candidate| component_matches_case_insensitive(first, candidate))
+    {
+        return false;
+    }
+
+    prefix_components.all(|expected| {
+        path_components
+            .next()
+            .is_some_and(|candidate| component_matches_case_insensitive(expected, candidate))
+    })
 }
 
 impl FileServerConfig {
@@ -565,6 +644,62 @@ mod subdirective_tests {
         let policy = HidePolicy::new(&["/srv/secret".to_string()], Path::new("/srv"));
         assert!(policy.hides(Path::new("/srv/SECRET/keys.pem")));
         assert!(!policy.hides(Path::new("/srv/public/index.html")));
+    }
+
+    /// 🛡️ Trailing slashes, `./`, and redundant separators must not bypass a
+    /// prefix rule, and sibling names sharing the same string prefix must stay
+    /// visible (H-08).
+    #[test]
+    fn prefix_hide_normalizes_trailing_curdir_and_redundant_separators() {
+        let root = Path::new("/srv");
+        for pattern in ["secret/", "./secret", "secret//", "a/../secret"] {
+            let policy = HidePolicy::new(&[pattern.to_string()], root);
+            assert!(policy.hides(Path::new("/srv/secret")), "{pattern}");
+            assert!(
+                policy.hides(Path::new("/srv/secret/token.txt")),
+                "{pattern}"
+            );
+            assert!(
+                policy.hides(Path::new("/srv/SECRET/token.txt")),
+                "{pattern}"
+            );
+            assert!(
+                !policy.hides(Path::new("/srv/secret2/token.txt")),
+                "{pattern}"
+            );
+            assert!(
+                !policy.hides(Path::new("/srv/secrets/token.txt")),
+                "{pattern}"
+            );
+        }
+
+        let abs_policy = HidePolicy::new(&["/abs/secret/".to_string()], root);
+        assert!(abs_policy.hides(Path::new("/abs/secret")));
+        assert!(abs_policy.hides(Path::new("/abs/secret/token.txt")));
+        assert!(abs_policy.hides(Path::new("/abs/SECRET/token.txt")));
+        assert!(!abs_policy.hides(Path::new("/abs/secret2/token.txt")));
+        assert!(!abs_policy.hides(Path::new("/abs/secrets/token.txt")));
+        assert!(!abs_policy.hides(Path::new("/srv/abs/secret/token.txt")));
+
+        let dot_root = Path::new(".");
+        for pattern in ["secret/", "./secret", "secret//"] {
+            let policy = HidePolicy::new(&[pattern.to_string()], dot_root);
+            assert!(policy.hides(Path::new("secret")), "{pattern}");
+            assert!(policy.hides(Path::new("./secret/token.txt")), "{pattern}");
+            assert!(policy.hides(Path::new("SECRET/token.txt")), "{pattern}");
+            assert!(!policy.hides(Path::new("secret2/token.txt")), "{pattern}");
+            assert!(!policy.hides(Path::new("secrets/token.txt")), "{pattern}");
+        }
+
+        let all_policy = HidePolicy::new(&["./".to_string()], dot_root);
+        assert!(all_policy.hides(Path::new("./token.txt")));
+        assert!(all_policy.hides(Path::new("token.txt")));
+        assert!(!all_policy.hides(Path::new("../outside.txt")));
+        assert!(!all_policy.hides(Path::new("/srv/token.txt")));
+
+        let parent_policy = HidePolicy::new(&["../secret".to_string()], dot_root);
+        assert!(parent_policy.hides(Path::new("../secret/token.txt")));
+        assert!(!parent_policy.hides(Path::new("../secret2/token.txt")));
     }
 
     /// 📁 A relative pattern with a separator is resolved against the document

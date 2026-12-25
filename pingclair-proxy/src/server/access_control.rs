@@ -96,7 +96,9 @@ impl RouteAccessControl {
         if self.invalid {
             return false;
         }
-        let ip = remote_ip.parse::<IpAddr>().ok();
+        // 🛡️ Canonicalize IPv4-mapped IPv6 addresses so IPv4 CIDR rules cannot
+        // be bypassed on dual-stack sockets.
+        let ip = remote_ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
         if self
             .denied_ips
             .iter()
@@ -172,5 +174,31 @@ pub(super) fn host_matches_rule(host: &str, rule: &str) -> bool {
             && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
     } else {
         host == rule
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_canonicalizes_ipv4_mapped_ipv6_for_ipv4_cidrs() {
+        let headers = http::HeaderMap::new();
+
+        let deny = RouteAccessControl::from_config(&AccessControlConfig {
+            denied_ips: vec!["127.0.0.1/32".to_string()],
+            ..Default::default()
+        });
+        assert!(!deny.allows("::ffff:127.0.0.1", &headers));
+        assert!(deny.allows("::ffff:203.0.113.7", &headers));
+        assert!(deny.allows("::127.0.0.1", &headers));
+
+        let allow = RouteAccessControl::from_config(&AccessControlConfig {
+            allowed_ips: vec!["127.0.0.1/32".to_string()],
+            ..Default::default()
+        });
+        assert!(allow.allows("::ffff:127.0.0.1", &headers));
+        assert!(!allow.allows("::ffff:203.0.113.7", &headers));
+        assert!(!allow.allows("::127.0.0.1", &headers));
     }
 }

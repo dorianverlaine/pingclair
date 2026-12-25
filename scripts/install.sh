@@ -380,6 +380,15 @@ mkdir -p /var/log/pingclair
 # variable to name it and `pingclair environ`, the documentation and an operator
 # all agree on one path.
 store_dir="/var/lib/pingclair/.local/share/pingclair"
+# 🔐 Refuse symlinks along the certificate store path before creating or
+# migrating into it as root: `/var/lib/pingclair` is writable by the service
+# account.
+for path in /var/lib/pingclair /var/lib/pingclair/.local /var/lib/pingclair/.local/share "$store_dir"; do
+    if [ -L "$path" ]; then
+        echo -e "${RED}Error: refusing to follow symlink at $path.${NC}"
+        exit 1
+    fi
+done
 mkdir -p "$store_dir"
 
 # 🚚 Installs made before this path was chosen keep their certificates: the
@@ -387,10 +396,23 @@ mkdir -p "$store_dir"
 # them runs into the certificate authority's rate limits, so the old directory
 # is copied, verified, and only then removed.
 previous_store="/var/lib/pingclair/certs"
-if [ -d "$previous_store" ] && [ -n "$(ls -A "$previous_store" 2>/dev/null)" ]; then
+if [ -L "$previous_store" ]; then
+    echo -e "${RED}Error: refusing to migrate symlink at $previous_store.${NC}"
+    exit 1
+elif [ -d "$previous_store" ] && [ -n "$(ls -A "$previous_store" 2>/dev/null)" ]; then
+    if [ -n "$(find "$previous_store" -type l -print -quit 2>/dev/null)" ]; then
+        echo -e "${RED}Error: refusing to migrate $previous_store because it contains symlinks.${NC}"
+        echo "Inspect $previous_store and move valid certificate files to $store_dir by hand."
+        exit 1
+    fi
     echo "Moving the certificate store to $store_dir..."
-    cp -a "$previous_store/." "$store_dir/"
-    if diff -r "$previous_store" "$store_dir" >/dev/null 2>&1; then
+    cp -PRp "$previous_store/." "$store_dir/"
+    if diff --help 2>/dev/null | grep -q -- '--no-dereference'; then
+        diff_cmd=(diff -r --no-dereference)
+    else
+        diff_cmd=(diff -r)
+    fi
+    if "${diff_cmd[@]}" "$previous_store" "$store_dir" >/dev/null 2>&1; then
         rm -rf "$previous_store"
         echo "✅ Certificates moved; the old directory is gone."
     else
@@ -430,9 +452,9 @@ if [ ! -f /etc/Pingclair/Pingclairfile ]; then
 EOF
 fi
 
-chown -R pingclair:pingclair /var/lib/pingclair
-chown -R pingclair:pingclair /var/log/pingclair
-chown -R pingclair:pingclair /etc/Pingclair
+chown -hR pingclair:pingclair /var/lib/pingclair
+chown -hR pingclair:pingclair /var/log/pingclair
+chown -hR pingclair:pingclair /etc/Pingclair
 
 # 8. Systemd
 echo "Installing Systemd service..."

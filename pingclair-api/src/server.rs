@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -14,10 +15,10 @@ use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use pingclair_core::config::{AdminConfig, PingclairConfig};
 use pingclair_core::server::metric_method;
@@ -172,6 +173,46 @@ struct ApplyContext<'a> {
     if_match: Option<String>,
 }
 
+/// 🚦 Maximum concurrent Admin API connections accepted at once.
+///
+/// The Admin listener handles low-rate control-plane traffic. Bounding active
+/// connections prevents a peer from exhausting file descriptors or spawning
+/// unbounded tasks by holding sockets open.
+const MAX_ADMIN_CONNECTIONS: usize = 64;
+
+/// ⏱️ Deadline for reading request headers on an Admin API connection.
+///
+/// Closes slow-header clients instead of letting them hold a connection permit
+/// indefinitely.
+const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// ⏱️ Hard lifetime ceiling for a single Admin API connection.
+///
+/// `hyper` 1.12 HTTP/1 has no idle keep-alive timeout option, so wrapping
+/// `serve_connection` ensures idle or slow-body clients release their permit.
+const ADMIN_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 🔧 Serves one HTTP/1 Admin API connection with header and lifetime timeouts.
+async fn serve_admin_connection<I>(
+    io: TokioIo<I>,
+    state: Arc<AdminState>,
+    peer_addr: SocketAddr,
+    header_read_timeout: Duration,
+    connection_timeout: Duration,
+) -> Result<Result<(), hyper::Error>, tokio::time::error::Elapsed>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let serving = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
+        .serve_connection(
+            io,
+            service_fn(move |req| handle_request(req, state.clone(), peer_addr)),
+        );
+    tokio::time::timeout(connection_timeout, serving).await
+}
+
 /// 🔧 Serves the admin API on a listener the caller has already bound.
 ///
 /// 🚫 The bind happens at startup, next to the data-plane listeners, so a taken
@@ -198,6 +239,7 @@ pub async fn run_admin_server(
     }
 
     tracing::info!("🔧 Admin API listening on http://{}", addr);
+    let connections = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {
@@ -206,6 +248,18 @@ pub async fn run_admin_server(
                 tracing::warn!("🔧 Admin accept error: {}", e);
                 continue;
             }
+        };
+
+        // 🛡️ Acquire before spawning so a flood of connections cannot pile up
+        // waiting tasks; when the cap is reached, drop the socket immediately.
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            tracing::warn!(
+                %peer_addr,
+                max_connections = MAX_ADMIN_CONNECTIONS,
+                "🔧 Admin API connection cap reached; dropping connection"
+            );
+            drop(stream);
+            continue;
         };
 
         let io = TokioIo::new(stream);
@@ -217,14 +271,27 @@ pub async fn run_admin_server(
         });
 
         tokio::task::spawn(async move {
-            if let Err(err) = http1::Builder::new()
-                .serve_connection(
-                    io,
-                    service_fn(move |req| handle_request(req, state.clone(), peer_addr)),
-                )
-                .await
+            let _permit = permit;
+            match serve_admin_connection(
+                io,
+                state,
+                peer_addr,
+                ADMIN_HEADER_READ_TIMEOUT,
+                ADMIN_CONNECTION_TIMEOUT,
+            )
+            .await
             {
-                tracing::error!("🔧 Error serving connection: {:?}", err);
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("🔧 Error serving connection: {:?}", err);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        %peer_addr,
+                        timeout_secs = ADMIN_CONNECTION_TIMEOUT.as_secs(),
+                        "🔧 Admin API connection timed out"
+                    );
+                }
             }
         });
     }
@@ -1509,6 +1576,131 @@ mod caddy_document_tests {
             "servers": [{ "routes": [{ "handler": { "type": "respond", "body": "hi" } }] }]
         });
         assert!(collected_upstreams(&document).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod admin_limits_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_state(listen: &str) -> Arc<AdminState> {
+        let admin: AdminConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "listen": listen,
+        }))
+        .unwrap();
+        let policy = Arc::new(AdminPolicy::new(
+            listen.to_string(),
+            Some(&admin),
+            true,
+            serde_json::json!({ "servers": [] }),
+        ));
+        Arc::new(AdminState {
+            shutdown: Arc::new(Notify::new()),
+            autosave: None,
+            publisher: None,
+            policy,
+        })
+    }
+
+    #[tokio::test]
+    async fn slow_header_times_out_before_connection_ceiling() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:2019\r\n")
+            .await
+            .unwrap();
+        let result = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(Err(ref err)) if err.is_timeout()),
+            "expected hyper header read timeout, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_connection_hits_connection_timeout() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:2019\r\n\r\n")
+            .await
+            .unwrap();
+        let result = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "expected connection timeout, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_cap_drops_excess_and_recovers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = test_state(&addr.to_string());
+        let server_task = tokio::spawn(run_admin_server(
+            listener,
+            AdminServerOptions {
+                shutdown: state.shutdown.clone(),
+                autosave: None,
+                publisher: None,
+                policy: state.policy.clone(),
+            },
+        ));
+
+        let mut held = Vec::with_capacity(MAX_ADMIN_CONNECTIONS);
+        for _ in 0..MAX_ADMIN_CONNECTIONS {
+            held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let dropped = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut buf))
+            .await
+            .expect("excess connection must be closed promptly");
+        assert!(
+            matches!(dropped, Ok(0) | Err(_)),
+            "excess connection should be dropped, got {dropped:?}"
+        );
+
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut recovered = tokio::net::TcpStream::connect(addr).await.unwrap();
+        recovered
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        recovered.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after releasing permits, got {response:?}"
+        );
+
+        server_task.abort();
     }
 }
 

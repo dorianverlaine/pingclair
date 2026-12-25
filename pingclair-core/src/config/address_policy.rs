@@ -45,10 +45,16 @@ pub const NONPUBLIC_RANGES: &[&str] = &[
 
 /// 🌐 The registries' own exceptions: prefixes recorded as globally reachable
 /// even though they sit inside a special-purpose block.
+///
+/// 📌 NAT64 well-known prefix `64:ff9b::/96` (RFC 6052) is intentionally
+/// excluded: in NAT64 environments a DNS AAAA answer in that prefix translates
+/// to an embedded IPv4 address (for example `64:ff9b::a00:1` to `10.0.0.1`),
+/// so treating it as public bypasses private-address restrictions. Local-use
+/// `64:ff9b:1::/48` (RFC 8215) is likewise outside `2000::/3` and denied unless
+/// explicitly allowed.
 pub const PUBLIC_EXCEPTIONS: &[&str] = &[
     "192.0.0.9/32",
     "192.0.0.10/32",
-    "64:ff9b::/96",
     "2001:1::1/128",
     "2001:1::2/128",
     "2001:1::3/128",
@@ -192,5 +198,18 @@ mod tests {
         assert!(is_public_unicast("::ffff:8.8.8.8".parse().unwrap()));
         assert!(!is_public_unicast("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_public_unicast("10.0.0.1".parse().unwrap()));
+    }
+
+    /// 🚫 NAT64 prefixes are not implicitly public; they require an explicit
+    /// allowance so synthesized AAAA records cannot reach private IPv4 targets.
+    #[test]
+    fn nat64_prefixes_are_rejected_without_explicit_allowance() {
+        for addr in ["64:ff9b::a00:1", "64:ff9b::808:808", "64:ff9b:1::1"] {
+            assert!(!is_public_unicast(addr.parse().unwrap()), "{addr}");
+        }
+        let allowed = allowance("64:ff9b::/96").unwrap();
+        assert!(allowed.contains(&"64:ff9b::808:808".parse::<IpAddr>().unwrap()));
+        assert!(allowed.contains(&"64:ff9b::a00:1".parse::<IpAddr>().unwrap()));
+        assert!(!allowed.contains(&"64:ff9b:1::1".parse::<IpAddr>().unwrap()));
     }
 }

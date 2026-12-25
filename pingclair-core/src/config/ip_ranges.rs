@@ -85,9 +85,12 @@ impl IpRanges {
     /// 🏎️ Whether `address` falls inside any range. Runs on the request path:
     /// no parsing and no allocation, just a prefix comparison per range.
     pub fn contains(&self, address: IpAddr) -> bool {
+        // 🛡️ Dual-stack sockets report IPv4 peers as `::ffff:a.b.c.d`, which
+        // an IPv4 CIDR does not match until canonicalized back to IPv4.
+        let canonical = address.to_canonical();
         self.networks
             .iter()
-            .any(|network| network.contains(&address))
+            .any(|network| network.contains(&canonical))
     }
 
     /// 📝 The ranges as the configuration spelled them.
@@ -145,6 +148,16 @@ mod tests {
             InvalidIpRange("10.0.0.0/33".into())
         );
         assert!(serde_json::from_str::<IpRanges>(r#"["not-an-ip"]"#).is_err());
+    }
+
+    #[test]
+    fn matches_ipv4_mapped_ipv6_against_ipv4_cidr() {
+        let ranges = IpRanges::parse(["127.0.0.1/32", "10.0.0.0/8"]).unwrap();
+        assert!(ranges.contains(ip("::ffff:127.0.0.1")));
+        assert!(ranges.contains(ip("::ffff:10.1.2.3")));
+        assert!(!ranges.contains(ip("::ffff:192.0.2.8")));
+        // Deprecated IPv4-compatible addresses are distinct from mapped IPv4.
+        assert!(!ranges.contains(ip("::127.0.0.1")));
     }
 
     #[test]

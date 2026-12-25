@@ -124,8 +124,44 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
     match node {
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
+                if key == "credentials" {
+                    // 🔐 Only restore a basic-auth credential's placeholder from
+                    // the same slot when `(username, algorithm)` still identify
+                    // that entry, so reordered or renamed entries never inherit
+                    // another user's hash.
+                    if let Value::Array(incoming_items) = value {
+                        let running_items = running.get(key).and_then(Value::as_array);
+                        for (index, item) in incoming_items.iter_mut().enumerate() {
+                            let Some(running_item) =
+                                running_items.and_then(|array| array.get(index))
+                            else {
+                                continue;
+                            };
+                            if item.is_object()
+                                && item.get("username") == running_item.get("username")
+                                && item.get("algorithm") == running_item.get("algorithm")
+                            {
+                                restore_each_secret(item, running_item);
+                            } else if let Value::String(text) = item
+                                && text == SecretString::REDACTED
+                                && let Some(real) = real_secret(Some(running_item))
+                            {
+                                *text = real.to_owned();
+                            }
+                        }
+                    } else if matches!(value, Value::Object(_)) {
+                        restore_each_secret(value, running.get(key).unwrap_or(&Value::Null));
+                    } else {
+                        restore_strings(value, running.get(key));
+                    }
+                    continue;
+                }
                 if is_credential_name(key) {
-                    restore_strings(value, running.get(key));
+                    let running_value = running.get(key);
+                    restore_strings(value, running_value);
+                    if !matches!(value, Value::String(_)) {
+                        restore_each_secret(value, running_value.unwrap_or(&Value::Null));
+                    }
                     continue;
                 }
                 if DNS_PROVIDER_KEYS.contains(&key.as_str()) {
@@ -305,6 +341,12 @@ fn each_secret(node: &mut Value, visit: &mut impl FnMut(&mut Value)) {
             for (key, value) in map.iter_mut() {
                 if is_credential_name(key) {
                     each_string(value, visit);
+                    // 🔐 Recurse into objects and arrays of objects (such as
+                    // `basic_auth`'s `credentials` entries) so nested password
+                    // fields are masked instead of skipped by `each_string`.
+                    if !matches!(value, Value::String(_)) {
+                        each_secret(value, visit);
+                    }
                     continue;
                 }
                 if DNS_PROVIDER_KEYS.contains(&key.as_str()) {
@@ -672,5 +714,67 @@ mod tests {
             &altered_base,
             &running
         )));
+    }
+
+    /// 🔐 `basic_auth.credentials` holds objects with `password` hashes; the
+    /// outer `credentials` key matches `is_credential_name`, so masking must
+    /// recurse into each entry instead of skipping non-string array elements.
+    /// Round-trip restoration requires matching `(username, algorithm)`.
+    #[test]
+    fn basic_auth_credentials_password_hashes_are_masked_and_safely_restored() {
+        const HASH: &str = "$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+        let running = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "basic_auth",
+                        "realm": "Restricted",
+                        "credentials": [{
+                            "username": "admin",
+                            "password": HASH,
+                            "algorithm": "bcrypt"
+                        }]
+                    }
+                }]
+            }]
+        });
+        let masked = redacted(&running);
+        assert!(
+            !masked.to_string().contains(HASH),
+            "basic_auth password hash survived redaction: {masked}"
+        );
+        assert_eq!(
+            masked["servers"][0]["routes"][0]["handler"]["credentials"],
+            serde_json::json!([{
+                "username": "admin",
+                "password": "[redacted]",
+                "algorithm": "bcrypt"
+            }])
+        );
+        assert!(carries_placeholder(&masked));
+
+        let restored = restore_placeholders(&masked, &running);
+        assert_eq!(restored, running);
+        assert!(!carries_placeholder(&restored));
+
+        let renamed = serde_json::json!({
+            "servers": [{
+                "routes": [{
+                    "handler": {
+                        "type": "basic_auth",
+                        "realm": "Restricted",
+                        "credentials": [{
+                            "username": "other",
+                            "password": "[redacted]",
+                            "algorithm": "bcrypt"
+                        }]
+                    }
+                }]
+            }]
+        });
+        assert!(
+            carries_placeholder(&restore_placeholders(&renamed, &running)),
+            "renaming a basic_auth user must not transplant the running hash"
+        );
     }
 }
