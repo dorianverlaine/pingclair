@@ -766,6 +766,29 @@ pub(crate) struct ProxySlot {
     pub(crate) error_route: Option<usize>,
 }
 
+/// 🔁 Records one dispatched upstream attempt across both dynamic and balanced
+/// dial paths so `max_attempts` and retry metrics stay consistent.
+fn record_upstream_attempt(ctx: &mut RequestContext) {
+    // Attempts beyond the first. A rising retry rate against a flat error rate
+    // is a backend degrading while the proxy hides it — users are fine, the
+    // origin is not, and nothing else says so.
+    if metrics::enabled() && ctx.retry_attempts > 0 {
+        let route = ctx
+            .state
+            .as_ref()
+            .and_then(|state| {
+                ctx.route_index
+                    .and_then(|index| state.config.routes.get(index))
+                    .map(|route| route.path.as_str())
+            })
+            .unwrap_or("-");
+        metrics::UPSTREAM_RETRIES_TOTAL
+            .with_label_values(&[route, "dispatched"])
+            .inc();
+    }
+    ctx.retry_attempts += 1;
+}
+
 /// 🔤 One compiled `map` handler.
 pub(crate) struct MapPlan {
     source: pingclair_core::config::ConfigText,
@@ -6892,23 +6915,18 @@ pub(crate) fn apply_map(
                 // row"; a later row may still supply it.
                 continue;
             };
-            let expanded = if let Some(captures) = captures {
-                let mut expanded = String::new();
-                captures.expand(output, &mut expanded);
-                expanded
+            resolved = Some(if let Some(captures) = captures {
+                expand_map_output(output, &captures, request, verified_client_ip, scheme, vars)
             } else {
-                output.clone()
-            };
-            resolved = Some(
                 resolve_caddy_placeholders(
-                    &pingclair_core::config::ConfigText::from(expanded),
+                    output.as_str(),
                     request,
                     verified_client_ip,
                     scheme,
                     vars,
                 )
-                .into_owned(),
-            );
+                .into_owned()
+            });
             break;
         }
         let value = resolved.or_else(|| {
@@ -6927,6 +6945,86 @@ pub(crate) fn apply_map(
             vars.set(destination.clone(), value);
         }
     }
+}
+
+/// 🔤 Expands regex capture references (`$$`, `$name`, `${name}`) and Caddy
+/// placeholders (`{...}`) in one pass over a `map` output template so captured
+/// client text is never re-evaluated as a placeholder (and placeholder values
+/// are never re-evaluated as capture references).
+fn expand_map_output(
+    template: &str,
+    captures: &regex::Captures<'_>,
+    req: &RequestHeader,
+    verified_client_ip: Option<&str>,
+    scheme: &'static str,
+    vars: &crate::http_policy::RequestVars,
+) -> String {
+    let bytes = template.as_bytes();
+    let mut result = String::with_capacity(template.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'$' => match bytes.get(index + 1) {
+                Some(b'$') => {
+                    result.push('$');
+                    index += 2;
+                }
+                Some(b'{') => {
+                    if let Some(rel_end) = bytes[index + 2..].iter().position(|&b| b == b'}') {
+                        let end = index + 2 + rel_end + 1;
+                        captures.expand(&template[index..end], &mut result);
+                        index = end;
+                    } else {
+                        result.push('$');
+                        index += 1;
+                    }
+                }
+                _ => {
+                    let mut end = index + 1;
+                    while bytes
+                        .get(end)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > index + 1 {
+                        captures.expand(&template[index..end], &mut result);
+                        index = end;
+                    } else {
+                        result.push('$');
+                        index += 1;
+                    }
+                }
+            },
+            b'{' => {
+                let start = index + 1;
+                let end = bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'}')
+                    .map_or(bytes.len(), |rel| start + rel);
+                let resolved = resolve_single_placeholder(
+                    &template[start..end],
+                    req,
+                    verified_client_ip,
+                    scheme,
+                    vars,
+                );
+                result.push_str(&resolved);
+                index = (end + 1).min(bytes.len());
+            }
+            _ => {
+                let ch = template[index..]
+                    .chars()
+                    .next()
+                    .expect("index < bytes.len()");
+                result.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+
+    result
 }
 
 /// 💬 One typed source, resolved through the placeholder lookups.
@@ -8998,6 +9096,9 @@ impl ProxyHttp for PingclairProxy {
                     "dynamic upstream did not resolve for this request",
                 );
             };
+            // 🔁 Charge the attempt budget on dynamic dials too so `max_attempts`
+            // bounds retries the same way the balanced branch does.
+            record_upstream_attempt(ctx);
             if let Some(proxy_config) = &proxy_config {
                 ctx.streaming_response = wants_immediate_flush(proxy_config.flush_interval);
             }
@@ -9057,24 +9158,7 @@ impl ProxyHttp for PingclairProxy {
         }
 
         if let Ok((upstream, admission)) = selected {
-            // 🔁 Attempts beyond the first. A rising retry rate against a flat
-            // error rate is a backend degrading while the proxy hides it —
-            // users are fine, the origin is not, and nothing else says so.
-            if metrics::enabled() && ctx.retry_attempts > 0 {
-                let route = ctx
-                    .state
-                    .as_ref()
-                    .and_then(|state| {
-                        ctx.route_index
-                            .and_then(|index| state.config.routes.get(index))
-                            .map(|route| route.path.as_str())
-                    })
-                    .unwrap_or("-");
-                metrics::UPSTREAM_RETRIES_TOTAL
-                    .with_label_values(&[route, "dispatched"])
-                    .inc();
-            }
-            ctx.retry_attempts += 1;
+            record_upstream_attempt(ctx);
             ctx.upstream = Some(upstream.clone());
             ctx.upstream_admission = admission;
 
@@ -11017,3 +11101,51 @@ mod response_cache_tests;
 
 #[cfg(test)]
 mod hash_key_tests;
+
+#[cfg(test)]
+mod map_and_retry_tests {
+    use super::*;
+    use pingclair_core::config::{MapConfig, MapMapping};
+
+    #[test]
+    fn map_regex_capture_is_never_evaluated_as_a_placeholder() {
+        let config = MapConfig {
+            source: "{http.request.header.X-Input}".to_string(),
+            destinations: vec!["{out}".to_string()],
+            mappings: vec![MapMapping {
+                input: None,
+                input_regex: Some("^(.*):(.*)$".to_string()),
+                outputs: vec![Some(
+                    "{http.request.header.X-Prefix}-${1}-$2-$$1".to_string(),
+                )],
+            }],
+            defaults: Vec::new(),
+        };
+        let plan = MapPlan::new(&config).unwrap();
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request
+            .insert_header("X-Secret", "TOP_SECRET_VALUE")
+            .unwrap();
+        request.insert_header("X-Prefix", "$1").unwrap();
+        request
+            .insert_header("X-Input", "{http.request.header.X-Secret}:tail")
+            .unwrap();
+        let mut vars = crate::http_policy::RequestVars::default();
+
+        apply_map(&plan, &request, Some("198.51.100.1"), "https", &mut vars);
+
+        assert_eq!(
+            vars.get("out"),
+            Some("$1-{http.request.header.X-Secret}-tail-$1")
+        );
+    }
+
+    #[test]
+    fn record_upstream_attempt_increments_retry_attempts() {
+        let mut ctx = RequestContext::default();
+        assert_eq!(ctx.retry_attempts, 0);
+        record_upstream_attempt(&mut ctx);
+        record_upstream_attempt(&mut ctx);
+        assert_eq!(ctx.retry_attempts, 2);
+    }
+}

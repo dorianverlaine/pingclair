@@ -773,6 +773,9 @@ pub(crate) fn collect_route_regexes(
 /// relies on: `now` plus the `date` filter (Go layouts) and `include`.
 pub(crate) fn render_template(source: &str, root: &str) -> Result<String, String> {
     use minijinja::{Environment, Error, ErrorKind};
+    use std::io::Read as _;
+
+    const MAX_INCLUDE_BYTES: u64 = 1024 * 1024;
 
     let source = normalize_variable_calls(&normalize_filter_calls(source));
     let root_owned = root.to_string();
@@ -783,8 +786,46 @@ pub(crate) fn render_template(source: &str, root: &str) -> Result<String, String
     });
     let include_root = root_owned.clone();
     env.add_function("include", move |path: String| {
-        let target = std::path::Path::new(&include_root).join(path.trim_start_matches('/'));
-        std::fs::read_to_string(&target)
+        let root_path = std::path::Path::new(&include_root);
+        let target =
+            pingclair_core::percent::resolve_under_root(root_path, &path).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    "template include path escapes root",
+                )
+            })?;
+        let canonical_root = std::fs::canonicalize(root_path)
+            .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))?;
+        let canonical_target = std::fs::canonicalize(&target)
+            .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "template include path escapes root",
+            ));
+        }
+        let file = std::fs::File::open(&canonical_target)
+            .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))?;
+        if !meta.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "template include target is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_INCLUDE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))?;
+        if bytes.len() as u64 > MAX_INCLUDE_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "template include exceeds maximum size",
+            ));
+        }
+        String::from_utf8(bytes)
             .map_err(|error| Error::new(ErrorKind::InvalidOperation, error.to_string()))
     });
     let template = env
@@ -970,5 +1011,42 @@ pub(super) fn collect_rate_limit_guards(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod template_include_tests {
+    use super::render_template;
+
+    #[test]
+    fn include_allows_in_root_partial_and_rejects_traversal_and_oversized_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("www");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(parent.path().join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(root.join("part.html"), "in-root-ok").unwrap();
+        std::fs::write(root.join("huge.txt"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        std::fs::create_dir(root.join("subdir")).unwrap();
+
+        let root_str = root.to_str().unwrap();
+        assert_eq!(
+            render_template("{{include \"/part.html\"}}", root_str).unwrap(),
+            "in-root-ok"
+        );
+        assert_eq!(
+            render_template("{{include \"part.html\"}}", root_str).unwrap(),
+            "in-root-ok"
+        );
+        assert!(render_template("{{include \"../secret.txt\"}}", root_str).is_err());
+        assert!(render_template("{{include \"/etc/passwd\"}}", root_str).is_err());
+        assert!(render_template("{{include \"/huge.txt\"}}", root_str).is_err());
+        assert!(render_template("{{include \"/subdir\"}}", root_str).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(parent.path().join("secret.txt"), root.join("link.txt"))
+                .unwrap();
+            assert!(render_template("{{include \"/link.txt\"}}", root_str).is_err());
+        }
     }
 }

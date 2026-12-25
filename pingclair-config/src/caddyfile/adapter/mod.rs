@@ -400,13 +400,25 @@ pub(super) fn expand_directives(
     directives: Vec<Directive>,
     base: Option<&std::path::Path>,
 ) -> Result<Vec<Directive>, AdapterError> {
+    expand_directives_with(directives, base, true)
+}
+
+fn expand_directives_with(
+    directives: Vec<Directive>,
+    base: Option<&std::path::Path>,
+    allow_file_imports: bool,
+) -> Result<Vec<Directive>, AdapterError> {
     let (named, directives) = collect_named_routes(directives)?;
     let (mut snippets, remaining) = collect_snippets(directives)?;
     // 📦 Snippets, files, globs, arguments and cycle detection all live in
     // `self::imports` now; the old expansion only knew about snippets, so
     // `import ./part.conf` failed with "undefined snippet" — a message about the
     // wrong concept entirely.
-    let mut context = self::imports::ImportContext::new(base);
+    let mut context = if allow_file_imports {
+        self::imports::ImportContext::new(base)
+    } else {
+        self::imports::ImportContext::new_restricted()
+    };
     let expanded = self::imports::expand(remaining, &mut snippets, &mut context)?;
     expand_named_routes(expanded, &named, &mut Vec::new())
 }
@@ -423,6 +435,13 @@ pub fn adapt_from(
 ) -> Result<Ast, AdapterError> {
     // Pass 1: Snippet collection + import expansion + single-site normalization
     let expanded = expand_directives(directives, base)?;
+    let expanded = coalesce_bare_single_site(expanded)?;
+    adapt_coalesced(expanded)
+}
+
+/// 🛡️ Adapts directives for untrusted callers with all filesystem `import`s disabled.
+pub fn adapt_restricted(directives: Vec<Directive>) -> Result<Ast, AdapterError> {
+    let expanded = expand_directives_with(directives, None, false)?;
     let expanded = coalesce_bare_single_site(expanded)?;
     adapt_coalesced(expanded)
 }

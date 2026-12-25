@@ -1065,11 +1065,16 @@ fn process_qpack_decoder_stream<F: BufFactory>(
 ) -> Result<()> {
     let mut consumed = 0;
     while let Some(&first) = streams.decoder_stream_buf.get(consumed) {
-        let (prefix_bits, is_increment) = match first >> 6 {
-            0 => (6, true),
-            1 => (7, false),
-            2 => (6, false),
-            _ => return qpack_stream_error(conn, Error::QpackDecoderStreamError),
+        // RFC 9204 §4.4:
+        //   00xxxxxx: Insert Count Increment (6-bit prefix, must be non-zero)
+        //   01xxxxxx: Stream Cancellation (6-bit prefix)
+        //   1xxxxxxx: Section Acknowledgment (7-bit prefix)
+        let (prefix_bits, is_increment) = if first & 0x80 != 0 {
+            (7, false)
+        } else if first & 0x40 != 0 {
+            (6, false)
+        } else {
+            (6, true)
         };
 
         let (value, len) = match qpack_integer(&streams.decoder_stream_buf[consumed..], prefix_bits)
@@ -6081,6 +6086,54 @@ mod tests {
         let stats = s.server.stats();
         assert_eq!(stats.qpack_encoder_stream_recv_bytes, 20);
         assert_eq!(stats.qpack_decoder_stream_recv_bytes, 20);
+    }
+
+    #[test]
+    /// RFC 9204 §4.4 decoder instruction prefixes are dispatched correctly.
+    fn qpack_decoder_rfc9204_instructions_accepted() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let d_stream_id = s.client.local_qpack_streams.decoder_stream_id.unwrap();
+        let d = [
+            0x01, // Insert Count Increment = 1 (00xxxxxx, 6-bit prefix)
+            0x3f, 0x00, // Insert Count Increment = 63 (multi-byte)
+            0x40, // Stream Cancellation = 0 (01xxxxxx, 6-bit prefix)
+            0x7f, 0x01, // Stream Cancellation = 64 (multi-byte)
+            0x80, // Section Acknowledgment = 0 (1xxxxxxx, 7-bit prefix)
+            0xbf, // Section Acknowledgment = 63 (single byte, 7-bit prefix)
+            0xc0, // Section Acknowledgment = 64 (top bits 11)
+            0xff, 0x01, // Section Acknowledgment = 128 (multi-byte, top bits 11)
+        ];
+
+        s.pipe.client.stream_send(d_stream_id, &d, false).unwrap();
+        s.advance().ok();
+
+        assert_eq!(Err(Error::Done), s.server.poll(&mut s.pipe.server));
+        assert!(s.server.peer_qpack_streams.decoder_stream_buf.is_empty());
+        assert_eq!(
+            s.server.stats().qpack_decoder_stream_recv_bytes,
+            d.len() as u64
+        );
+    }
+
+    #[test]
+    /// RFC 9204 §4.4.3 forbids an Insert Count Increment of zero.
+    fn qpack_decoder_zero_increment_rejected() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let d_stream_id = s.client.local_qpack_streams.decoder_stream_id.unwrap();
+        s.pipe
+            .client
+            .stream_send(d_stream_id, &[0x00], false)
+            .unwrap();
+        s.advance().ok();
+
+        assert_eq!(
+            Err(Error::QpackDecoderStreamError),
+            s.server.poll(&mut s.pipe.server)
+        );
     }
 
     #[test]

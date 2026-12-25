@@ -1556,163 +1556,422 @@ pub enum Matcher {
     Not(Box<Matcher>),
 }
 
+/// 🛡️ Maximum nesting depth allowed when deserializing recursive `and`, `or`,
+/// and `not` matchers (including legacy `0.1.7` sequence pairs).
+const MAX_MATCHER_DEPTH: usize = 32;
+
+fn matcher_depth_error<E: serde::de::Error>() -> E {
+    E::custom(format!(
+        "matcher nesting exceeds maximum depth of {MAX_MATCHER_DEPTH}"
+    ))
+}
+
 impl<'de> Deserialize<'de> for Matcher {
     /// Reads the tagged form, falling back to the shapes a `0.1.7` config
-    /// could hold.
+    /// could hold, without `#[serde(untagged)]` recursion.
     ///
-    /// The two forms cannot be confused: a tagged matcher is a map whose only
-    /// key is a variant name, and no legacy shape has a key called `path`,
-    /// `host`, `not`, and so on. The tagged form is tried first so a config
-    /// that has been rewritten always wins.
+    /// Every recursive descent (`and`, `or`, `not`, and legacy sequence pairs)
+    /// carries an explicit depth counter bounded by [`MAX_MATCHER_DEPTH`], so
+    /// deeply nested inputs fail with a serde error instead of overflowing the
+    /// stack.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        // Mirrors `Matcher` purely to borrow serde's derived externally
-        // tagged reader. Kept inside the function so the two lists cannot
-        // drift apart unnoticed and so it never reaches the public API.
+        serde::de::DeserializeSeed::deserialize(MatcherSeed { depth: 0 }, deserializer)
+    }
+}
+
+struct MatcherSeed {
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for MatcherSeed {
+    type Value = Matcher;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_MATCHER_DEPTH {
+            return Err(matcher_depth_error());
+        }
+        deserializer.deserialize_any(MatcherVisitor { depth: self.depth })
+    }
+}
+
+struct PairSeed {
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PairSeed {
+    type Value = (Box<Matcher>, Box<Matcher>);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_MATCHER_DEPTH {
+            return Err(matcher_depth_error());
+        }
+        deserializer.deserialize_tuple(2, PairVisitor { depth: self.depth })
+    }
+}
+
+struct PairVisitor {
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for PairVisitor {
+    type Value = (Box<Matcher>, Box<Matcher>);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a pair of matchers")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let left = seq
+            .next_element_seed(MatcherSeed { depth: self.depth })?
+            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let right = seq
+            .next_element_seed(MatcherSeed { depth: self.depth })?
+            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(3, &self));
+        }
+        Ok((Box::new(left), Box::new(right)))
+    }
+}
+
+enum SeqElem {
+    Str(String),
+    Matcher(Matcher),
+}
+
+struct SeqElemSeed {
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for SeqElemSeed {
+    type Value = SeqElem;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(SeqElemVisitor { depth: self.depth })
+    }
+}
+
+struct SeqElemVisitor {
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for SeqElemVisitor {
+    type Value = SeqElem;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a host string or a nested matcher")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(SeqElem::Str(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(SeqElem::Str(value))
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        if self.depth > MAX_MATCHER_DEPTH {
+            return Err(matcher_depth_error());
+        }
+        MatcherVisitor { depth: self.depth }
+            .visit_map(map)
+            .map(SeqElem::Matcher)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        if self.depth > MAX_MATCHER_DEPTH {
+            return Err(matcher_depth_error());
+        }
+        MatcherVisitor { depth: self.depth }
+            .visit_seq(seq)
+            .map(SeqElem::Matcher)
+    }
+}
+
+struct MatcherVisitor {
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for MatcherVisitor {
+    type Value = Matcher;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "a tagged matcher such as {\"path\": {\"patterns\": [\"/api/*\"]}}, or a 0.1.7 untagged matcher",
+        )
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let Some(first) = seq.next_element_seed(SeqElemSeed {
+            depth: self.depth + 1,
+        })?
+        else {
+            return Ok(Matcher::Host(Vec::new()));
+        };
+
+        match first {
+            SeqElem::Str(first_host) => {
+                let mut hosts = vec![first_host];
+                while let Some(host) = seq.next_element::<String>()? {
+                    hosts.push(host);
+                }
+                Ok(Matcher::Host(hosts))
+            }
+            SeqElem::Matcher(left) => {
+                let right = seq
+                    .next_element_seed(MatcherSeed {
+                        depth: self.depth + 1,
+                    })?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &"a pair of matchers"))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(3, &"a pair of matchers"));
+                }
+                Ok(Matcher::And(Box::new(left), Box::new(right)))
+            }
+        }
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
         #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Tagged {
-            Path {
-                patterns: Vec<String>,
-            },
-            Header {
-                name: String,
-                condition: MatcherCondition,
-            },
-            Method {
-                methods: Vec<String>,
-            },
-            Query {
-                name: String,
-                condition: MatcherCondition,
-            },
-            Host(Vec<String>),
-            RemoteIp(Vec<String>),
-            ClientIp(Vec<String>),
-            Protocol(Vec<String>),
-            Vars {
-                name: String,
-                values: Vec<String>,
-            },
-            PathRegexp {
-                name: Option<String>,
-                pattern: String,
-            },
-            HeaderRegexp {
-                name: Option<String>,
-                field: String,
-                pattern: String,
-            },
-            File {
-                try_files: Vec<String>,
-                // 📂 These three mirror the real `Matcher::File` fields that
-                // serialize as absent when unset (`Option::is_none` /
-                // `Vec::is_empty`), so the reader must default them. Without
-                // this, the document a `php_fastcgi` compile produces cannot
-                // be read back: `/load` refused it as "a tagged matcher".
-                #[serde(default)]
-                root: Option<String>,
-                #[serde(default)]
-                try_policy: Option<String>,
-                #[serde(default)]
-                split_path: Vec<String>,
-            },
-            MaxmindGeolocation(MaxmindGeolocationMatcher),
-            And(Box<Matcher>, Box<Matcher>),
-            Or(Box<Matcher>, Box<Matcher>),
-            Not(Box<Matcher>),
+        struct PathPayload {
+            patterns: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct NameConditionPayload {
+            name: String,
+            condition: MatcherCondition,
+        }
+        #[derive(Deserialize)]
+        struct MethodPayload {
+            methods: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct VarsPayload {
+            name: String,
+            values: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct PathRegexpPayload {
+            name: Option<String>,
+            pattern: String,
+        }
+        #[derive(Deserialize)]
+        struct HeaderRegexpPayload {
+            name: Option<String>,
+            field: String,
+            pattern: String,
+        }
+        #[derive(Deserialize)]
+        struct FilePayload {
+            try_files: Vec<String>,
+            // 📂 Mirror `Matcher::File` optional fields that serialize as absent
+            // when unset so `php_fastcgi` output round-trips through `/load`.
+            #[serde(default)]
+            root: Option<String>,
+            #[serde(default)]
+            try_policy: Option<String>,
+            #[serde(default)]
+            split_path: Vec<String>,
         }
 
-        /// The shapes a `0.1.7` config could actually contain.
-        ///
-        /// Deliberately *not* one variant per matcher: several matchers
-        /// shared a shape back then, and the reading below reproduces the
-        /// one `0.1.7` performed rather than guessing at the author's
-        /// intent. A file that has always been read as a `Header` must not
-        /// quietly start behaving as a `Query` because this code now knows
-        /// the difference — the tagged form is how you say which you meant.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Legacy {
-            Path {
-                patterns: Vec<String>,
-            },
-            Method {
-                methods: Vec<String>,
-            },
-            /// Also how a `Query` was written; `0.1.7` read it as a `Header`.
-            Header {
-                name: String,
-                condition: MatcherCondition,
-            },
-            /// Also how `RemoteIp` and `Protocol` were written.
-            Host(Vec<String>),
-            /// Also how an `Or` was written.
-            And(Box<Matcher>, Box<Matcher>),
-        }
+        let Some(first_key) = map.next_key::<String>()? else {
+            return Err(serde::de::Error::invalid_length(0, &self));
+        };
 
-        #[derive(Deserialize)]
-        #[serde(
-            untagged,
-            expecting = "a tagged matcher such as {\"path\": {\"patterns\": [\"/api/*\"]}}, or a 0.1.7 untagged matcher"
-        )]
-        enum Repr {
-            Tagged(Tagged),
-            Legacy(Legacy),
-        }
-
-        Ok(match Repr::deserialize(deserializer)? {
-            Repr::Tagged(Tagged::Path { patterns }) => Matcher::Path { patterns },
-            Repr::Tagged(Tagged::Header { name, condition }) => Matcher::Header { name, condition },
-            Repr::Tagged(Tagged::Method { methods }) => Matcher::Method { methods },
-            Repr::Tagged(Tagged::Query { name, condition }) => Matcher::Query { name, condition },
-            Repr::Tagged(Tagged::Host(hosts)) => Matcher::Host(hosts),
-            Repr::Tagged(Tagged::RemoteIp(ips)) => {
+        let tagged = match first_key.as_str() {
+            "path" => {
+                let payload: PathPayload = map.next_value()?;
+                Some(Matcher::Path {
+                    patterns: payload.patterns,
+                })
+            }
+            "header" => {
+                let payload: NameConditionPayload = map.next_value()?;
+                Some(Matcher::Header {
+                    name: payload.name,
+                    condition: payload.condition,
+                })
+            }
+            "method" => {
+                let payload: MethodPayload = map.next_value()?;
+                Some(Matcher::Method {
+                    methods: payload.methods,
+                })
+            }
+            "query" => {
+                let payload: NameConditionPayload = map.next_value()?;
+                Some(Matcher::Query {
+                    name: payload.name,
+                    condition: payload.condition,
+                })
+            }
+            "host" => Some(Matcher::Host(map.next_value()?)),
+            "remote_ip" => {
                 // 🚫 Parsed after the shape is recognized, so a bad range is
                 // reported by name instead of as "not a matcher at all".
-                Matcher::RemoteIp(IpRanges::parse(ips).map_err(serde::de::Error::custom)?)
+                let ips: Vec<String> = map.next_value()?;
+                Some(Matcher::RemoteIp(
+                    IpRanges::parse(ips).map_err(serde::de::Error::custom)?,
+                ))
             }
-            Repr::Tagged(Tagged::ClientIp(ips)) => {
-                Matcher::ClientIp(IpRanges::parse(ips).map_err(serde::de::Error::custom)?)
+            "client_ip" => {
+                let ips: Vec<String> = map.next_value()?;
+                Some(Matcher::ClientIp(
+                    IpRanges::parse(ips).map_err(serde::de::Error::custom)?,
+                ))
             }
-            Repr::Tagged(Tagged::Protocol(protocols)) => Matcher::Protocol(protocols),
-            Repr::Tagged(Tagged::Vars { name, values }) => Matcher::Vars { name, values },
-            Repr::Tagged(Tagged::PathRegexp { name, pattern }) => {
-                Matcher::PathRegexp { name, pattern }
+            "protocol" => Some(Matcher::Protocol(map.next_value()?)),
+            "vars" => {
+                let payload: VarsPayload = map.next_value()?;
+                Some(Matcher::Vars {
+                    name: payload.name,
+                    values: payload.values,
+                })
             }
-            Repr::Tagged(Tagged::HeaderRegexp {
-                name,
-                field,
-                pattern,
-            }) => Matcher::HeaderRegexp {
-                name,
-                field,
-                pattern,
-            },
-            Repr::Tagged(Tagged::File {
-                try_files,
-                root,
-                try_policy,
-                split_path,
-            }) => Matcher::File {
-                try_files,
-                root,
-                try_policy,
-                split_path,
-            },
-            Repr::Tagged(Tagged::MaxmindGeolocation(geo)) => Matcher::MaxmindGeolocation(geo),
-            Repr::Tagged(Tagged::And(left, right)) => Matcher::And(left, right),
-            Repr::Tagged(Tagged::Or(left, right)) => Matcher::Or(left, right),
-            Repr::Tagged(Tagged::Not(inner)) => Matcher::Not(inner),
+            "path_regexp" => {
+                let payload: PathRegexpPayload = map.next_value()?;
+                Some(Matcher::PathRegexp {
+                    name: payload.name,
+                    pattern: payload.pattern,
+                })
+            }
+            "header_regexp" => {
+                let payload: HeaderRegexpPayload = map.next_value()?;
+                Some(Matcher::HeaderRegexp {
+                    name: payload.name,
+                    field: payload.field,
+                    pattern: payload.pattern,
+                })
+            }
+            "file" => {
+                let payload: FilePayload = map.next_value()?;
+                Some(Matcher::File {
+                    try_files: payload.try_files,
+                    root: payload.root,
+                    try_policy: payload.try_policy,
+                    split_path: payload.split_path,
+                })
+            }
+            "maxmind_geolocation" => Some(Matcher::MaxmindGeolocation(map.next_value()?)),
+            "and" => {
+                let (left, right) = map.next_value_seed(PairSeed {
+                    depth: self.depth + 1,
+                })?;
+                Some(Matcher::And(left, right))
+            }
+            "or" => {
+                let (left, right) = map.next_value_seed(PairSeed {
+                    depth: self.depth + 1,
+                })?;
+                Some(Matcher::Or(left, right))
+            }
+            "not" => {
+                let inner = map.next_value_seed(MatcherSeed {
+                    depth: self.depth + 1,
+                })?;
+                Some(Matcher::Not(Box::new(inner)))
+            }
+            _ => None,
+        };
 
-            Repr::Legacy(Legacy::Path { patterns }) => Matcher::Path { patterns },
-            Repr::Legacy(Legacy::Method { methods }) => Matcher::Method { methods },
-            Repr::Legacy(Legacy::Header { name, condition }) => Matcher::Header { name, condition },
-            Repr::Legacy(Legacy::Host(hosts)) => Matcher::Host(hosts),
-            Repr::Legacy(Legacy::And(left, right)) => Matcher::And(left, right),
-        })
+        if let Some(matcher) = tagged {
+            if let Some(extra) = map.next_key::<String>()? {
+                return Err(serde::de::Error::custom(format!(
+                    "unexpected extra field `{extra}` in `{first_key}` matcher"
+                )));
+            }
+            return Ok(matcher);
+        }
+
+        // Legacy `0.1.7` untagged map shapes: `{patterns}`, `{methods}`, or
+        // `{name, condition}` (always read as `Header`, matching `0.1.7`).
+        let mut patterns: Option<Vec<String>> = None;
+        let mut methods: Option<Vec<String>> = None;
+        let mut name: Option<String> = None;
+        let mut condition: Option<MatcherCondition> = None;
+
+        let mut current_key = Some(first_key);
+        while let Some(key) = match current_key.take() {
+            Some(key) => Some(key),
+            None => map.next_key::<String>()?,
+        } {
+            match key.as_str() {
+                "patterns" => {
+                    if patterns.is_some() {
+                        return Err(serde::de::Error::duplicate_field("patterns"));
+                    }
+                    patterns = Some(map.next_value()?);
+                }
+                "methods" => {
+                    if methods.is_some() {
+                        return Err(serde::de::Error::duplicate_field("methods"));
+                    }
+                    methods = Some(map.next_value()?);
+                }
+                "name" => {
+                    if name.is_some() {
+                        return Err(serde::de::Error::duplicate_field("name"));
+                    }
+                    name = Some(map.next_value()?);
+                }
+                "condition" => {
+                    if condition.is_some() {
+                        return Err(serde::de::Error::duplicate_field("condition"));
+                    }
+                    condition = Some(map.next_value()?);
+                }
+                other => {
+                    return Err(serde::de::Error::custom(format!(
+                        "unknown matcher key `{other}`"
+                    )));
+                }
+            }
+        }
+
+        match (patterns, methods, name, condition) {
+            (Some(patterns), None, None, None) => Ok(Matcher::Path { patterns }),
+            (None, Some(methods), None, None) => Ok(Matcher::Method { methods }),
+            (None, None, Some(name), Some(condition)) => Ok(Matcher::Header { name, condition }),
+            (None, None, Some(_), None) => Err(serde::de::Error::missing_field("condition")),
+            (None, None, None, Some(_)) => Err(serde::de::Error::missing_field("name")),
+            _ => Err(serde::de::Error::custom(
+                "legacy matcher must contain only `patterns`, only `methods`, or `name` and `condition`",
+            )),
+        }
     }
 }
 
@@ -2415,9 +2674,15 @@ pub struct JwtConfig {
     /// 🏛️ Accepted `iss` claim values; empty disables issuer matching.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issuers: Vec<String>,
-    /// 🎯 Accepted `aud` claim values; empty disables audience matching.
+    /// 🎯 Accepted `aud` claim values; required unless `allow_any_audience` is true.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audiences: Vec<String>,
+    /// ⚠️ Explicitly disables `iss` claim verification when `issuers` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_any_issuer: bool,
+    /// ⚠️ Explicitly disables `aud` claim verification when `audiences` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_any_audience: bool,
     /// ⏱️ Allowed clock skew for `exp` and `nbf` in milliseconds (default 30s).
     #[serde(default = "default_jwt_clock_skew_ms")]
     pub clock_skew_ms: u64,
@@ -2442,6 +2707,8 @@ impl Default for JwtConfig {
             algorithms: Vec::new(),
             issuers: Vec::new(),
             audiences: Vec::new(),
+            allow_any_issuer: false,
+            allow_any_audience: false,
             clock_skew_ms: default_jwt_clock_skew_ms(),
             jwks_refresh_interval_ms: default_jwt_refresh_interval_ms(),
             jwks_timeout_ms: default_jwt_timeout_ms(),
@@ -2464,6 +2731,8 @@ impl std::fmt::Debug for JwtConfig {
             .field("algorithms", &self.algorithms)
             .field("issuers", &self.issuers)
             .field("audiences", &self.audiences)
+            .field("allow_any_issuer", &self.allow_any_issuer)
+            .field("allow_any_audience", &self.allow_any_audience)
             .field("clock_skew_ms", &self.clock_skew_ms)
             .field("jwks_refresh_interval_ms", &self.jwks_refresh_interval_ms)
             .field("jwks_timeout_ms", &self.jwks_timeout_ms)
@@ -3795,6 +4064,12 @@ pub struct AdminConfig {
     /// unusable from the command line for no security gain.
     #[serde(default)]
     pub enforce_origin: bool,
+
+    /// ⚠️ Explicitly permits binding the plaintext HTTP Admin API to a
+    /// non-loopback address, exposing bearer keys and configuration traffic in
+    /// the clear. Prefer loopback, a Unix socket, or an SSH/TLS tunnel.
+    #[serde(default)]
+    pub insecure_allow_plaintext_remote_admin: bool,
 }
 
 /// 🔎 The options an addressed `servers` block set for one normalized address.
@@ -4831,6 +5106,59 @@ mod tests {
         // one array level.
         let deep = format!("{}{}", "[".repeat(400), "]".repeat(400));
         assert!(serde_json::from_str::<Matcher>(&deep).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_recursive_matchers_fail_at_max_depth() {
+        let leaf = serde_json::json!({ "path": { "patterns": ["/a"] } });
+
+        let mut at_limit = leaf.clone();
+        for _ in 0..MAX_MATCHER_DEPTH {
+            at_limit = serde_json::json!({ "not": at_limit });
+        }
+        assert!(
+            serde_json::from_value::<Matcher>(at_limit.clone()).is_ok(),
+            "depth {MAX_MATCHER_DEPTH} should remain accepted"
+        );
+
+        let over_limit = serde_json::json!({ "not": at_limit });
+        let err = serde_json::from_value::<Matcher>(over_limit)
+            .expect_err("depth over MAX_MATCHER_DEPTH must be rejected");
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "unexpected error: {err}"
+        );
+
+        let over_limit_json = format!(
+            "{}{}{}",
+            r#"{"not":"#.repeat(MAX_MATCHER_DEPTH + 1),
+            r#"{"path":{"patterns":["/a"]}}"#,
+            "}".repeat(MAX_MATCHER_DEPTH + 1)
+        );
+        let err = serde_json::from_str::<Matcher>(&over_limit_json)
+            .expect_err("deep `not` JSON must be rejected");
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "unexpected error: {err}"
+        );
+
+        let mut over_and = leaf.clone();
+        for _ in 0..=MAX_MATCHER_DEPTH {
+            over_and = serde_json::json!({ "and": [over_and, leaf] });
+        }
+        assert!(serde_json::from_value::<Matcher>(over_and).is_err());
+
+        let mut over_or = leaf.clone();
+        for _ in 0..=MAX_MATCHER_DEPTH {
+            over_or = serde_json::json!({ "or": [over_or, leaf] });
+        }
+        assert!(serde_json::from_value::<Matcher>(over_or).is_err());
+
+        let mut over_legacy_and = leaf.clone();
+        for _ in 0..=MAX_MATCHER_DEPTH {
+            over_legacy_and = serde_json::json!([over_legacy_and, leaf]);
+        }
+        assert!(serde_json::from_value::<Matcher>(over_legacy_and).is_err());
     }
 
     #[test]

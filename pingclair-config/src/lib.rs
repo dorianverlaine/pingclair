@@ -65,7 +65,23 @@ pub fn compile(source: &str) -> Result<PingclairConfig, FullCompileError> {
 /// `validate` and `run` still refuse those documents, because they are the
 /// paths that have to honour them.
 pub fn adapt(source: &str) -> Result<PingclairConfig, FullCompileError> {
-    compile_named_with(source, None, false)
+    compile_named_with(source, None, false, true)
+}
+
+/// 🛡️ Adapts a Pingclairfile for untrusted/API callers without validating it.
+///
+/// Disables `{$ENV}` environment variable expansion and all filesystem
+/// `import`s (both relative and absolute).
+pub fn adapt_restricted(source: &str) -> Result<PingclairConfig, FullCompileError> {
+    compile_named_with(source, None, false, false)
+}
+
+/// 🛡️ Compiles and validates a Pingclairfile for untrusted/API callers.
+///
+/// Disables `{$ENV}` environment variable expansion and all filesystem
+/// `import`s (both relative and absolute).
+pub fn compile_restricted(source: &str) -> Result<PingclairConfig, FullCompileError> {
+    compile_named_with(source, None, true, false)
 }
 
 /// 📄 The same, for a file: `.json` is parsed, anything else is adapted.
@@ -130,29 +146,34 @@ pub fn compile_named(
     source: &str,
     name: Option<&Path>,
 ) -> Result<PingclairConfig, FullCompileError> {
-    compile_named_with(source, name, true)
+    compile_named_with(source, name, true, true)
 }
 
-/// 🔧 One implementation, two callers: `compile*` validates, `adapt*` does not.
+/// 🔧 One implementation, two axes: `compile*` validates (`adapt*` does not),
+/// and `allow_unrestricted` enables `{$ENV}` expansion and filesystem imports.
 fn compile_named_with(
     source: &str,
     name: Option<&Path>,
     validate: bool,
+    allow_unrestricted: bool,
 ) -> Result<PingclairConfig, FullCompileError> {
     // 🧩 Parse and analyze the human-readable configuration. The file's own
     // directory goes with it, because a relative `import` resolves against the
     // importing file rather than the working directory — a configuration that
     // works when started from its own directory and fails from anywhere else is
     // worse than one that never worked.
-    let ast = caddyfile::parser::compile_from(source, name.and_then(|p| p.parent())).map_err(
-        |error| match name {
-            Some(path) => FullCompileError::InFile {
-                path: path.display().to_string(),
-                source: Box::new(error.into()),
-            },
-            None => error.into(),
+    let ast = if allow_unrestricted {
+        caddyfile::parser::compile_from(source, name.and_then(|p| p.parent()))
+    } else {
+        caddyfile::parser::compile_restricted(source)
+    }
+    .map_err(|error| match name {
+        Some(path) => FullCompileError::InFile {
+            path: path.display().to_string(),
+            source: Box::new(error.into()),
         },
-    )?;
+        None => error.into(),
+    })?;
 
     // 🏗️ Compile the typed tree and enforce cross-field invariants.
     let config = compile_ast(&ast)?;
@@ -181,7 +202,7 @@ fn compile_file_with(path: &Path, validate: bool) -> Result<PingclairConfig, Ful
         }
         Ok(config)
     } else {
-        compile_named_with(&source, Some(path), validate)
+        compile_named_with(&source, Some(path), validate, true)
     }
 }
 
@@ -278,7 +299,7 @@ fn compile_source_unvalidated(
         compiler::normalize_global_options(&mut config);
         Ok(config)
     } else {
-        compile_named_with(source, Some(path), false)
+        compile_named_with(source, Some(path), false, true)
     }
 }
 
@@ -2963,13 +2984,41 @@ mod directory_merge_tests {
     #[test]
     fn jwt_from_headers_are_collected_from_nested_handlers() {
         let config = compile(
-            "http://127.0.0.1:8080 {\n    handle_path /api/* {\n        jwt {\n            from_header X-Assertion\n            secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        }\n        respond \"ok\"\n    }\n}",
+            "http://127.0.0.1:8080 {\n    handle_path /api/* {\n        jwt {\n            from_header X-Assertion\n            secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n            issuer https://id.example.test\n            audience api\n        }\n        respond \"ok\"\n    }\n}",
         )
         .expect("the nested jwt configuration must compile");
         assert_eq!(
             crate::compiler::jwt_token_headers(&config),
             vec!["X-Assertion".to_string()]
         );
+    }
+
+    /// 🚫 M-15: `jwt` must declare `issuer` and `audience` explicitly unless
+    /// opted out with `allow_any_issuer` / `allow_any_audience`.
+    #[test]
+    fn jwt_requires_issuer_and_audience_unless_opted_out() {
+        let missing_both = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n    }\n    respond \"ok\"\n}",
+        )
+        .expect_err("jwt without issuer must fail closed");
+        assert!(
+            missing_both.to_string().contains("issuer"),
+            "{missing_both}"
+        );
+
+        let missing_aud = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        issuer https://id.example.test\n    }\n    respond \"ok\"\n}",
+        )
+        .expect_err("jwt without audience must fail closed");
+        assert!(
+            missing_aud.to_string().contains("audience"),
+            "{missing_aud}"
+        );
+
+        let opted_out = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        allow_any_issuer\n        allow_any_audience\n    }\n    respond \"ok\"\n}",
+        );
+        assert!(opted_out.is_ok(), "{:?}", opted_out.err());
     }
 
     /// 🚫 A plaintext listener cannot carry a mutual-TLS policy.

@@ -14,6 +14,8 @@ jobs:
     name: Dependency security audit
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_AUDIT_VERSION: "0.22.2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,10 +32,13 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-audit
             ~/.cargo/advisory-db
-          key: cargo-audit-${{ runner.os }}
+          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
 
       - name: Install cargo-audit
-        run: command -v cargo-audit || cargo install cargo-audit --locked --version 0.22.2
+        run: |
+          if [[ "$(cargo-audit --version 2>/dev/null || true)" != "cargo-audit ${CARGO_AUDIT_VERSION}" ]]; then
+            cargo install cargo-audit --locked --version "${CARGO_AUDIT_VERSION}" --force
+          fi
 
       - name: Audit dependencies
         run: python3 scripts/audit-dependencies.py

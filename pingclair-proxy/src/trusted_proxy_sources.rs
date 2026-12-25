@@ -79,6 +79,7 @@ impl TrustedProxyNetworks {
 
     /// Returns whether `address` falls inside any static or currently loaded dynamic CIDR.
     pub fn contains(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
         if self
             .static_networks
             .iter()
@@ -648,9 +649,11 @@ mod tests {
 
         let matcher = TrustedProxyNetworks::default().with_dynamic_snapshots(vec![feed.snapshot()]);
         let old_v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let mapped_v4: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
         let old_v6: IpAddr = "2001:db8:1::42".parse().unwrap();
         let outside: IpAddr = "203.0.113.9".parse().unwrap();
         assert!(matcher.contains(old_v4));
+        assert!(matcher.contains(mapped_v4));
         assert!(matcher.contains(old_v6));
         assert!(!matcher.contains(outside));
 

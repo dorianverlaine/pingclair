@@ -1725,12 +1725,7 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
                     }
                     s.dead = true;
                 }
-                (!s.dead
-                    && (s.pending_headers.is_some()
-                        || s.pending_body_bytes > 0
-                        || s.pending_trailers.is_some()
-                        || (s.body_fin && !s.fin_sent)))
-                    .then_some(*id)
+                stream_needs_flush(s).then_some(*id)
             })
             .collect();
         for stream_id in dirty {
@@ -1789,6 +1784,17 @@ enum TrailerRejection {
     ResetRequired,
 }
 
+/// 🚦 Whether a stream has pending output or a reset that `flush_stream` must
+/// emit even when QUIC send credit is closed.
+fn stream_needs_flush(stream: &StreamState) -> bool {
+    !stream.dead
+        && (stream.abort_requested.is_some()
+            || stream.pending_headers.is_some()
+            || stream.pending_body_bytes > 0
+            || stream.pending_trailers.is_some()
+            || (stream.body_fin && !stream.fin_sent))
+}
+
 /// 🛑 Signals structured cancellation without treating normal stream cleanup as an abort.
 fn cancel_stream_handler(stream: &mut StreamState) {
     if let Some(cancel_tx) = stream.cancel_tx.as_ref() {
@@ -1796,6 +1802,15 @@ fn cancel_stream_handler(stream: &mut StreamState) {
     }
     stream.req_body_tx = None;
     stream.body_read_pending = false;
+}
+
+/// 🛑 Propagates a client `RESET_STREAM` consumed during `recv_body` so the
+/// handler exits instead of hanging with an `InFlight` token.
+fn handle_consumed_stream_reset(stream: &mut StreamState) {
+    cancel_stream_handler(stream);
+    stream.req_stream_finished = true;
+    stream.handler_cancelled = true;
+    stream.dead = true;
 }
 
 /// 🚫 Replaces an uncommitted handler response or requests a reset after commitment.
@@ -2558,7 +2573,12 @@ impl H3App {
         qconn: &mut tokio_quiche::quic::QuicheConnection,
         stream_id: u64,
     ) {
-        let Self { h3, streams, .. } = self;
+        let Self {
+            h3,
+            streams,
+            pending_headers,
+            ..
+        } = self;
         let conn = qconn;
         let Some(h3) = h3.as_mut() else { return };
         let Some(ss) = streams.get_mut(&stream_id) else {
@@ -2597,6 +2617,25 @@ impl H3App {
                     // control moving.
                 }
                 Err(quiche::h3::Error::Done) => break,
+                Err(quiche::h3::Error::TransportError(quiche::Error::StreamReset(code))) => {
+                    // quiche already consumed the reset inside `recv_body`, so
+                    // `poll()` will never deliver `Event::Reset` for this stream.
+                    tracing::debug!(
+                        "H3: request stream {} reset during recv_body ({})",
+                        stream_id,
+                        code
+                    );
+                    pending_headers.settled(stream_id);
+                    handle_consumed_stream_reset(ss);
+                    if !ss.fin_sent {
+                        let _ = conn.stream_shutdown(
+                            stream_id,
+                            quiche::Shutdown::Write,
+                            quiche::h3::WireErrorCode::RequestCancelled as u64,
+                        );
+                    }
+                    return;
+                }
                 Err(e) => {
                     tracing::debug!("H3: recv_body failed on stream {}: {:?}", stream_id, e);
                     break;
@@ -3093,12 +3132,7 @@ fn h3_resolve_try_files(
     addresses: RequestAddresses,
     request_vars: &mut crate::http_policy::RequestVars,
 ) -> Option<String> {
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
@@ -5696,6 +5730,9 @@ async fn stream_h3_subrequest_response(
         .unwrap_or((502, http::HeaderMap::new(), http::Version::HTTP_11));
 
     if let Some(handlers) = response_handlers.filter(|handlers| !handlers.is_empty()) {
+        // 🧹 Strip origin `Connection`-nominated fields before `handle_response`
+        // or `copy_response_headers` reads them (RFC 9110 §7.6.1).
+        strip_connection_named_response_headers(&mut upstream_headers);
         let mut eval_vars = request_vars.clone();
         eval_vars.set("http.reverse_proxy.status_code", status.to_string());
         if let Some(outcome) = crate::http_policy::evaluate_response_handlers(
@@ -5841,16 +5878,7 @@ async fn stream_h3_subrequest_response(
     )];
     for (name, value) in &upstream_headers {
         let lower = name.as_str();
-        if matches!(
-            lower,
-            "connection"
-                | "proxy-connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "te"
-                | "trailer"
-                | "upgrade"
-        ) {
+        if is_h3_hop_by_hop_response_header_lower(lower, &[]) {
             continue;
         }
         headers.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
@@ -7117,6 +7145,21 @@ async fn reverse_proxy_upstream(
                     up_req.insert_header(key.clone(), resolved.as_ref()).ok();
                 }
             }
+            // 🔁 Rewrites run after sets/adds and before deletions, matching
+            // `ProxyService::apply_request_header_ops` in `server.rs`.
+            if !config.headers_up_replace.is_empty() {
+                apply_h3_request_header_replacements(
+                    &mut up_req,
+                    &config.headers_up_replace,
+                    state,
+                    route_index,
+                    state
+                        .proxy_slot(proxy_index)
+                        .and_then(|slot| slot.error_route),
+                    Some(verified_client_ip),
+                    request_vars,
+                );
+            }
             // 🚫 Deletions run after the sets and before the automatic headers
             // below, the order Caddy's `HeaderOps` applies them in, so
             // `header_up -Name` also removes what the client sent.
@@ -7140,6 +7183,10 @@ async fn reverse_proxy_upstream(
                             .headers_up_remove
                             .iter()
                             .any(|key| key.eq_ignore_ascii_case(name))
+                        || config
+                            .headers_up_replace
+                            .iter()
+                            .any(|replacement| replacement.field.eq_ignore_ascii_case(name))
                 })
                 .unwrap_or(false)
         };
@@ -7570,6 +7617,7 @@ async fn reverse_proxy_upstream(
     let mut intercept_status: Option<u16> = None;
     let mut intercept_replacement: Option<crate::http_policy::InterceptedResponse> = None;
     let mut intercept_file: Option<pingclair_static::StreamingFile> = None;
+    let mut eval_vars: Option<crate::http_policy::RequestVars> = None;
     {
         let handlers = state
             .config
@@ -7583,12 +7631,17 @@ async fn reverse_proxy_upstream(
         if !handlers.is_empty()
             && let Some(resp) = session.response_header()
         {
-            let mut eval_vars = request_vars.clone();
+            // 🧹 Strip origin `Connection`-nominated fields before
+            // `handle_response` or `copy_response_headers` reads them
+            // (RFC 9110 §7.6.1), matching H1/H2 `upstream_response_filter`.
+            let mut upstream_headers = resp.headers.clone();
+            strip_connection_named_response_headers(&mut upstream_headers);
+            let vars = eval_vars.insert(request_vars.clone());
             if let Some(outcome) = crate::http_policy::evaluate_response_handlers(
                 handlers,
                 resp.status.as_u16(),
-                &resp.headers,
-                &mut eval_vars,
+                &upstream_headers,
+                vars,
             ) {
                 if let Some(file_server) = outcome.file_server {
                     let mut request_path = effective_uri.to_string();
@@ -7598,7 +7651,7 @@ async fn reverse_proxy_upstream(
                             client_header,
                             Some(verified_client_ip),
                             "https",
-                            &eval_vars,
+                            vars,
                         );
                         request_path = rewrite_uri(
                             &request_path,
@@ -7610,7 +7663,7 @@ async fn reverse_proxy_upstream(
                         );
                     }
                     let root = if file_server.root == "." {
-                        eval_vars.get("root").unwrap_or(".").to_string()
+                        vars.get("root").unwrap_or(".").to_string()
                     } else {
                         file_server.root.clone()
                     };
@@ -7656,6 +7709,7 @@ async fn reverse_proxy_upstream(
     // that cannot be forwarded are dropped (#273). This is the H3 half of the
     // same rule the H1/H2 response filter applies.
 
+    let intercept_vars = eval_vars.as_ref().unwrap_or(request_vars);
     let mut hdrs = Vec::new();
     if let Some(resp) = session.response_header() {
         if let Some(stream) = &intercept_file {
@@ -7683,28 +7737,19 @@ async fn reverse_proxy_upstream(
                     client_header,
                     Some(verified_client_ip),
                     "https",
-                    request_vars,
+                    intercept_vars,
                 );
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    resolved.as_bytes(),
-                ));
+                append_h3_validated_response_header(&mut hdrs, name, resolved.as_ref(), &[], true);
             }
         } else if let Some(replacement) = &intercept_replacement {
-            hdrs.push(quiche::h3::Header::new(
-                b":status",
-                replacement.status.to_string().as_bytes(),
-            ));
-            for (name, value) in &replacement.headers {
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    value.as_bytes(),
-                ));
-            }
-            hdrs.push(quiche::h3::Header::new(
-                b"content-length",
-                replacement.body.len().to_string().as_bytes(),
-            ));
+            hdrs = build_h3_replacement_headers(
+                replacement.status,
+                replacement.body.len(),
+                &replacement.headers,
+                client_header,
+                verified_client_ip,
+                intercept_vars,
+            );
         } else {
             hdrs.push(quiche::h3::Header::new(
                 b":status",
@@ -7717,19 +7762,7 @@ async fn reverse_proxy_upstream(
             let connection_named = crate::http_policy::connection_named_fields(&resp.headers);
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
-                if crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
-                    || matches!(
-                        lower,
-                        "connection"
-                            | "keep-alive"
-                            | "transfer-encoding"
-                            | "te"
-                            | "trailer"
-                            | "upgrade"
-                    )
-                    || connection_named
-                        .iter()
-                        .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+                if is_h3_hop_by_hop_response_header_lower(lower, &connection_named)
                     || intercept_remove
                         .iter()
                         .any(|removed| removed.eq_ignore_ascii_case(lower))
@@ -7744,13 +7777,9 @@ async fn reverse_proxy_upstream(
                     client_header,
                     Some(verified_client_ip),
                     "https",
-                    request_vars,
-                )
-                .into_owned();
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    resolved.as_bytes(),
-                ));
+                    intercept_vars,
+                );
+                append_h3_validated_response_header(&mut hdrs, name, resolved.as_ref(), &[], false);
             }
         }
     } else {
@@ -8195,6 +8224,137 @@ async fn reverse_proxy_upstream(
 // MARK: - Response channel helpers
 
 /// 🧭 Converts H3 response header slice into a `HeaderMap` for matcher/eligibility checks (#360).
+/// 🧹 Removes fields nominated by an origin's `Connection` header before
+/// `handle_response` or `copy_response_headers` reads them (RFC 9110 §7.6.1).
+fn strip_connection_named_response_headers(headers: &mut http::HeaderMap) {
+    for name in crate::http_policy::connection_named_fields(headers) {
+        headers.remove(name.as_ref());
+    }
+}
+
+/// 🚫 Whether a lowercased response field name belongs to the origin hop and
+/// must not be forwarded over HTTP/3 (RFC 9110 §7.6.1 / RFC 9114 §4.2).
+fn is_h3_hop_by_hop_response_header_lower(lower: &str, connection_named: &[Box<str>]) -> bool {
+    crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
+        || matches!(
+            lower,
+            "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade"
+        )
+        || connection_named
+            .iter()
+            .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+}
+
+/// 🛡️ Validates a response header name and value before encoding it for H3,
+/// rejecting control characters (CR/LF/NUL) and hop-by-hop fields.
+fn append_h3_validated_response_header(
+    headers: &mut Vec<quiche::h3::Header>,
+    name: &str,
+    value: &str,
+    origin_connection_named: &[Box<str>],
+    skip_content_length: bool,
+) {
+    let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+        tracing::warn!(header = %name, "🚫 H3 handle_response names an invalid header");
+        return;
+    };
+    let Ok(header_value) = http::HeaderValue::from_str(value) else {
+        tracing::warn!(header = %name, "🚫 H3 handle_response produced an invalid header value");
+        return;
+    };
+    let lower = header_name.as_str();
+    if (skip_content_length && lower == "content-length")
+        || is_h3_hop_by_hop_response_header_lower(lower, origin_connection_named)
+    {
+        return;
+    }
+    headers.push(quiche::h3::Header::new(
+        lower.as_bytes(),
+        header_value.as_bytes(),
+    ));
+}
+
+/// 🧩 Builds validated, hop-by-hop-filtered H3 headers for a
+/// `handle_response` replacement, matching H1/H2 placeholder resolution.
+fn build_h3_replacement_headers(
+    status: u16,
+    body_len: usize,
+    replacement_headers: &BTreeMap<String, String>,
+    request_header: &RequestHeader,
+    verified_client_ip: &str,
+    vars: &crate::http_policy::RequestVars,
+) -> Vec<quiche::h3::Header> {
+    let mut headers = Vec::with_capacity(replacement_headers.len() + 2);
+    headers.push(quiche::h3::Header::new(
+        b":status",
+        status.to_string().as_bytes(),
+    ));
+    for (name, template) in replacement_headers {
+        let resolved = crate::server::resolve_caddy_placeholders(
+            template,
+            request_header,
+            Some(verified_client_ip),
+            "https",
+            vars,
+        );
+        append_h3_validated_response_header(&mut headers, name, resolved.as_ref(), &[], true);
+    }
+    headers.push(quiche::h3::Header::new(
+        b"content-length",
+        body_len.to_string().as_bytes(),
+    ));
+    headers
+}
+
+/// 🔁 Applies `header_up >Field` regex replacements on the outbound H3 request,
+/// matching `ProxyService::apply_request_header_ops` in `server.rs`.
+fn apply_h3_request_header_replacements(
+    target: &mut RequestHeader,
+    replacements: &[pingclair_core::config::HeaderReplacement],
+    state: &ProxyState,
+    route_index: usize,
+    error_route: Option<usize>,
+    verified_client_ip: Option<&str>,
+    request_vars: &crate::http_policy::RequestVars,
+) {
+    for replacement in replacements {
+        let Some((regex, resolved_replacement)) = crate::server::compiled_header_replacement(
+            state,
+            route_index,
+            error_route,
+            replacement,
+            target,
+            verified_client_ip,
+            "https",
+            request_vars,
+        ) else {
+            continue;
+        };
+        let existing: Vec<String> = target
+            .headers
+            .get_all(&replacement.field)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
+        if existing.is_empty() {
+            continue;
+        }
+        let _ = target.remove_header(&replacement.field);
+        for value in existing {
+            let rewritten = regex.replace_all(&value, resolved_replacement.as_str());
+            if target
+                .append_header(replacement.field.clone(), rewritten.as_ref())
+                .is_err()
+            {
+                tracing::warn!(
+                    header = %replacement.field,
+                    "🚫 header_up replacement produced an invalid value"
+                );
+            }
+        }
+    }
+}
+
 fn h3_headers_to_map(headers: &[quiche::h3::Header]) -> http::HeaderMap {
     let mut map = http::HeaderMap::new();
     for header in headers {
@@ -8562,10 +8722,7 @@ async fn send_h3_local_response(
     )];
     for (name, value) in &headers {
         let lower = name.as_str();
-        if matches!(
-            lower,
-            "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade"
-        ) {
+        if is_h3_hop_by_hop_response_header_lower(lower, &[]) {
             continue;
         }
         h3_headers.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
@@ -9493,6 +9650,178 @@ mod tests {
             h3_element_matcher_verdict(Some(&other), &request_header, "/v1", addresses, &mut vars,),
             MatcherVerdict::NoMatch
         );
+    }
+
+    #[test]
+    fn h3_resolve_try_files_falls_back_to_uri_authority() {
+        let mut request_header =
+            RequestHeader::build_no_case(http::Method::GET, b"/missing", None).unwrap();
+        request_header.set_uri("https://api.example.com:8443/missing".parse().unwrap());
+        assert!(request_header.headers.get(http::header::HOST).is_none());
+
+        let addresses = RequestAddresses {
+            client_ip: None,
+            remote_ip: None,
+        };
+        let mut vars = crate::http_policy::RequestVars::default();
+        let files = vec!["/nonexistent-file".to_owned()];
+
+        assert_eq!(
+            h3_resolve_try_files(
+                &files,
+                Some("/tmp"),
+                &request_header,
+                "/missing",
+                addresses,
+                &mut vars,
+            ),
+            None
+        );
+        // `request_authority` resolves the URI authority when `Host` is absent,
+        // matching `h3_element_matcher_verdict`.
+        assert_eq!(
+            authority_host(crate::http_policy::request_authority(&request_header)),
+            "api.example.com"
+        );
+    }
+
+    #[test]
+    fn stream_needs_flush_includes_abort_requested() {
+        let mut stream = StreamState::default();
+        assert!(!stream_needs_flush(&stream));
+
+        stream.abort_requested = Some(quiche::h3::WireErrorCode::RequestCancelled);
+        assert!(stream_needs_flush(&stream));
+
+        stream.dead = true;
+        assert!(!stream_needs_flush(&stream));
+    }
+
+    #[test]
+    fn handle_consumed_stream_reset_cancels_and_terminates_stream() {
+        let (body_tx, mut body_rx) = mpsc::channel::<Bytes>(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut stream = StreamState {
+            req_body_tx: Some(body_tx),
+            cancel_tx: Some(cancel_tx),
+            body_read_pending: true,
+            ..Default::default()
+        };
+
+        handle_consumed_stream_reset(&mut stream);
+
+        assert!(*cancel_rx.borrow());
+        assert!(stream.req_body_tx.is_none());
+        assert!(!stream.body_read_pending);
+        assert!(stream.req_stream_finished);
+        assert!(stream.handler_cancelled);
+        assert!(stream.dead);
+        assert_eq!(
+            body_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn strip_connection_named_response_headers_removes_nominated_fields() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "connection",
+            "close, X-Hop-Secret, X-Other".parse().unwrap(),
+        );
+        headers.insert("x-hop-secret", "sensitive".parse().unwrap());
+        headers.insert("x-other", "drop-me".parse().unwrap());
+        headers.insert("x-keep", "visible".parse().unwrap());
+
+        strip_connection_named_response_headers(&mut headers);
+
+        assert!(headers.get("x-hop-secret").is_none());
+        assert!(headers.get("x-other").is_none());
+        assert_eq!(headers.get("x-keep").unwrap(), "visible");
+    }
+
+    #[test]
+    fn build_h3_replacement_headers_resolves_validates_and_filters() {
+        let mut request_header =
+            RequestHeader::build_no_case(http::Method::GET, b"/item", None).unwrap();
+        request_header
+            .insert_header(http::header::HOST, "api.example.com")
+            .unwrap();
+        let mut vars = crate::http_policy::RequestVars::default();
+        vars.set("tenant", "acme");
+
+        let mut replacement_headers = BTreeMap::new();
+        replacement_headers.insert("X-Tenant".to_owned(), "{http.vars.tenant}".to_owned());
+        replacement_headers.insert("X-Injected-Crlf".to_owned(), "ok\r\nX-Evil: 1".to_owned());
+        replacement_headers.insert("X-Injected-Nul".to_owned(), "ok\0bad".to_owned());
+        replacement_headers.insert("Bad Name".to_owned(), "value".to_owned());
+        replacement_headers.insert("Connection".to_owned(), "x-hop".to_owned());
+        replacement_headers.insert("Keep-Alive".to_owned(), "timeout=5".to_owned());
+        replacement_headers.insert("Proxy-Connection".to_owned(), "keep-alive".to_owned());
+        replacement_headers.insert("Content-Length".to_owned(), "99999".to_owned());
+
+        let built = build_h3_replacement_headers(
+            403,
+            b"denied".len(),
+            &replacement_headers,
+            &request_header,
+            "198.51.100.10",
+            &vars,
+        );
+
+        assert_eq!(h3_values(&built, ":status"), vec!["403"]);
+        assert_eq!(h3_values(&built, "x-tenant"), vec!["acme"]);
+        assert_eq!(h3_values(&built, "content-length"), vec!["6"]);
+        assert!(h3_values(&built, "x-injected-crlf").is_empty());
+        assert!(h3_values(&built, "x-injected-nul").is_empty());
+        assert!(h3_values(&built, "bad name").is_empty());
+        assert!(h3_values(&built, "connection").is_empty());
+        assert!(h3_values(&built, "keep-alive").is_empty());
+        assert!(h3_values(&built, "proxy-connection").is_empty());
+    }
+
+    #[test]
+    fn apply_h3_request_header_replacements_rewrites_existing_values() {
+        let state = proxy_state(HandlerConfig::ReverseProxy(Box::new(ReverseProxyConfig {
+            upstreams: vec!["127.0.0.1:9".to_owned()],
+            headers_up_replace: vec![pingclair_core::config::HeaderReplacement {
+                field: "X-Api".to_owned(),
+                search_regexp: "old-([0-9]+)".to_owned(),
+                replace: "{http.vars.env}-$1".to_owned(),
+            }],
+            ..Default::default()
+        })));
+        let replacements = match &state.config.routes[0].handler {
+            HandlerConfig::ReverseProxy(cfg) => &cfg.headers_up_replace,
+            other => panic!("expected ReverseProxy, got {other:?}"),
+        };
+
+        let mut target = RequestHeader::build_no_case(http::Method::GET, b"/", None).unwrap();
+        target.append_header("X-Api", "old-1").unwrap();
+        target.append_header("X-Api", "old-2").unwrap();
+        target.append_header("X-Other", "unchanged").unwrap();
+
+        let mut vars = crate::http_policy::RequestVars::default();
+        vars.set("env", "prod");
+
+        apply_h3_request_header_replacements(
+            &mut target,
+            replacements,
+            &state,
+            0,
+            None,
+            Some("198.51.100.10"),
+            &vars,
+        );
+
+        let values: Vec<&str> = target
+            .headers
+            .get_all("x-api")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["prod-1", "prod-2"]);
+        assert_eq!(target.headers.get("x-other").unwrap(), "unchanged");
     }
 
     #[test]

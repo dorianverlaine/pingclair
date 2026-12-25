@@ -44,3 +44,12 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+
+[sources]
+# 📦 Only crates.io and the pinned upstream `foundations` repository (used by
+# `vendor/foundations-compat` for `foundations` and `foundations-macros`) are
+# allowed.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/cloudflare/foundations"]

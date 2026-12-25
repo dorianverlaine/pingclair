@@ -735,12 +735,16 @@ pub(super) fn expand_servers_block(
             continue;
         }
         let address = d.args.join(" ");
+        let normalized_address = pingclair_core::config::normalize_listen_addr(&address);
         // 🚫 A duplicate is refused rather than merged: the second block would
         // silently win and the first one's settings would vanish, which is the
         // shape this whole option exists to stop. Upstream refuses it too
         // ("cannot have 'servers' global options with duplicate listener
-        // addresses").
-        if global.listener_options.contains_key(&address) {
+        // addresses"). Compare normalized addresses so `:8080` and `[::]:8080`
+        // cannot bypass the check.
+        if global.listener_options.keys().any(|existing| {
+            pingclair_core::config::normalize_listen_addr(existing) == normalized_address
+        }) {
             return Err(AdapterError::InvalidArgument(
                 "servers".into(),
                 format!("`servers {address}` is declared twice"),
@@ -1478,7 +1482,7 @@ mod admin_origin_tests {
     #[test]
     fn origins_and_enforce_origin_reach_the_config() {
         let config = compile(
-            "{\n    admin :2019 {\n        origins http://admin.example.com\n        enforce_origin\n    }\n}\n\
+            "{\n    admin 127.0.0.1:2019 {\n        origins http://admin.example.com\n        enforce_origin\n    }\n}\n\
              http://:8080 {\n    respond \"ok\"\n}\n",
         )
         .expect("the admin block compiles");
@@ -1487,12 +1491,13 @@ mod admin_origin_tests {
         assert!(admin.enforce_origin);
     }
 
-    /// 🎯 An admin directive with no block keeps working and enforces nothing,
-    /// so adding the feature did not tighten anyone's existing config.
+    /// 🎯 An admin directive with no block keeps working on loopback and enforces
+    /// nothing beyond the loopback-only default.
     #[test]
     fn a_bare_admin_directive_enforces_nothing() {
-        let config = compile("{\n    admin :2019\n}\nhttp://:8080 {\n    respond \"ok\"\n}\n")
-            .expect("compiles");
+        let config =
+            compile("{\n    admin 127.0.0.1:2019\n}\nhttp://:8080 {\n    respond \"ok\"\n}\n")
+                .expect("compiles");
         let admin = config.admin.expect("admin configured");
         assert!(admin.origins.is_empty());
         assert!(!admin.enforce_origin);
@@ -1507,5 +1512,18 @@ mod admin_origin_tests {
         )
         .expect_err("an empty allow list must not compile");
         assert!(error.to_string().contains("origin"));
+    }
+
+    /// 🚫 `:8080` and `[::]:8080` normalize to the same listener, so two
+    /// `servers` blocks spelling them differently must collide and be refused.
+    #[test]
+    fn duplicate_servers_blocks_with_equivalent_normalized_addresses_are_rejected() {
+        let error = compile(
+            "{\n    servers :8080 {\n        protocols h1 h2\n    }\n    \
+             servers [::]:8080 {\n        protocols h1\n    }\n}\n\
+             http://:8080 {\n    respond \"ok\"\n}\n",
+        )
+        .expect_err("`:8080` and `[::]:8080` must conflict");
+        assert!(error.to_string().contains("declared twice"), "{error}");
     }
 }

@@ -53,10 +53,10 @@ jobs:
           profile: release
           cache-scope: rust-ci-full
           cargo-home: /usr/local/cargo
-          r2-endpoint: ${{ vars.R2_CACHE_ENDPOINT }}
-          r2-bucket: ${{ vars.R2_CACHE_BUCKET }}
-          r2-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
-          r2-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ github.ref == 'refs/heads/main' && vars.R2_CACHE_ENDPOINT || '' }}
+          r2-bucket: ${{ github.ref == 'refs/heads/main' && vars.R2_CACHE_BUCKET || '' }}
+          r2-access-key-id: ${{ github.ref == 'refs/heads/main' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
+          r2-secret-access-key: ${{ github.ref == 'refs/heads/main' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
 
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check

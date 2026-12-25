@@ -234,7 +234,16 @@ pub async fn run_admin_server(
     if initial_policy.auth.is_none() {
         tracing::warn!(
             "⚠️  Admin API is running WITHOUT authentication: no `api_key` configured. \
-             Only loopback clients are allowed; set `admin.api_key` to enable remote access."
+             Only loopback clients are allowed; use loopback with an SSH/TLS tunnel or \
+             set `admin.api_key` plus `insecure_allow_plaintext_remote_admin`."
+        );
+    }
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "⚠️  Admin API is bound to a non-loopback address over PLAINTEXT HTTP \
+             via `insecure_allow_plaintext_remote_admin`; bearer keys and configs are \
+             unencrypted in transit."
         );
     }
 
@@ -661,7 +670,7 @@ async fn handle_request_inner(
                         ));
                     }
                 };
-                match pingclair_config::compile(source) {
+                match pingclair_config::compile_restricted(source) {
                     Ok(config) => config,
                     Err(error) => {
                         return Ok(response(
@@ -697,7 +706,7 @@ async fn handle_request_inner(
                         format!("Invalid config: {error}")
                     }
                 };
-                let value: Value = match serde_json::from_slice(&body_bytes) {
+                let value: Value = match parse_json_no_duplicate_keys(&body_bytes) {
                     Ok(value) => value,
                     Err(error) => {
                         return Ok(response(StatusCode::BAD_REQUEST, &describe_error(&error)));
@@ -775,10 +784,9 @@ async fn handle_request_inner(
                     ));
                 }
             };
-            // 🧩 `/adapt` converts, exactly like the CLI's `adapt`: validation
-            // is a separate question, and `POST /load` is where a document is
-            // checked before it runs.
-            let config = match pingclair_config::adapt(source) {
+            // 🧩 `/adapt` converts untrusted API input without expanding host
+            // environment variables or reading filesystem imports (G-02, G-03).
+            let config = match pingclair_config::adapt_restricted(source) {
                 Ok(config) => config,
                 Err(error) => {
                     return Ok(response(
@@ -901,12 +909,181 @@ async fn read_json_body(
             )));
         }
     };
-    serde_json::from_slice(&body_bytes).map_err(|error| {
+    let value: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
         Box::new(response(
             StatusCode::BAD_REQUEST,
             &format!("Invalid JSON: {error}"),
         ))
-    })
+    })?;
+    if let Err(depth) = check_json_depth(&value, MAX_JSON_DEPTH) {
+        return Err(Box::new(response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                r#"{{"error":"JSON nesting depth {depth} exceeds maximum of {MAX_JSON_DEPTH}"}}"#
+            ),
+        )));
+    }
+    Ok(value)
+}
+
+/// 🛡️ Maximum JSON nesting depth accepted on Admin API documents before
+/// walking or converting a `serde_json::Value`.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// 🧱 Iteratively verifies that `value` does not nest containers deeper than
+/// `max_depth`, avoiding call-stack recursion on untrusted JSON trees.
+fn check_json_depth(value: &Value, max_depth: usize) -> Result<(), usize> {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match node {
+            Value::Array(items) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(next_depth);
+                }
+                for item in items {
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push((item, next_depth));
+                    }
+                }
+            }
+            Value::Object(map) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(next_depth);
+                }
+                for child in map.values() {
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push((child, next_depth));
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// 🧱 Parses a JSON `Value` while rejecting duplicate keys in every object and
+/// enforcing [`MAX_JSON_DEPTH`] before building the tree.
+fn parse_json_no_duplicate_keys(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value =
+        serde::de::DeserializeSeed::deserialize(StrictValueSeed { depth: 0 }, &mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+struct StrictValueSeed {
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictValueSeed {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::de::DeserializeSeed::deserialize(self, deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValueSeed { depth: next_depth })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match object.entry(key) {
+                serde_json::map::Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key `{}`",
+                        entry.key()
+                    )));
+                }
+                serde_json::map::Entry::Vacant(slot) => {
+                    let value = map.next_value_seed(StrictValueSeed { depth: next_depth })?;
+                    slot.insert(value);
+                }
+            }
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 /// 🏷️ A path-qualified validator may protect a parent of the node being edited.
@@ -1206,6 +1383,17 @@ fn commit_document(
     expected_admin_revision: u64,
     if_match: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
+    // 🛡️ Guard nesting depth iteratively before recursing into placeholder
+    // restoration or `serde_json::from_value`, so stacked traversal mutations
+    // cannot overflow the stack.
+    if let Err(depth) = check_json_depth(next, MAX_JSON_DEPTH) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Invalid config: JSON nesting depth {depth} exceeds maximum of {MAX_JSON_DEPTH}"
+            ),
+        ));
+    }
     // ♻️ A masked read replaced each secret with a placeholder; posting the
     // export back is how an operator edits everything around it. Every
     // placeholder takes the running document's value at the same secret
@@ -1701,6 +1889,107 @@ mod admin_limits_tests {
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_before_building_value() {
+        let err = parse_json_no_duplicate_keys(br#"{"servers":[],"servers":[]}"#)
+            .expect_err("duplicate top-level key must fail");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "unexpected error: {err}"
+        );
+
+        let nested_err = parse_json_no_duplicate_keys(br#"{"servers":[{"name":"a","name":"b"}]}"#)
+            .expect_err("duplicate nested key must fail");
+        assert!(
+            nested_err.to_string().contains("duplicate JSON object key"),
+            "unexpected error: {nested_err}"
+        );
+
+        assert!(
+            parse_json_no_duplicate_keys(br#"{"servers":[]} trailing"#).is_err(),
+            "trailing garbage must fail"
+        );
+
+        let ok = parse_json_no_duplicate_keys(br#"{"servers":[{"name":"a.example.test"}]}"#)
+            .expect("unique keys should parse");
+        assert_eq!(ok["servers"][0]["name"], "a.example.test");
+    }
+
+    #[test]
+    fn deep_json_value_is_rejected_without_stack_overflow() {
+        let mut at_limit = Value::Null;
+        for _ in 0..MAX_JSON_DEPTH {
+            let mut map = serde_json::Map::new();
+            map.insert("n".to_string(), at_limit);
+            at_limit = Value::Object(map);
+        }
+        assert!(check_json_depth(&at_limit, MAX_JSON_DEPTH).is_ok());
+
+        let mut over_limit = at_limit;
+        for _ in 0..86 {
+            let mut map = serde_json::Map::new();
+            map.insert("n".to_string(), over_limit);
+            over_limit = Value::Object(map);
+        }
+        assert!(check_json_depth(&over_limit, MAX_JSON_DEPTH).is_err());
+
+        let running = serde_json::json!({ "servers": [] });
+        let (status, message) = commit_document(&over_limit, &running, None, 0, None)
+            .expect_err("commit_document must reject overly nested JSON");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            message.contains("nesting depth"),
+            "unexpected error message: {message}"
+        );
+
+        let deep_bytes = format!(
+            "{}{}{}",
+            r#"{"n":"#.repeat(MAX_JSON_DEPTH + 1),
+            "null",
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err = parse_json_no_duplicate_keys(deep_bytes.as_bytes())
+            .expect_err("strict JSON parser must reject deep nesting");
+        assert!(
+            err.to_string().contains("nesting depth"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_endpoint_rejects_duplicate_json_keys() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let body = r#"{"servers":[],"servers":[]}"#;
+        let request = format!(
+            "POST /load HTTP/1.1\r\nHost: 127.0.0.1:2019\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        client.write_all(request.as_bytes()).await.unwrap();
+
+        let _ = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request, got {response:?}"
+        );
+        assert!(
+            response.contains("duplicate JSON object key"),
+            "expected duplicate key error in body, got {response:?}"
+        );
     }
 }
 

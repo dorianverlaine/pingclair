@@ -207,6 +207,24 @@ pub(super) fn adapt_jwt_directive(d: Directive) -> Result<Handler, AdapterError>
                     "use `jwks_url <url>` to poll a remote JWKS endpoint".into(),
                 ));
             }
+            "allow_any_issuer" => {
+                if !sub.args.is_empty() {
+                    return Err(AdapterError::InvalidArgument(
+                        "jwt allow_any_issuer".into(),
+                        "takes no arguments".into(),
+                    ));
+                }
+                config.allow_any_issuer = true;
+            }
+            "allow_any_audience" => {
+                if !sub.args.is_empty() {
+                    return Err(AdapterError::InvalidArgument(
+                        "jwt allow_any_audience".into(),
+                        "takes no arguments".into(),
+                    ));
+                }
+                config.allow_any_audience = true;
+            }
             "issuer_whitelist" => {
                 return Err(AdapterError::UnsupportedFeature(
                     "jwt issuer_whitelist".into(),
@@ -309,6 +327,7 @@ mod tests {
                 jwt {
                     secret HS256 MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY= k1
                     issuer https://id.example.com/
+                    audience my-api
                 }
                 respond "ok"
             }

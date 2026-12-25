@@ -192,7 +192,8 @@ mod tests {
     /// 🛠️ The plaintext Admin API cannot take the HTTPS port.
     #[test]
     fn the_admin_api_on_the_https_port_is_refused() {
-        let message = refusal("{\n    admin :443\n}\nexample.test {\n    respond \"x\"\n}\n");
+        let message =
+            refusal("{\n    admin 127.0.0.1:443\n}\nexample.test {\n    respond \"x\"\n}\n");
         assert!(message.contains("Admin API"), "{message}");
     }
 

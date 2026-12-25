@@ -195,7 +195,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     scheme
         .eq_ignore_ascii_case("bearer")
-        .then_some(token)
+        .then_some(token.trim_ascii())
         .filter(|token| !token.is_empty())
 }
 
@@ -387,6 +387,28 @@ mod tests {
             first_route.request_key("127.0.0.1", &headers),
             second_route.request_key("127.0.0.1", &headers)
         );
+    }
+
+    #[test]
+    fn bearer_token_trims_ascii_whitespace_and_rejects_empty_tokens() {
+        let mut policy = config(1, 0);
+        policy.key = RateLimitKey::ApiKey;
+        let limiter = RateLimiter::new(policy);
+
+        let mut single = HeaderMap::new();
+        single.insert("authorization", "Bearer abc".parse().unwrap());
+        let mut double = HeaderMap::new();
+        double.insert("authorization", "Bearer  abc".parse().unwrap());
+        let mut triple_padded = HeaderMap::new();
+        triple_padded.insert("authorization", "Bearer   abc  ".parse().unwrap());
+
+        let expected = limiter.request_key("127.0.0.1", &single);
+        assert_eq!(limiter.request_key("127.0.0.1", &double), expected);
+        assert_eq!(limiter.request_key("127.0.0.1", &triple_padded), expected);
+
+        let mut empty = HeaderMap::new();
+        empty.insert("authorization", "Bearer   ".parse().unwrap());
+        assert_eq!(bearer_token(&empty), None);
     }
 
     #[test]

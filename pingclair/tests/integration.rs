@@ -13725,6 +13725,8 @@ async fn test_a_custom_jwt_header_is_redacted_in_the_json_access_log() {
                     from_header X-Assertion
                     secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
                     algorithms HS256
+                    allow_any_issuer
+                    allow_any_audience
                 }}
                 respond "ok" 200
             }}

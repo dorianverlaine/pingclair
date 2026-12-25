@@ -438,6 +438,8 @@ http://__PINGCLAIR_TEST_LISTEN__ {{
             algorithms ES256
             jwks_refresh_interval 1s
             jwks_max_staleness 2s
+            allow_any_issuer
+            allow_any_audience
         }}
         respond "ok:{{http.auth.claims.sub}}" 200
     }}
@@ -509,6 +511,8 @@ http://__PINGCLAIR_TEST_LISTEN__ {{
         jwt {{
             from_header X-Assertion
             secret HS256 {hmac_b64} h1
+            allow_any_issuer
+            allow_any_audience
         }}
         respond "hmac:{{http.auth.claims.sub}}" 200
     }}
@@ -517,6 +521,8 @@ http://__PINGCLAIR_TEST_LISTEN__ {{
         jwt {{
             public_key_file {pem} p1
             algorithms ES256
+            allow_any_issuer
+            allow_any_audience
         }}
         respond "pem:{{http.auth.claims.sub}}" 200
     }}

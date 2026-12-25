@@ -25,7 +25,7 @@ pub mod semantic;
 
 pub use ast::*;
 pub use lexer::{LexError, Location, Spanned, Token, tokenize};
-pub use parser::{ParseError, parse};
+pub use parser::{ParseError, parse, parse_restricted};
 pub use semantic::{SemanticAnalyzer, SemanticError};
 
 pub use crate::caddyfile::adapter::{AdapterError, adapt};
@@ -52,6 +52,16 @@ pub fn compile_from(
     let mut analyzer = SemanticAnalyzer::new();
     let analyzed = analyzer.analyze(typed_ast)?;
 
+    Ok(analyzed)
+}
+
+/// 🛡️ Compiles source text for untrusted callers: disables `{$ENV}` expansion
+/// and all filesystem `import`s (both relative and absolute).
+pub fn compile_restricted(source: &str) -> Result<ast::Ast, CompileError> {
+    let directives = parse_restricted(source)?;
+    let typed_ast = crate::caddyfile::adapter::adapt_restricted(directives)?;
+    let mut analyzer = SemanticAnalyzer::new();
+    let analyzed = analyzer.analyze(typed_ast)?;
     Ok(analyzed)
 }
 
