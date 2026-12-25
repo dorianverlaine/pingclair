@@ -1174,12 +1174,15 @@ mod tests {
             directory.path().join("example_com.json.migrated").is_file(),
             "legacy flat bundle must be kept as .migrated"
         );
+        let issuer_key =
+            crate::cert_store::acme_issuer_key("https://acme-v02.api.letsencrypt.org/directory")
+                .unwrap();
         assert!(
             directory
                 .path()
-                .join(
-                    "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt"
-                )
+                .join(format!(
+                    "certificates/{issuer_key}/example.com/example.com.crt"
+                ))
                 .is_file(),
             "migrated certificate must live in the three-file issuer directory"
         );

@@ -139,11 +139,69 @@ fn regex_can_cross_sse_boundary(pattern: &str, regex: &ByteRegex) -> bool {
         || pattern.contains("\\p")
         || pattern.contains("[:space:]")
         || pattern.contains("[:blank:]")
-        || pattern.contains("(?s)")
+        || pattern_enables_dotall(pattern)
         || pattern.contains('\n')
         || pattern.contains('\r')
         || regex.is_match(b"\n\n")
         || regex.is_match(b"\r\n\r\n")
+}
+
+/// 🔎 Returns true when `pattern` contains an inline flag group enabling `s` (dotall),
+/// such as `(?s)`, `(?is)`, `(?ms)`, `(?s-i)`, or `(?is:...)`, while ignoring `(?-s)` and
+/// non-flag groups like `(?P<user>...)`.
+fn pattern_enables_dotall(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                // Skip escaped character so `\(` and `\[` do not open groups or classes.
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class && bytes.get(i + 1) == Some(&b'?') => {
+                let mut j = i + 2;
+                let mut negated = false;
+                let mut enables_s = false;
+                let mut valid_flags = true;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b')' | b':' => break,
+                        b'-' => {
+                            negated = true;
+                            j += 1;
+                        }
+                        b if b.is_ascii_alphabetic() => {
+                            if b == b's' && !negated {
+                                enables_s = true;
+                            }
+                            j += 1;
+                        }
+                        _ => {
+                            valid_flags = false;
+                            break;
+                        }
+                    }
+                }
+                if valid_flags && j > i + 2 && matches!(bytes.get(j), Some(b')' | b':')) {
+                    if enables_s {
+                        return true;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                // Advance past `(?` so nested constructs inside named groups are still inspected.
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// 🔢 Compiled search target for `replace_status`.
@@ -272,8 +330,7 @@ enum StageState {
         max_size: Option<usize>,
         bytes_seen: usize,
         abandoned: bool,
-        stream_offset: usize,
-        ended_with_newline: bool,
+        prev_byte: Option<u8>,
     },
 }
 
@@ -327,8 +384,7 @@ impl ResponseBodyRewriter {
                             max_size: plan.max_size,
                             bytes_seen: 0,
                             abandoned: false,
-                            stream_offset: 0,
-                            ended_with_newline: false,
+                            prev_byte: None,
                         });
                     }
                 }
@@ -382,8 +438,7 @@ impl ResponseBodyRewriter {
                     max_size,
                     bytes_seen,
                     abandoned,
-                    stream_offset,
-                    ended_with_newline,
+                    prev_byte,
                 } => step_regex(
                     regex,
                     replace,
@@ -394,8 +449,7 @@ impl ResponseBodyRewriter {
                     bytes_seen,
                     abandoned,
                     &mut self.cap_logged,
-                    stream_offset,
-                    ended_with_newline,
+                    prev_byte,
                     self.is_sse,
                     current,
                     end_of_stream,
@@ -509,8 +563,7 @@ fn step_regex(
     bytes_seen: &mut usize,
     abandoned: &mut bool,
     cap_logged: &mut bool,
-    stream_offset: &mut usize,
-    ended_with_newline: &mut bool,
+    prev_byte: &mut Option<u8>,
     is_sse: bool,
     chunk: Bytes,
     end_of_stream: bool,
@@ -587,12 +640,17 @@ fn step_regex(
         if m.end() > active_limit || (!end_of_stream && m.end() == buf.len()) {
             break;
         }
-        // 🛡️ Prevent non-stream-start `^` anchors from matching at `buf[0]` after bytes were
-        // already emitted, while honoring `(?m)^` immediately after a prior chunk's trailing `\n`.
-        if m.start() == 0 && *stream_offset > 0 {
-            let mut probe = Vec::with_capacity(1 + m.end());
-            probe.push(if *ended_with_newline { b'\n' } else { b'\x01' });
-            probe.extend_from_slice(&buf[..m.end()]);
+        // 🛡️ Prevent non-stream-start `^` and false `\b` anchors from matching at `buf[0]` after
+        // bytes were already emitted, while honoring `(?m)^` after `\n` and ASCII word boundaries
+        // via the preceding emitted byte. (False negatives for `\B` across a chunk cut would
+        // require matching on a prefixed slice and shifting capture indices.)
+        if m.start() == 0
+            && let Some(prev) = *prev_byte
+        {
+            let probe_end = m.end().saturating_add(1).min(buf.len());
+            let mut probe = Vec::with_capacity(1 + probe_end);
+            probe.push(prev);
+            probe.extend_from_slice(&buf[..probe_end]);
             if !regex.find_at(&probe, 1).is_some_and(|n| n.start() == 1) {
                 continue;
             }
@@ -610,14 +668,12 @@ fn step_regex(
         out.extend_from_slice(&buf[abandon_start..]);
         *abandoned = true;
         report_replace_abandon("replace", "carry_cap", carry_cap, cap_logged);
-        *stream_offset = stream_offset.saturating_add(buf.len());
-        *ended_with_newline = buf.last() == Some(&b'\n');
+        *prev_byte = buf.last().copied();
         return Bytes::from(out);
     }
 
     if active_limit > 0 {
-        *stream_offset = stream_offset.saturating_add(active_limit);
-        *ended_with_newline = buf[active_limit - 1] == b'\n';
+        *prev_byte = Some(buf[active_limit - 1]);
     }
     if !end_of_stream && active_limit < buf.len() {
         carry.extend_from_slice(&buf[active_limit..]);
@@ -1353,6 +1409,64 @@ mod tests {
             out.starts_with(b"PRE-PRE-blob-"),
             "matches prior to oversize regex carry must still be rewritten"
         );
+    }
+
+    #[test]
+    fn regex_can_cross_sse_boundary_detects_inline_dotall_flags() {
+        for pattern in [
+            "(?s)a.b",
+            "(?is)a.b",
+            "(?ms)a.b",
+            "(?s-i)a.b",
+            "(?is:a.b)",
+            "(?P<user>(?s)a.b)",
+        ] {
+            let regex = ByteRegex::new(pattern).unwrap();
+            assert!(
+                regex_can_cross_sse_boundary(pattern, &regex),
+                "expected dotall detection for {pattern:?}"
+            );
+        }
+
+        for pattern in [
+            "(?-s)foo",
+            "(?i-s)foo",
+            "(?-is)foo",
+            "(?P<user>foo)",
+            r"\(?s\)",
+        ] {
+            let regex = ByteRegex::new(pattern).unwrap();
+            assert!(
+                !regex_can_cross_sse_boundary(pattern, &regex),
+                "did not expect dotall detection for {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_regex_checks_previous_byte_for_word_boundary() {
+        let plan = Arc::new(
+            CompiledResponseReplace::compile(&ResponseReplaceConfig {
+                replacements: vec![ReplaceRuleConfig {
+                    search: r"\bfoo|x+".into(),
+                    replace: "X".into(),
+                    regex: true,
+                }],
+                matcher: None,
+                max_size: None,
+                on_compressed: CompressedResponsePolicy::BeforeEncode,
+            })
+            .unwrap(),
+        );
+        let mut rw = ResponseBodyRewriter::new(&[plan], false).unwrap();
+        // Chunk 1 emits `x+` and sets `prev_byte = Some(b'x')`, carrying `foo`.
+        let mut chunk1 = vec![b'x'; 4100];
+        chunk1.extend_from_slice(b"foo");
+        let out1 = rw.feed(Bytes::from(chunk1), false);
+        assert_eq!(&out1[..], b"X");
+        // Chunk 2 ends stream with `buf = b"foo!"`; `prev_byte` is `b'x'`, so `\bfoo` stays raw.
+        let out2 = rw.feed(Bytes::from_static(b"!"), true);
+        assert_eq!(&out2[..], b"foo!");
     }
 
     #[test]

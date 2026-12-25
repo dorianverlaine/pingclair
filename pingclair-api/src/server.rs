@@ -52,6 +52,68 @@ pub struct PreparedAdminPolicy {
     snapshot: Arc<AdminPolicySnapshot>,
 }
 
+/// 🔄 Snapshot of startup-baked certificate renewal window ratios.
+///
+/// `CertStore` captures both the global default and per-site ratios when the
+/// TLS manager is initialized, so any change requires a process restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenewalWindowSnapshot {
+    global_bits: Option<u64>,
+    sites: Vec<(Vec<String>, u64)>,
+}
+
+impl RenewalWindowSnapshot {
+    fn from_document(document: &Value) -> Self {
+        let global_bits = document
+            .get("global")
+            .and_then(|global| global.get("renewal_window_ratio"))
+            .and_then(Value::as_f64)
+            .map(f64::to_bits);
+
+        let mut sites: Vec<(Vec<String>, u64)> = document
+            .get("servers")
+            .and_then(Value::as_array)
+            .map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(|server| {
+                        let ratio = server
+                            .get("tls")
+                            .and_then(|tls| tls.get("renewal_window_ratio"))
+                            .and_then(Value::as_f64)?;
+                        let mut names: Vec<String> = server
+                            .get("names")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|name| !name.is_empty())
+                                    .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if names.is_empty()
+                            && let Some(name) = server
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                        {
+                            names.push(name.trim_end_matches('.').to_ascii_lowercase());
+                        }
+                        names.sort();
+                        names.dedup();
+                        Some((names, ratio.to_bits()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        sites.sort();
+
+        Self { global_bits, sites }
+    }
+}
+
 /// 🔐 Publishes access policy and its config document as one request-time snapshot.
 ///
 /// Connections do not capture this policy. Every request loads it immediately
@@ -60,6 +122,7 @@ pub struct PreparedAdminPolicy {
 pub struct AdminPolicy {
     bound_listen: String,
     listener_available: bool,
+    renewal_windows: RenewalWindowSnapshot,
     current: ArcSwap<AdminPolicySnapshot>,
 }
 
@@ -82,9 +145,11 @@ impl AdminPolicy {
             enforce: config.is_some_and(|admin| admin.enforce_origin),
             listen: bound_listen.clone(),
         });
+        let renewal_windows = RenewalWindowSnapshot::from_document(&document);
         Self {
             bound_listen,
             listener_available,
+            renewal_windows,
             current: ArcSwap::from_pointee(AdminPolicySnapshot {
                 enabled,
                 auth,
@@ -115,6 +180,14 @@ impl AdminPolicy {
                     "changing the Admin listen address from {} to {} requires a restart",
                     self.bound_listen, admin.listen
                 ),
+            ));
+        }
+        // 🔄 `CertStore` captures renewal window ratios once at startup, so
+        // accepting a change here would report success while renewing on the
+        // old schedule.
+        if RenewalWindowSnapshot::from_document(&document) != self.renewal_windows {
+            return Err(pingclair_proxy::server::ConfigApplyError::restart_required(
+                "tls renewal_window_ratio changed",
             ));
         }
 
@@ -1989,6 +2062,139 @@ mod admin_limits_tests {
         assert!(
             response.contains("duplicate JSON object key"),
             "expected duplicate key error in body, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn renewal_window_ratio_changes_require_restart() {
+        let admin: AdminConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "listen": "127.0.0.1:2019",
+        }))
+        .unwrap();
+        let initial = serde_json::json!({
+            "global": { "renewal_window_ratio": 0.25 },
+            "servers": [
+                {
+                    "name": "a.example.test",
+                    "names": ["b.example.test", "a.example.test"],
+                    "tls": { "renewal_window_ratio": 0.2 }
+                },
+                {
+                    "name": "plain.example.test",
+                    "tls": {}
+                }
+            ]
+        });
+        let policy = AdminPolicy::new("127.0.0.1:2019".to_string(), Some(&admin), true, initial);
+
+        // Equivalent ratios with reordered servers/names and normalized casing pass.
+        let equivalent = serde_json::json!({
+            "global": { "renewal_window_ratio": 0.25 },
+            "servers": [
+                {
+                    "name": "plain.example.test",
+                    "tls": {}
+                },
+                {
+                    "name": "a.example.test",
+                    "names": ["A.EXAMPLE.TEST.", "b.example.test"],
+                    "tls": { "renewal_window_ratio": 0.2 }
+                }
+            ]
+        });
+        policy
+            .prepare(Some(&admin), equivalent)
+            .expect("unchanged renewal window ratios must remain hot-compatible");
+
+        let assert_restart_required = |doc: Value, label: &str| {
+            let err = match policy.prepare(Some(&admin), doc) {
+                Ok(_) => panic!("{label} must require restart"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.kind,
+                pingclair_proxy::server::ConfigApplyErrorKind::RestartRequired,
+                "{label}"
+            );
+            assert_eq!(err.message, "tls renewal_window_ratio changed", "{label}");
+        };
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.3 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "changing global ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "removing global ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.35 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "changing per-site ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    {
+                        "name": "plain.example.test",
+                        "tls": { "renewal_window_ratio": 0.15 }
+                    }
+                ]
+            }),
+            "adding per-site ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": {}
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "removing per-site ratio",
         );
     }
 }

@@ -193,6 +193,9 @@ pub struct RequestContext {
     /// reparsing X-Forwarded-For/Forwarded five times per proxied request.
     pub(crate) transport_peer_ip: Option<IpAddr>,
     pub(crate) transport_client: Option<std::net::SocketAddr>,
+    /// 🎯 Original destination claimed by an inbound PROXY protocol header,
+    /// kept so outbound PROXY headers do not emit the internal loopback port.
+    pub(crate) transport_destination: Option<std::net::SocketAddr>,
     pub(crate) forwarded_for: Option<String>,
     /// 🌐 Verified downstream request scheme forwarded to the upstream.
     pub request_scheme: &'static str,
@@ -377,6 +380,7 @@ impl Default for RequestContext {
             remote_ip: None,
             transport_peer_ip: None,
             transport_client: None,
+            transport_destination: None,
             forwarded_for: None,
             request_scheme: "http",
             response_status: 0,
@@ -2456,14 +2460,19 @@ impl PingclairProxy {
         &self,
         session: &Session,
         headers: &http::HeaderMap,
-    ) -> (IpAddr, SocketAddr, IpAddr) {
+    ) -> (IpAddr, SocketAddr, IpAddr, Option<SocketAddr>) {
         if let Some(identity) = self.proxy_protocol_identity(session) {
             let client = self.trusted_proxies.verified_client_ip_with_fallback(
                 identity.transport_peer.ip(),
                 identity.client.ip(),
                 headers,
             );
-            return (identity.transport_peer.ip(), identity.client, client);
+            return (
+                identity.transport_peer.ip(),
+                identity.client,
+                client,
+                Some(identity.destination),
+            );
         }
         // 🔌 Port 0 stands for "no port" on a Unix-socket peer, which
         // `{remote_port}` renders as empty.
@@ -2475,6 +2484,7 @@ impl PingclairProxy {
             peer.ip(),
             peer,
             self.trusted_proxies.verified_client_ip(peer.ip(), headers),
+            None,
         )
     }
 
@@ -2488,9 +2498,11 @@ impl PingclairProxy {
                 pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
             })
         });
-        let listener = session.server_addr().and_then(|addr| match addr {
-            pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
-            pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+        let listener = ctx.transport_destination.or_else(|| {
+            session.server_addr().and_then(|addr| match addr {
+                pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
+                pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+            })
         });
         crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(client, listener)
     }
@@ -8056,12 +8068,13 @@ impl ProxyHttp for PingclairProxy {
         // (scanners, misdirected hosts) was logged as `127.0.0.1` (#281).
         // Neither input needs a site: the trusted-proxy policy is global and
         // the tunnel registry is per listener.
-        let (transport_peer_ip, transport_client_ip, verified_client_ip) =
+        let (transport_peer_ip, transport_client_ip, verified_client_ip, transport_destination) =
             self.downstream_identity(session, &session.req_header().headers);
         ctx.verified_client_ip = Some(verified_client_ip);
         ctx.remote_ip = Some(transport_client_ip.ip());
         ctx.transport_peer_ip = Some(transport_peer_ip);
         ctx.transport_client = Some(transport_client_ip);
+        ctx.transport_destination = transport_destination;
         if self.trusted_proxies.contains(transport_peer_ip) {
             // 🛡️ Resolve the forwarding chain now, from the same headers the
             // upstream phase will see. A trusted peer is the only case where
@@ -9406,7 +9419,7 @@ impl ProxyHttp for PingclairProxy {
             match (ctx.transport_peer_ip, ctx.transport_client) {
                 (Some(peer), Some(client)) => (peer, client),
                 _ => {
-                    let (peer, client, _) =
+                    let (peer, client, _, _) =
                         self.downstream_identity(session, &downstream_headers.headers);
                     (peer, client)
                 }

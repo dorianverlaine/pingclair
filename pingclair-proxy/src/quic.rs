@@ -1419,6 +1419,45 @@ struct StreamState {
     /// see [`crate::drain`]. `None` for streams this server answered without
     /// running a handler.
     in_flight: Option<crate::drain::InFlight>,
+    /// ⏱️ Maximum stall allowed between successive response writes; `None`
+    /// disables the bound (`send_timeout 0`).
+    send_timeout: Option<Duration>,
+    /// ⏱️ Start of the current unsent write stall, armed when output waits on
+    /// QUIC flow control and cleared whenever quiche accepts bytes or no
+    /// output remains pending.
+    write_stalled_since: Option<tokio::time::Instant>,
+}
+
+impl StreamState {
+    /// 🌊 Whether this stream currently has response output waiting to enter quiche.
+    fn has_pending_write(&self) -> bool {
+        if !self.headers_sent && self.pending_headers.is_none() {
+            return !self.pending_informational.is_empty();
+        }
+        !self.pending_informational.is_empty()
+            || self.pending_headers.is_some()
+            || self.pending_body_bytes > 0
+            || self.pending_trailers.is_some()
+            || (self.body_fin && !self.fin_sent)
+    }
+
+    /// ⏱️ Updates the stalled-write clock after one flush attempt.
+    fn record_write_attempt(&mut self, made_progress: bool, now: tokio::time::Instant) {
+        if self.send_timeout.is_none() || !self.has_pending_write() {
+            self.write_stalled_since = None;
+            return;
+        }
+        if made_progress || self.write_stalled_since.is_none() {
+            self.write_stalled_since = Some(now);
+        }
+    }
+
+    /// ⏱️ Deadline after which a stalled write aborts this stream.
+    fn write_stall_deadline(&self) -> Option<tokio::time::Instant> {
+        let timeout = self.send_timeout?;
+        let since = self.write_stalled_since?;
+        since.checked_add(timeout)
+    }
 }
 
 /// 🚦 One connection's HTTP/3 layer, driven by tokio-quiche's worker loop.
@@ -1600,11 +1639,17 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // frees capacity and retries the parked event there. A close is the
         // one thing that must not wait for the client to send something.
         //
-        // ⏱️ Nor is a header deadline: a quiet connection would otherwise
-        // never reset the stream that ran out of time.
-        let header_deadline = self.pending_headers.next_deadline();
-        let header_expiry = async move {
-            match header_deadline {
+        // ⏱️ Nor is a header or stalled-write deadline: a quiet connection
+        // would otherwise never reset the stream that ran out of time.
+        let write_deadline = self.next_write_stall_deadline();
+        let timer_deadline = match (self.pending_headers.next_deadline(), write_deadline) {
+            (Some(header), Some(write)) => Some(header.min(write)),
+            (Some(header), None) => Some(header),
+            (None, Some(write)) => Some(write),
+            (None, None) => None,
+        };
+        let timer_expiry = async move {
+            match timer_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
@@ -1631,9 +1676,9 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
             // Only until it has, or every later wait would return at once.
             _ = crate::drain::stopping(), if self.goaway_from.is_none() => {}
             _ = crate::drain::closing(), if watch_close => self.close_woken = true,
-            // ⏱️ Waking is all this does too: `process_writes` resets the
-            // streams whose header deadline has passed.
-            _ = header_expiry => {}
+            // ⏱️ Waking is all this does too: `process_writes` resets streams
+            // whose header or stalled-write deadline has passed.
+            _ = timer_expiry => {}
         }
         // 🧲 Applies anything that queued behind the event that woke us.
         self.apply_available_events();
@@ -1695,6 +1740,7 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // would wait for the next packet or PTO and hang the request.
         self.retry_pending_body_drains(qconn);
         self.reset_streams_past_header_deadline(qconn);
+        self.abort_stalled_streams();
 
         // 🧮 Applies deferred events whose streams may have room again.
         self.apply_available_events();
@@ -2210,6 +2256,50 @@ impl H3App {
         }
     }
 
+    /// ⏱️ Returns the earliest stalled-write deadline across live streams.
+    fn next_write_stall_deadline(&self) -> Option<tokio::time::Instant> {
+        self.streams
+            .values()
+            .filter(|ss| !ss.dead && ss.abort_requested.is_none())
+            .filter_map(StreamState::write_stall_deadline)
+            .min()
+    }
+
+    /// 🚫 Aborts streams whose queued response output stalled past `send_timeout`.
+    fn abort_stalled_streams(&mut self) -> usize {
+        if !self
+            .streams
+            .values()
+            .any(|ss| !ss.dead && ss.abort_requested.is_none() && ss.write_stalled_since.is_some())
+        {
+            return 0;
+        }
+        self.abort_stalled_streams_at(tokio::time::Instant::now())
+    }
+
+    fn abort_stalled_streams_at(&mut self, now: tokio::time::Instant) -> usize {
+        let mut aborted = 0;
+        for (&stream_id, ss) in &mut self.streams {
+            if ss.dead || ss.abort_requested.is_some() {
+                continue;
+            }
+            if ss
+                .write_stall_deadline()
+                .is_some_and(|deadline| deadline <= now)
+            {
+                tracing::debug!(
+                    "⏱️ H3: aborting stream {stream_id}, response writes stalled past {:?}",
+                    ss.send_timeout
+                );
+                cancel_stream_handler(ss);
+                ss.abort_requested = Some(quiche::h3::WireErrorCode::RequestCancelled);
+                ss.write_stalled_since = None;
+                aborted += 1;
+            }
+        }
+        aborted
+    }
+
     /// 🚫 Shuts both halves of a request stream with H3_REQUEST_INCOMPLETE,
     /// returning `false` when quiche has no such stream yet.
     ///
@@ -2452,6 +2542,12 @@ impl H3App {
             req.path = normalized;
         }
 
+        let send_timeout = generation
+            .routes()
+            .get(crate::http_policy::request_host(&req.authority).as_ref())
+            .map_or(Some(crate::send_timeout::DEFAULT_SEND_TIMEOUT), |state| {
+                crate::send_timeout::downstream_write_timeout(&state.config.limits)
+            });
         let (req_body_tx, req_body_rx) = mpsc::channel::<Bytes>(REQ_BODY_CHANNEL_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.streams.insert(
@@ -2461,6 +2557,7 @@ impl H3App {
                 cancel_tx: Some(cancel_tx),
                 head_request,
                 in_flight: Some(crate::drain::InFlight::enter()),
+                send_timeout,
                 ..Default::default()
             },
         );
@@ -2557,6 +2654,7 @@ impl H3App {
                 pending_body_bytes: body.len(),
                 body_fin: true,
                 head_request,
+                send_timeout: Some(crate::send_timeout::DEFAULT_SEND_TIMEOUT),
                 ..Default::default()
             },
         );
@@ -2808,6 +2906,9 @@ impl H3App {
             return;
         }
 
+        let mut made_progress = false;
+        let now = tokio::time::Instant::now;
+
         // 💡 Hints leave before the answer. quiche permits exactly one
         // `send_response` per stream, so the first hint takes it and every
         // later header block — further hints, then the answer — is an
@@ -2825,6 +2926,7 @@ impl H3App {
                 Ok(()) => {
                     ss.informational_sent = true;
                     ss.pending_informational.pop_front();
+                    made_progress = true;
                 }
                 Err(quiche::h3::Error::StreamBlocked) => break,
                 Err(error) => {
@@ -2838,6 +2940,7 @@ impl H3App {
 
         if !ss.headers_sent {
             let Some((mut headers, mut fin)) = ss.pending_headers.take() else {
+                ss.record_write_attempt(made_progress, now());
                 return;
             };
             trim_h3_field_padding(&mut headers);
@@ -2887,12 +2990,14 @@ impl H3App {
             match sent {
                 Ok(()) => {
                     ss.headers_sent = true;
+                    made_progress = true;
                     if fin {
                         ss.fin_sent = true;
                     }
                 }
                 Err(quiche::h3::Error::StreamBlocked) => {
                     ss.pending_headers = Some((headers, fin));
+                    ss.record_write_attempt(made_progress, now());
                     return;
                 }
                 Err(e) => {
@@ -2922,6 +3027,7 @@ impl H3App {
                 Ok(n) => {
                     ss.pending_body_bytes -= n;
                     ss.pending_body_head += n;
+                    made_progress = true;
                     if ss.pending_body_head == chunk_len {
                         ss.pending_body.pop_front();
                         ss.pending_body_head = 0;
@@ -2946,9 +3052,13 @@ impl H3App {
             && let Some(trailers) = ss.pending_trailers.take()
         {
             match h3.send_additional_headers(conn, stream_id, &trailers, true, true) {
-                Ok(()) => ss.fin_sent = true,
+                Ok(()) => {
+                    ss.fin_sent = true;
+                    made_progress = true;
+                }
                 Err(quiche::h3::Error::StreamBlocked) => {
                     ss.pending_trailers = Some(trailers);
+                    ss.record_write_attempt(made_progress, now());
                     return;
                 }
                 Err(e) => {
@@ -2966,7 +3076,10 @@ impl H3App {
 
         if ss.body_fin && ss.pending_body_bytes == 0 && !ss.fin_sent {
             match h3.send_body(conn, stream_id, b"", true) {
-                Ok(_) => ss.fin_sent = true,
+                Ok(_) => {
+                    ss.fin_sent = true;
+                    made_progress = true;
+                }
                 Err(quiche::h3::Error::Done) => {}
                 Err(e) => {
                     tracing::debug!("🏁 H3 response FIN failed on stream {}: {:?}", stream_id, e);
@@ -2976,6 +3089,8 @@ impl H3App {
                 }
             }
         }
+
+        ss.record_write_attempt(made_progress, now());
 
         // 🌊 Keeps early-response streams alive until the request body is fully drained.
         if ss.fin_sent && ss.req_stream_finished {
@@ -10460,6 +10575,111 @@ mod tests {
         assert_eq!(byte_capped.len(), 0);
         assert_eq!(byte_capped.bytes(), 0);
         assert!(byte_capped.can_defer());
+    }
+
+    #[test]
+    fn h3_send_timeout_aborts_stalled_stream_and_spares_progressing_stream() {
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(5);
+        let (stalled_cancel_tx, stalled_cancel_rx) = watch::channel(false);
+        let (progressing_cancel_tx, progressing_cancel_rx) = watch::channel(false);
+        let (disabled_cancel_tx, disabled_cancel_rx) = watch::channel(false);
+
+        let mut stalled = StreamState {
+            headers_sent: true,
+            pending_body: VecDeque::from([Bytes::from_static(b"blocked")]),
+            pending_body_bytes: 7,
+            cancel_tx: Some(stalled_cancel_tx),
+            send_timeout: Some(timeout),
+            ..Default::default()
+        };
+        let mut progressing = StreamState {
+            headers_sent: true,
+            pending_body: VecDeque::from([Bytes::from_static(b"flowing")]),
+            pending_body_bytes: 7,
+            cancel_tx: Some(progressing_cancel_tx),
+            send_timeout: Some(timeout),
+            ..Default::default()
+        };
+        let mut disabled = StreamState {
+            headers_sent: true,
+            pending_body: VecDeque::from([Bytes::from_static(b"unlimited")]),
+            pending_body_bytes: 9,
+            cancel_tx: Some(disabled_cancel_tx),
+            send_timeout: None,
+            ..Default::default()
+        };
+        let mut idle = StreamState {
+            headers_sent: true,
+            send_timeout: Some(timeout),
+            ..Default::default()
+        };
+
+        // Initial blocked flush arms stalled and progressing; disabled and idle stay unarmed.
+        stalled.record_write_attempt(false, start);
+        progressing.record_write_attempt(false, start);
+        disabled.record_write_attempt(false, start);
+        idle.record_write_attempt(false, start);
+        assert_eq!(stalled.write_stall_deadline(), Some(start + timeout));
+        assert_eq!(progressing.write_stall_deadline(), Some(start + timeout));
+        assert_eq!(disabled.write_stall_deadline(), None);
+        assert_eq!(idle.write_stall_deadline(), None);
+
+        // Another blocked attempt on `stalled` preserves its original deadline,
+        // while progress on `progressing` advances its deadline.
+        let mid = start + Duration::from_secs(3);
+        stalled.record_write_attempt(false, mid);
+        progressing.record_write_attempt(true, mid);
+        assert_eq!(stalled.write_stall_deadline(), Some(start + timeout));
+        assert_eq!(progressing.write_stall_deadline(), Some(mid + timeout));
+
+        let (resp_tx, resp_rx) = mpsc::channel(RESP_CHANNEL_CAPACITY);
+        let mut app = H3App {
+            proxy: Arc::new(PingclairProxy::new()),
+            connector: Arc::new(pingora_core::connectors::http::Connector::new(None)),
+            h3_config: Arc::new(quiche::h3::Config::new().unwrap()),
+            h3: None,
+            remote_addr: "127.0.0.1:443".parse().unwrap(),
+            local_addr: "127.0.0.1:443".parse().unwrap(),
+            streams: HashMap::from([(0, stalled), (4, progressing), (8, disabled), (12, idle)]),
+            resp_tx,
+            resp_rx,
+            deferred: DeferredEvents::new(),
+            response_write_pending: false,
+            body_notify: Arc::new(Notify::new()),
+            tls_identity: None,
+            _slot: ConnectionSlot(Arc::new(AtomicUsize::new(1))),
+            goaway_from: None,
+            last_request_stream: None,
+            lingering: Vec::new(),
+            open: None,
+            close_woken: false,
+            pending_headers: crate::h3_header_deadline::PendingHeaders::new(Duration::from_secs(
+                20,
+            )),
+        };
+
+        assert_eq!(app.next_write_stall_deadline(), Some(start + timeout));
+        assert_eq!(app.abort_stalled_streams_at(start + timeout), 1);
+        assert_eq!(
+            app.streams[&0].abort_requested,
+            Some(quiche::h3::WireErrorCode::RequestCancelled)
+        );
+        assert!(*stalled_cancel_rx.borrow());
+        assert_eq!(app.streams[&4].abort_requested, None);
+        assert!(!*progressing_cancel_rx.borrow());
+        assert_eq!(app.streams[&8].abort_requested, None);
+        assert!(!*disabled_cancel_rx.borrow());
+        assert_eq!(app.streams[&12].abort_requested, None);
+        assert_eq!(app.next_write_stall_deadline(), Some(mid + timeout));
+
+        // Draining the final pending bytes clears the stall deadline on the progressing stream.
+        let flowing = app.streams.get_mut(&4).unwrap();
+        flowing.pending_body.clear();
+        flowing.pending_body_bytes = 0;
+        flowing.record_write_attempt(true, mid + Duration::from_secs(1));
+        assert_eq!(flowing.write_stall_deadline(), None);
+        assert_eq!(app.next_write_stall_deadline(), None);
     }
 
     #[test]
