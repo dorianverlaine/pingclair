@@ -78,11 +78,13 @@ log="$(mktemp "${TMPDIR:-/tmp}/nextest.XXXXXX")"
 status=1
 while [ "$attempt" -lt "$max_attempts" ]; do
   attempt=$((attempt + 1))
+  echo "▶️  nextest attempt ${attempt}/${max_attempts}"
   set +e
   # 🧭 The command runs from the repository root, which is where `just test` and
-  # the archive-relative paths of a shard both expect to start.
-  (cd "${repository_root}" && "$@") >"$log" 2>&1
-  status=$?
+  # the archive-relative paths of a shard both expect to start. Stream to stdout
+  # while saving the log so stuck or slow tests are visible immediately.
+  (cd "${repository_root}" && "$@") 2>&1 | tee "$log"
+  status="${PIPESTATUS[0]}"
   set -e
   if [ "$status" -eq 0 ]; then
     echo "✅ nextest passed (attempt ${attempt}/${max_attempts})"
