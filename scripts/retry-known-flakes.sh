@@ -27,10 +27,13 @@ readonly repository_root
 readonly max_age_days=30
 
 known_flaky=(
-  # 🔎 Re-admitted on 2026-09-10: cloudflare/pingora#946 remains open and
-  # #947 remains unmerged; Pingora 0.9.0/main still lacks the
-  # `request_body_end_handled` state in `pingora-proxy/src/proxy_h1.rs`.
-  "test_websocket_upgrade_tunnels_bytes_in_both_directions 2026-09-10"
+  # 🔎 Re-admitted on 2026-12-25 (UTC) for the release/0.2 security backport:
+  # release/0.2 remains on unpatched registry `pingora-proxy 0.9.0` (which
+  # lacks the `request_body_end_handled` fix from cloudflare/pingora#947).
+  # `main` fixed this permanently in commit a2a5c57e by vendoring
+  # pingora-proxy; keeping release/0.2 unvendored avoids a large dependency
+  # change in a security patch release.
+  "test_websocket_upgrade_tunnels_bytes_in_both_directions 2026-12-25"
 )
 
 now_epoch="$(date -u +%s)"
