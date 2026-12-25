@@ -92,6 +92,7 @@ jobs:
     name: Build release binary (${{ matrix.platform.name }})
     needs: verify-tag
     runs-on: ${{ matrix.platform.runner }}
+    environment: pingclair-r2-cache
     timeout-minutes: 60
     container:
       image: ghcr.io/dorianverlaine/pingclair-builder:v1

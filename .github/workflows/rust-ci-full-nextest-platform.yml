@@ -23,6 +23,7 @@ jobs:
   archive:
     name: Build nextest archive
     runs-on: ${{ inputs.runner }}
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'pingclair-r2-cache' || 'ci-unprivileged' }}
     timeout-minutes: 60
     container:
       image: ghcr.io/dorianverlaine/pingclair-builder:v1

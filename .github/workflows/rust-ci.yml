@@ -60,6 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changed
     if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'pingclair-r2-cache' || 'ci-unprivileged' }}
     timeout-minutes: 30
     # 🧊 The build environment is an image, not a list of apt packages: the same
     # one the other Linux builders use, so their artifacts are interchangeable.
@@ -151,6 +152,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changed
     if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'pingclair-r2-cache' || 'ci-unprivileged' }}
     timeout-minutes: 30
     container:
       image: ghcr.io/dorianverlaine/pingclair-builder:v1
@@ -200,6 +202,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changed
     if: ${{ needs.changed.outputs.rust == 'true' || needs.changed.outputs.workflows == 'true' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'pingclair-r2-cache' || 'ci-unprivileged' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/dorianverlaine/pingclair-builder:v1
