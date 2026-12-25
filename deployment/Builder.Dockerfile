@@ -15,7 +15,8 @@
 # `ubuntu-24.04`, the arm64 image on `ubuntu-24.04-arm`. Never build one from the
 # other. An emulated build would make every artifact this image produces suspect
 # and would hand the fabric cache entries that no real machine agrees with.
-FROM ubuntu:24.04
+# Pinned to the multi-arch index digest of ubuntu:24.04.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 # 🔨 What each package is for, because a missing one fails far from its cause:
 #   cmake, make, g++     — BoringSSL's build; cmake on Ubuntu does not pull

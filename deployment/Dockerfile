@@ -10,7 +10,8 @@
 # `Builder image` workflow republishes it before any container job starts and
 # prints the per-architecture digests of record into its run summary; the base
 # image is pinned the same way CI pins `ubuntu-24.04`.
-FROM ghcr.io/dorianverlaine/pingclair-builder:v1 AS builder
+# Pinned to the multi-arch index digest of ghcr.io/dorianverlaine/pingclair-builder:v1.
+FROM ghcr.io/dorianverlaine/pingclair-builder:v1@sha256:9cac02865da1311a9e9565afe1de6da600db37f995b9f418b38d078731a01dbd AS builder
 
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
@@ -56,7 +57,8 @@ RUN cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
     && /cache/cargo-target/release/pingclair version | grep -q '^v'
 
 # 🚀 Runtime Stage — same pinned LTS as the builder and the CI runners.
-FROM ubuntu:24.04
+# Pinned to the multi-arch index digest of ubuntu:24.04.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 # 🛰️ Same retry policy as the builder stage, and the helper does not stay in
 # the runtime image.

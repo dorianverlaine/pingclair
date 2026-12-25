@@ -305,6 +305,24 @@ else
             (cd "$INSTALL_WORKSPACE" && shasum -a 256 -c "SHA256SUMS-$ASSET_KEY.txt")
         fi
     fi
+    # 🔐 Verify GitHub OIDC build provenance when `gh` is available. Fail closed
+    # on any verification failure, and allow operators on hardened hosts to
+    # require `gh` with `PINGCLAIR_REQUIRE_ATTESTATION=1`.
+    if command -v gh >/dev/null 2>&1; then
+        echo "Verifying GitHub build provenance attestation for $TAR_NAME..."
+        if ! gh attestation verify "$DOWNLOAD_ARCHIVE" \
+            --repo "dorianverlaine/pingclair" \
+            --signer-workflow "dorianverlaine/pingclair/.github/workflows/release.yml"; then
+            echo -e "${RED}Error: build provenance attestation verification failed for $TAR_NAME.${NC}"
+            exit 1
+        fi
+        echo "✅ GitHub build provenance attestation verified"
+    elif [ "${PINGCLAIR_REQUIRE_ATTESTATION:-0}" = "1" ]; then
+        echo -e "${RED}Error: PINGCLAIR_REQUIRE_ATTESTATION=1 requires GitHub CLI (gh) to verify provenance.${NC}"
+        exit 1
+    else
+        echo -e "${YELLOW}Warning: GitHub CLI (gh) is not installed; skipping build provenance attestation check (only SHA-256 was verified). Set PINGCLAIR_REQUIRE_ATTESTATION=1 once gh is installed.${NC}"
+    fi
     # 🧪 Extraction happens under the workspace, never over /usr/local/bin:
     # the archive is verified, but unpacking it into a root-owned system
     # directory would let whatever it contains land there before this script

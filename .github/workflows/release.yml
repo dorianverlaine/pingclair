@@ -94,8 +94,12 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     environment: pingclair-r2-cache
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     container:
-      image: ghcr.io/dorianverlaine/pingclair-builder:v1
+      image: ghcr.io/dorianverlaine/pingclair-builder:v1@sha256:9cac02865da1311a9e9565afe1de6da600db37f995b9f418b38d078731a01dbd # v1
     defaults:
       run:
         shell: bash
@@ -167,6 +171,13 @@ jobs:
           cd "${CARGO_TARGET_DIR}/${{ matrix.platform.target }}/release"
           tar -czf pingclair-linux-${{ matrix.platform.key }}.tar.gz pingclair
           shasum -a 256 pingclair-linux-${{ matrix.platform.key }}.tar.gz > SHA256SUMS-${{ matrix.platform.key }}.txt
+
+      # 🔐 Sign the exact archive with GitHub Actions OIDC keyless build
+      # provenance so consumers can verify it originated from this workflow.
+      - name: Attest release archive provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/pingclair-linux-${{ matrix.platform.key }}.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
