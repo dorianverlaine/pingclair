@@ -2527,7 +2527,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pingclair"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-api"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "boring",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-config"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "http",
  "ipnet",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-core"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "argon2",
  "base64",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-fastcgi"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "tokio",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-plugin"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "async-trait",
  "pingclair-core",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-proxy"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "async-recursion",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-runtime"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "chrono",
  "crossbeam-queue",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-static"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "pingclair-tls"
-version = "0.0.0"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "async-trait",
