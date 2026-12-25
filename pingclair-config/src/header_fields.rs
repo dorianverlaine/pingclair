@@ -59,6 +59,37 @@ pub(crate) fn validate_header_fields(handler: &HandlerConfig) -> CompileResult<(
             }
             check_replacements(replace)
         }
+        HandlerConfig::Respond { headers, .. } => {
+            for (name, value) in headers {
+                check_name(name)?;
+                check_static_value(value)?;
+            }
+            Ok(())
+        }
+        HandlerConfig::Redirect { to, .. } => check_value(to),
+        HandlerConfig::CopyResponseHeaders { include, exclude } => include
+            .iter()
+            .chain(exclude)
+            .try_for_each(|name| check_name(name)),
+        HandlerConfig::ForwardAuth(cfg) => cfg.copy_headers.iter().try_for_each(|mapping| {
+            check_name(&mapping.from)?;
+            if let Some(to) = &mapping.to {
+                check_name(to)?;
+            }
+            Ok(())
+        }),
+        HandlerConfig::Cors {
+            allowed_origins,
+            allowed_methods,
+            allowed_headers,
+            exposed_headers,
+            ..
+        } => allowed_origins
+            .iter()
+            .chain(allowed_methods)
+            .chain(allowed_headers)
+            .chain(exposed_headers)
+            .try_for_each(|value| check_static_value(value)),
         HandlerConfig::Pipeline { handlers }
         | HandlerConfig::FirstMatch { handlers }
         | HandlerConfig::HandlePath { handlers, .. } => handlers
@@ -72,6 +103,10 @@ pub(crate) fn validate_header_fields(handler: &HandlerConfig) -> CompileResult<(
             .iter()
             .flat_map(|entry| &entry.handlers)
             .try_for_each(validate_header_fields),
+        HandlerConfig::TryFiles { fallback, .. } => match fallback {
+            Some(fallback) => validate_header_fields(fallback),
+            None => Ok(()),
+        },
         HandlerConfig::ReverseProxy(proxy) => {
             // 🧭 `header_up` and `header_down` write fields too; their names
             // carry the directive's own prefixes, so only values are checked.
@@ -82,14 +117,19 @@ pub(crate) fn validate_header_fields(handler: &HandlerConfig) -> CompileResult<(
             ] {
                 fields.values().try_for_each(check_value)?;
             }
-            // 📋 `header_down +Name` values are multi-valued now, so every one
-            // of them is checked, not just the last (#276).
+            // 📋 `header_up +Name` and `header_down +Name` values are
+            // multi-valued, so every one of them is checked (#276).
             proxy
-                .headers_down_add
+                .headers_up_add
                 .values()
                 .flatten()
+                .chain(proxy.headers_down_add.values().flatten())
                 .try_for_each(check_value)?;
-            for replacement in &proxy.headers_down_replace {
+            for replacement in proxy
+                .headers_up_replace
+                .iter()
+                .chain(&proxy.headers_down_replace)
+            {
                 check_static_value(&replacement.replace)?;
             }
             proxy
@@ -98,7 +138,29 @@ pub(crate) fn validate_header_fields(handler: &HandlerConfig) -> CompileResult<(
                 .flat_map(|entry| &entry.handlers)
                 .try_for_each(validate_header_fields)
         }
-        _ => Ok(()),
+        // Exhaustive list so new handler variants that carry headers or nested
+        // handlers cannot bypass header-field validation via a wildcard arm.
+        HandlerConfig::FileServer { .. }
+        | HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
+        | HandlerConfig::Rewrite { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Vars { .. }
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogAppend(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::RateLimit { .. }
+        | HandlerConfig::AccessControl(_) => Ok(()),
     }
 }
 
@@ -205,5 +267,33 @@ mod tests {
         ]
         .map(|(name, value)| validate_header_fields(&headers(name, value)).is_ok());
         assert_eq!(verdicts, [true, false, false, false, false]);
+    }
+
+    /// 🚫 JSON `Respond.headers` reaches the same validator and refuses CR/LF
+    /// and NUL instead of letting injected header lines past validation.
+    #[test]
+    fn respond_headers_carrying_crlf_or_nul_are_rejected() {
+        for (name, value) in [
+            ("X-Inject", "a\r\nInjected: yes"),
+            ("X-Nul", "a\0b"),
+            ("X Bad", "value"),
+        ] {
+            let handler = HandlerConfig::Respond {
+                status: Some(200),
+                body: Some("ok".into()),
+                headers: BTreeMap::from([(name.to_string(), value.to_string())]),
+            };
+            assert!(
+                validate_header_fields(&handler).is_err(),
+                "expected ({name:?}, {value:?}) to be rejected"
+            );
+        }
+
+        let valid = HandlerConfig::Respond {
+            status: Some(200),
+            body: Some("ok".into()),
+            headers: BTreeMap::from([("X-Ok".to_string(), "value".to_string())]),
+        };
+        assert!(validate_header_fields(&valid).is_ok());
     }
 }

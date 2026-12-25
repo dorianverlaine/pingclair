@@ -145,16 +145,29 @@ pub fn origin_allowed(policy: &OriginPolicy, origin: Option<&str>, peer: IpAddr)
 /// can read `/config` (masked, but still internal topology, and any field the
 /// redaction predicate misses).
 ///
-/// A wildcard listener (`:2019`, `[::]:2019`) has no host to compare against
-/// and is left to the authentication check: a keyless wildcard Admin is
-/// already refused for non-loopback peers.
+/// A wildcard listener (`:2019`, `0.0.0.0:2019`, `[::]:2019`) has no specific
+/// host to match, so it accepts only loopback names and explicitly allowed
+/// origins rather than trusting any `Host` header.
 pub fn host_allowed(policy: &OriginPolicy, host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };
     let candidate = host_without_port(host);
+    if candidate.is_empty() {
+        return false;
+    }
     let listen = host_without_port(&policy.listen);
-    if listen.is_empty() || listen.eq_ignore_ascii_case(&candidate) {
+    // 🛡️ Wildcard binds (`:2019`, `0.0.0.0:2019`, `[::]:2019`) never admit
+    // arbitrary `Host` headers; otherwise a DNS-rebinding page reaches the
+    // Admin API with no `Origin`. Allow loopback names and configured origins.
+    if is_wildcard_listen(&listen) {
+        return is_loopback_name(&candidate)
+            || policy
+                .allowed
+                .iter()
+                .any(|allowed| host_without_port(allowed).eq_ignore_ascii_case(&candidate));
+    }
+    if listen.eq_ignore_ascii_case(&candidate) {
         return true;
     }
     // 🔁 `admin 127.0.0.1:2019` is also reached as `localhost:2019` by a
@@ -166,6 +179,13 @@ pub fn host_allowed(policy: &OriginPolicy, host: Option<&str>) -> bool {
         .allowed
         .iter()
         .any(|allowed| host_without_port(allowed).eq_ignore_ascii_case(&candidate))
+}
+
+fn is_wildcard_listen(listen: &str) -> bool {
+    listen.is_empty()
+        || listen
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_unspecified())
 }
 
 /// 🔤 Lowercased host part of an authority or URL, without a port.
@@ -376,6 +396,46 @@ mod tests {
             );
         }
         assert!(!host_allowed(&policy, None), "a missing Host is refused");
+    }
+
+    #[test]
+    fn wildcard_admin_listener_rejects_arbitrary_host_headers() {
+        for listen in [":2019", "0.0.0.0:2019", "[::]:2019"] {
+            let policy = OriginPolicy {
+                allowed: vec!["https://admin.example.com".to_string()],
+                enforce: false,
+                listen: listen.to_string(),
+            };
+            for host in [
+                "localhost:2019",
+                "LOCALHOST:2019",
+                "127.0.0.1:2019",
+                "[::1]:2019",
+                "admin.example.com",
+                "admin.example.com:2019",
+            ] {
+                assert!(
+                    host_allowed(&policy, Some(host)),
+                    "listen={listen} should allow {host}"
+                );
+            }
+            for host in [
+                "evil.example:2019",
+                "127.0.0.1.evil.example:2019",
+                "0.0.0.0:2019",
+                "[::]:2019",
+                "",
+            ] {
+                assert!(
+                    !host_allowed(&policy, Some(host)),
+                    "listen={listen} should refuse {host}"
+                );
+            }
+            assert!(
+                !host_allowed(&policy, None),
+                "listen={listen} should refuse a missing Host"
+            );
+        }
     }
 
     #[test]

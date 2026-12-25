@@ -427,6 +427,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
             api_key: admin.api_key.as_deref().map(Into::into),
             origins: admin.origins.clone(),
             enforce_origin: admin.enforce_origin,
+            insecure_allow_plaintext_remote_admin: false,
         });
     }
 
@@ -562,6 +563,34 @@ fn compile_encodings(server: &ServerBlock) -> CompileResult<Vec<CoreEncoding>> {
 /// quietly repairing it would invent a spelling the DNS never had.
 fn canonical_site_name(name: &str) -> String {
     pingclair_core::config::normalize_site_name(name).unwrap_or_else(|_| name.to_string())
+}
+
+/// 🔤 Canonicalizes a hostname for listener/host collision checks, stripping
+/// surrounding IPv6 brackets so `::1` and `[::1]` compare equal.
+fn canonical_collision_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    canonical_site_name(unbracketed).to_ascii_lowercase()
+}
+
+/// 🌐 Canonicalizes a listen address for collision checks, bracketing unbracketed
+/// IPv6 hosts before `:port` so `::1:8080` and `[::1]:8080` compare equal.
+fn canonical_collision_listen(address: &str) -> String {
+    let normalized = pingclair_core::config::normalize_listen_addr(address.trim());
+    if normalized.parse::<std::net::Ipv6Addr>().is_ok() {
+        return normalized;
+    }
+    if let Some((host, port)) = normalized.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && let Some(socket_host) = pingclair_core::config::bind_socket_host(host)
+    {
+        return format!("{socket_host}:{port}");
+    }
+    normalized
 }
 
 fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
@@ -1824,15 +1853,28 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     // and must not be judged as though it did.
     if let Some(admin) = &config.admin
         && admin.enabled
-        && pingclair_core::config::parse_listen_addr(&admin.listen).is_none()
     {
-        return Err(CompileError::InvalidServer {
-            message: format!(
-                "admin listen address `{}` is not a port or an address and port \
-                 (the Admin listener binds a socket, it does not resolve a name)",
-                admin.listen
-            ),
-        });
+        let Some(addr) = pingclair_core::config::parse_listen_addr(&admin.listen) else {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "admin listen address `{}` is not a port or an address and port \
+                     (the Admin listener binds a socket, it does not resolve a name)",
+                    admin.listen
+                ),
+            });
+        };
+        if !addr.ip().is_loopback() && !admin.insecure_allow_plaintext_remote_admin {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "admin listen address `{}` binds a non-loopback address over plaintext HTTP, \
+                     which exposes bearer `api_key` credentials and configuration payloads in \
+                     transit. Bind loopback (`127.0.0.1:2019` or `[::1]:2019`) and tunnel remote \
+                     access over SSH/TLS, or set `insecure_allow_plaintext_remote_admin: true` \
+                     explicitly in JSON to opt out.",
+                    admin.listen
+                ),
+            });
+        }
     }
 
     // 🚫 A knob this build cannot honour fails closed **here**, not at startup,
@@ -1913,18 +1955,18 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             continue;
         }
         let addresses = server.listen_addresses(config.global.http_port, config.global.https_port);
-        // 📌 Reject only the explicit contradiction: every address is written
-        // `http://` or `tls off`. An address that is merely on the HTTP port
-        // (`listen :80` beside `tls auto`) is a different, permitted shape —
-        // port 80 stays plaintext for ACME while a sibling address speaks TLS.
-        let all_declared_plaintext = !addresses.is_empty()
-            && addresses.iter().all(|address| {
-                let normalized = pingclair_core::config::normalize_listen_addr(address);
-                server.plaintext_listen.iter().any(|declared| {
-                    pingclair_core::config::normalize_listen_addr(declared) == normalized
-                })
-            });
-        if !all_declared_plaintext {
+        // 📌 Fail closed on every listener this server actually binds: if any
+        // address is plaintext (declared `http://`/`tls off`, or falling on
+        // `http_port` where `requires_tls_on` returns `false`), `client_auth`
+        // would be silently skipped on that socket.
+        let plaintext_addresses: Vec<String> = addresses
+            .iter()
+            .filter(|address| {
+                !server.requires_tls_on(address, config.global.http_port, config.global.https_port)
+            })
+            .cloned()
+            .collect();
+        if plaintext_addresses.is_empty() {
             continue;
         }
         let name = server
@@ -1934,49 +1976,63 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             .unwrap_or("(unnamed site)");
         return Err(CompileError::InvalidServer {
             message: format!(
-                "server `{name}` declares a `tls` block but every listener it names is \
-                 plaintext (`http://` or `tls off`), so the TLS settings — including \
-                 `client_auth` — would never be enforced. Use an `https://` address or \
-                 remove the `tls` block."
+                "server `{name}` declares `tls.client_auth`, but listener(s) {} are \
+                 plaintext, so mutual TLS would never be enforced there. Move the \
+                 plaintext redirect/ACME listener into a separate server block without \
+                 `tls.client_auth`, or bind this site only to TLS listeners.",
+                plaintext_addresses.join(", ")
             ),
         });
     }
 
-    // 🚫 Two server objects with the same name and the same listeners used to
-    // be accepted by the JSON/Admin loader (the DSL semantic pass catches
-    // them). The runtime registers sites by name and the later object wins, so
-    // the first object's `basic_auth` or `access_control` simply disappeared.
-    // The signature is the same one the DSL uses: primary name plus normalized
-    // listener set.
+    // 🚫 Two server objects sharing any canonical hostname on the same
+    // normalized listener would let the later object silently replace the
+    // earlier one's routes and security policy. Check every name in
+    // `site_names()` (plus `name` if populated separately) against every
+    // bound, normalized listener address.
     {
         use std::collections::HashMap as _HashMap;
-        let mut seen: _HashMap<(String, Option<String>, Vec<String>), String> = _HashMap::new();
-        for server in &config.servers {
-            let name = server
-                .name
-                .as_deref()
-                .or_else(|| server.names.first().map(String::as_str))
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
+        let mut seen: _HashMap<(String, String), (usize, String)> = _HashMap::new();
+        for (server_idx, server) in bound.servers.iter().enumerate() {
             let mut listens: Vec<String> = server
                 .listen
                 .iter()
-                .map(|address| pingclair_core::config::normalize_listen_addr(address))
+                .map(|address| canonical_collision_listen(address))
                 .collect();
             if listens.is_empty() {
-                listens =
-                    server.listen_addresses(config.global.http_port, config.global.https_port);
+                listens = server
+                    .listen_addresses(bound.global.http_port, bound.global.https_port)
+                    .into_iter()
+                    .map(|address| canonical_collision_listen(&address))
+                    .collect();
             }
-            listens.sort();
-            let signature = (name.to_string(), server.bind.clone(), listens);
-            if seen.insert(signature, name.to_string()).is_some() {
-                return Err(CompileError::InvalidServer {
-                    message: format!(
-                        "server `{name}` is declared more than once with the same listeners;                          the later document would silently replace the earlier one's routes                          and security policy"
-                    ),
-                });
+            for raw_name in server.site_names().iter().chain(server.name.iter()) {
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let canonical_host = canonical_collision_host(raw_name);
+                if canonical_host.is_empty() {
+                    continue;
+                }
+                for listen in &listens {
+                    let key = (listen.clone(), canonical_host.clone());
+                    match seen.get(&key) {
+                        Some((previous_idx, _)) if *previous_idx == server_idx => {}
+                        Some((_, previous_name)) => {
+                            return Err(CompileError::InvalidServer {
+                                message: format!(
+                                    "server `{raw_name}` is declared more than once on listener \
+                                     `{listen}` (conflicts with `{previous_name}`); the later \
+                                     document would silently replace the earlier one's routes and \
+                                     security policy"
+                                ),
+                            });
+                        }
+                        None => {
+                            seen.insert(key, (server_idx, raw_name.to_string()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2073,11 +2129,14 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             }
             validate_matchers_under(&route.handler)?;
             validate_gated_headers(&route.handler, false)?;
+            validate_response_subroute_handlers(&route.handler, false)?;
             // 🚫 CR, LF or NUL in a configured header (see that module).
             crate::header_fields::validate_header_fields(&route.handler)?;
         }
+        validate_cache_upstream_header_isolation(&server.routes)?;
         for error_route in &server.error_routes {
             for element in &error_route.handlers {
+                validate_proxy_protection_handler(&element.handler)?;
                 validate_basic_auth_credentials(&element.handler)?;
                 validate_jwt_handler(&element.handler)?;
                 validate_trace_handler(&element.handler)?;
@@ -2090,6 +2149,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 }
                 validate_matchers_under(&element.handler)?;
                 validate_gated_headers(&element.handler, false)?;
+                validate_response_subroute_handlers(&element.handler, false)?;
                 crate::header_fields::validate_header_fields(&element.handler)?;
             }
         }
@@ -2788,6 +2848,20 @@ fn validate_jwt_handler(handler: &HandlerConfig) -> CompileResult<()> {
         HandlerConfig::Jwt(jwt) => {
             pingclair_core::config::build_jwt_verifier_spec(jwt)
                 .map_err(|message| CompileError::InvalidRoute { message })?;
+            if jwt.issuers.is_empty() && !jwt.allow_any_issuer {
+                return Err(CompileError::InvalidRoute {
+                    message: "jwt requires at least one `issuer` (or explicit \
+                              `allow_any_issuer` to opt out of `iss` verification)"
+                        .to_string(),
+                });
+            }
+            if jwt.audiences.is_empty() && !jwt.allow_any_audience {
+                return Err(CompileError::InvalidRoute {
+                    message: "jwt requires at least one `audience` (or explicit \
+                              `allow_any_audience` to opt out of `aud` verification)"
+                        .to_string(),
+                });
+            }
             Ok(())
         }
         HandlerConfig::Pipeline { handlers }
@@ -3108,6 +3182,100 @@ pub(crate) fn is_valid_srv_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+/// 🛡️ Rejects upstream header mutations (`request_header`, `forward_auth
+/// copy_headers`, or `reverse_proxy copy_headers`) that can execute before a
+/// cached `reverse_proxy`. Because the cache key uses only the client's URL
+/// and original request headers, a mutated header would let different tenants
+/// receive each other's cached response.
+fn validate_cache_upstream_header_isolation(
+    routes: &[pingclair_core::config::RouteConfig],
+) -> CompileResult<()> {
+    if !routes
+        .iter()
+        .any(|route| handler_contains_cached_proxy(&route.handler))
+    {
+        return Ok(());
+    }
+    let mut upstream_mutated = false;
+    for route in routes {
+        upstream_mutated = check_handler_cache_isolation(&route.handler, upstream_mutated)?;
+    }
+    Ok(())
+}
+
+fn handler_contains_cached_proxy(handler: &HandlerConfig) -> bool {
+    match handler {
+        HandlerConfig::ReverseProxy(proxy) => proxy.cache.is_some(),
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => handlers
+            .iter()
+            .any(|element| handler_contains_cached_proxy(&element.handler)),
+        HandlerConfig::TryFiles { fallback, .. } => fallback
+            .as_deref()
+            .is_some_and(handler_contains_cached_proxy),
+        HandlerConfig::HandleErrors { errors } => {
+            errors.values().flatten().any(handler_contains_cached_proxy)
+        }
+        _ => false,
+    }
+}
+
+fn check_handler_cache_isolation(
+    handler: &HandlerConfig,
+    upstream_mutated: bool,
+) -> CompileResult<bool> {
+    match handler {
+        HandlerConfig::ReverseProxy(proxy) => {
+            if proxy.cache.is_some() && upstream_mutated {
+                return Err(CompileError::InvalidRoute {
+                    message: "cache cannot be combined with upstream header mutation \
+                              (`request_header` or `copy_headers`) earlier in the route: \
+                              the cache key is the client URL and would conflate responses \
+                              for different upstream resources. Remove the header mutation \
+                              or disable `cache`."
+                        .to_string(),
+                });
+            }
+            Ok(upstream_mutated
+                || proxy
+                    .subrequest
+                    .as_ref()
+                    .is_some_and(|sub| !sub.copy_headers.is_empty()))
+        }
+        HandlerConfig::RequestHeaders {
+            set, add, replace, ..
+        } => Ok(upstream_mutated || !set.is_empty() || !add.is_empty() || !replace.is_empty()),
+        HandlerConfig::ForwardAuth(cfg) => Ok(upstream_mutated || !cfg.copy_headers.is_empty()),
+        HandlerConfig::Pipeline { handlers } | HandlerConfig::HandlePath { handlers, .. } => {
+            let mut mutated = upstream_mutated;
+            for element in handlers {
+                mutated = check_handler_cache_isolation(&element.handler, mutated)?;
+            }
+            Ok(mutated)
+        }
+        HandlerConfig::FirstMatch { handlers } => {
+            // Sibling `FirstMatch` branches are mutually exclusive, so a
+            // mutation in one branch does not leak into another branch's check.
+            let mut any_mutated = upstream_mutated;
+            for element in handlers {
+                let branch_mutated =
+                    check_handler_cache_isolation(&element.handler, upstream_mutated)?;
+                any_mutated |= branch_mutated;
+            }
+            Ok(any_mutated)
+        }
+        HandlerConfig::TryFiles { fallback, .. } => {
+            if let Some(fallback) = fallback {
+                check_handler_cache_isolation(fallback, upstream_mutated)
+            } else {
+                Ok(upstream_mutated)
+            }
+        }
+        _ => Ok(upstream_mutated),
+    }
+}
+
 /// 🛡️ Rejects unsafe retry, overload, and circuit-breaker policies.
 fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<()> {
     match handler {
@@ -3153,53 +3321,47 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 // proxy's request-dependent rewrite and `header_up` values are
                 // applied. If those can change the upstream resource, two
                 // clients asking for the same URL can receive each other's
-                // cached response — a tenant leak, not a cache miss. Refuse the
-                // combination until the key can express the resolved request.
-                // 📌 Static `header_up` values and site variables such as
-                // `{http.vars.tenant}` stay legal: the cache scope hashes the
-                // site configuration, so those do not vary per client. A value
-                // that reads the request itself does — `{http.request.header.*}`
-                // and `{http.auth.*}` are the two a tenant could steer.
-                let request_derived_header = |value: &ConfigText| match value {
-                    ConfigText::Literal { .. } => false,
+                // cached response — a tenant leak, not a cache miss. Refuse
+                // every non-static mutation (allowlist) until the key can
+                // express the resolved upstream request.
+                // 📌 Only literal values and segments containing no
+                // `TextSegment::Source` stay legal. Any legacy template
+                // carrying `{` (including `{header.*}`, `{http.vars.*}`,
+                // `{query.*}`, `{http.auth.*}`, and future placeholders), any
+                // `headers_up_replace`, and any `copy_headers` is refused.
+                let is_static_header_value = |value: &ConfigText| match value {
+                    ConfigText::Literal { .. } => true,
                     ConfigText::Segments { segments } => segments
                         .iter()
-                        .any(|segment| matches!(segment, TextSegment::Source(_))),
-                    ConfigText::Template(raw) => [
-                        "{http.request.",
-                        "{http.auth.",
-                        "{client_ip}",
-                        "{remote_host}",
-                        "{remote_port}",
-                        "{scheme}",
-                        "{host}",
-                        "{path}",
-                        "{method}",
-                        "{uri}",
-                        "{error.",
-                    ]
-                    .iter()
-                    .any(|prefix| raw.contains(prefix)),
+                        .all(|segment| matches!(segment, TextSegment::Literal(_))),
+                    ConfigText::Template(raw) => !raw.contains('{'),
                 };
                 let request_dependent = proxy
                     .rewrite_uri
                     .as_deref()
                     .is_some_and(|uri| uri.contains('{'))
-                    || proxy.headers_up_replace.iter().any(|replacement| {
-                        replacement.search_regexp.contains('{') || replacement.replace.contains('{')
-                    })
-                    || proxy.headers_up.values().any(&request_derived_header)
+                    || !proxy.headers_up_replace.is_empty()
+                    || proxy
+                        .subrequest
+                        .as_ref()
+                        .is_some_and(|sub| !sub.copy_headers.is_empty())
+                    || proxy
+                        .headers_up
+                        .values()
+                        .any(|value| !is_static_header_value(value))
                     || proxy
                         .headers_up_add
                         .values()
                         .flatten()
-                        .any(&request_derived_header);
+                        .any(|value| !is_static_header_value(value));
                 if request_dependent {
                     return Err(CompileError::InvalidRoute {
                         message: "cache cannot be combined with a request-dependent \
-                                  `rewrite` or `header_up` on the same proxy: the cache \
-                                  key is the client URL and would conflate responses for \
-                                  different upstream resources"
+                                  `rewrite`, `header_up`, `headers_up_replace`, or \
+                                  `copy_headers` on the same proxy: the cache key is \
+                                  the client URL and would conflate responses for \
+                                  different upstream resources. Remove the dynamic \
+                                  mutation or disable `cache`."
                             .to_string(),
                     });
                 }
@@ -3453,6 +3615,11 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
             validate_upstream_tls(&proxy.upstream_tls)?;
             // ⚖️ A drained pool or an out-of-range weight (see that module).
             crate::upstream_weights::validate_upstream_weights(proxy)?;
+            for entry in &proxy.handle_response {
+                for inner in &entry.handlers {
+                    validate_proxy_protection_handler(inner)?;
+                }
+            }
         }
         HandlerConfig::RateLimit {
             requests,
@@ -3524,9 +3691,21 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
             regex: Some(pattern),
             ..
         } => validate_regex_pattern(pattern, "rewrite")?,
-        HandlerConfig::TryFiles { files, .. } => {
+        HandlerConfig::TryFiles {
+            files, fallback, ..
+        } => {
             for candidate in files {
                 validate_try_files_candidate(candidate)?;
+            }
+            if let Some(fallback) = fallback {
+                validate_proxy_protection_handler(fallback)?;
+            }
+        }
+        HandlerConfig::Intercept { handlers } => {
+            for entry in handlers {
+                for inner in &entry.handlers {
+                    validate_proxy_protection_handler(inner)?;
+                }
             }
         }
         HandlerConfig::Pipeline { handlers }
@@ -3543,7 +3722,32 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 }
             }
         }
-        _ => {}
+        // Exhaustive list so new handler variants that carry nested handlers
+        // cannot bypass proxy/protection validation via a wildcard arm.
+        HandlerConfig::FileServer { .. }
+        | HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::CopyResponseHeaders { .. }
+        | HandlerConfig::ForwardAuth(_)
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
+        | HandlerConfig::Redirect { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Respond { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Vars { .. }
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::AccessControl(_) => {}
+        HandlerConfig::LogAppend(_) => {}
+        HandlerConfig::Rewrite { regex: None, .. } => {}
     }
     Ok(())
 }
@@ -3572,6 +3776,20 @@ fn validate_matchers_under(handler: &HandlerConfig) -> CompileResult<()> {
                 }
             }
         }
+        HandlerConfig::Intercept { handlers } => {
+            for entry in handlers {
+                for inner in &entry.handlers {
+                    validate_matchers_under(inner)?;
+                }
+            }
+        }
+        HandlerConfig::ReverseProxy(proxy) => {
+            for entry in &proxy.handle_response {
+                for inner in &entry.handlers {
+                    validate_matchers_under(inner)?;
+                }
+            }
+        }
         HandlerConfig::TryFiles {
             files, fallback, ..
         } => {
@@ -3593,7 +3811,165 @@ fn validate_matchers_under(handler: &HandlerConfig) -> CompileResult<()> {
                 validate_hide_pattern(pattern)?;
             }
         }
-        _ => {}
+        // Exhaustive list so new container variants cannot bypass matcher
+        // validation via a wildcard arm.
+        HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::CopyResponseHeaders { .. }
+        | HandlerConfig::ForwardAuth(_)
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
+        | HandlerConfig::Redirect { .. }
+        | HandlerConfig::Rewrite { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestHeaders { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Respond { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::Headers { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Vars { .. }
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogAppend(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::RateLimit { .. }
+        | HandlerConfig::Cors { .. }
+        | HandlerConfig::AccessControl(_) => {}
+    }
+    Ok(())
+}
+
+/// 🚫 Rejects handlers inside `intercept` or `handle_response` subroutes that
+/// `pingclair-proxy`'s `evaluate_response_handlers` skips at runtime.
+///
+/// Accepting dead `jwt`, `basic_auth`, `access_control`, `rate_limit`, or
+/// `cors` entries inside a response subroute creates security configuration
+/// that validates cleanly and enforces nothing.
+fn validate_response_subroute_handlers(
+    handler: &HandlerConfig,
+    in_response_subroute: bool,
+) -> CompileResult<()> {
+    if in_response_subroute {
+        let unsupported = match handler {
+            // Supported by `pingclair-proxy/src/http_policy.rs::evaluate_response_handlers`.
+            HandlerConfig::Headers { .. }
+            | HandlerConfig::CopyResponseHeaders { .. }
+            | HandlerConfig::Vars { .. }
+            | HandlerConfig::Respond { .. }
+            | HandlerConfig::Error { .. }
+            | HandlerConfig::Metrics { .. }
+            | HandlerConfig::CopyResponse { .. }
+            | HandlerConfig::Rewrite {
+                replace: Some(_), ..
+            }
+            | HandlerConfig::FileServer { .. } => None,
+            // Skipped at runtime in `http_policy.rs` (lines 398-405 and 518-536).
+            HandlerConfig::Intercept { .. } => Some("intercept"),
+            HandlerConfig::ForwardAuth(_) => Some("forward_auth"),
+            HandlerConfig::ReverseProxy(_) => Some("reverse_proxy"),
+            HandlerConfig::Redirect { .. } => Some("redirect"),
+            HandlerConfig::Rewrite { replace: None, .. } => Some("rewrite (without replace)"),
+            HandlerConfig::Templates { .. } => Some("templates"),
+            HandlerConfig::LogSkip => Some("log_skip"),
+            HandlerConfig::BasicAuth { .. } => Some("basic_auth"),
+            HandlerConfig::Jwt(_) => Some("jwt"),
+            HandlerConfig::Trace(_) => Some("trace"),
+            HandlerConfig::RateLimit { .. } => Some("rate_limit"),
+            HandlerConfig::Cors { .. } => Some("cors"),
+            HandlerConfig::AccessControl(_) => Some("access_control"),
+            HandlerConfig::TryFiles { .. } => Some("try_files"),
+            HandlerConfig::AcmeServer(_) => Some("acme_server"),
+            HandlerConfig::HandleErrors { .. } => Some("handle_errors"),
+            HandlerConfig::FirstMatch { .. } => Some("first_match"),
+            HandlerConfig::HandlePath { .. } => Some("handle_path"),
+            HandlerConfig::Pipeline { .. } => Some("pipeline"),
+            HandlerConfig::RequestHeaders { .. } => Some("request_headers"),
+            HandlerConfig::RequestBody { .. } => Some("request_body"),
+            HandlerConfig::ResponseReplace(_) => Some("response_replace"),
+            HandlerConfig::ResponseStatusReplace(_) => Some("response_status_replace"),
+            HandlerConfig::Map(_) => Some("map"),
+            HandlerConfig::LogAppend(_) => Some("log_append"),
+            HandlerConfig::LogName { .. } => Some("log_name"),
+            HandlerConfig::Abort => Some("abort"),
+        };
+        if let Some(name) = unsupported {
+            return Err(CompileError::InvalidRoute {
+                message: format!(
+                    "handler `{name}` cannot execute inside a response subroute \
+                     (`intercept` or `handle_response`); the runtime would skip it"
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    match handler {
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_response_subroute_handlers(&element.handler, false)?;
+            }
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_response_subroute_handlers(inner, false)?;
+                }
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => validate_response_subroute_handlers(fallback, false)?,
+        HandlerConfig::Intercept { handlers } => {
+            for entry in handlers {
+                for inner in &entry.handlers {
+                    validate_response_subroute_handlers(inner, true)?;
+                }
+            }
+        }
+        HandlerConfig::ReverseProxy(proxy) => {
+            for entry in &proxy.handle_response {
+                for inner in &entry.handlers {
+                    validate_response_subroute_handlers(inner, true)?;
+                }
+            }
+        }
+        HandlerConfig::FileServer { .. }
+        | HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::CopyResponseHeaders { .. }
+        | HandlerConfig::ForwardAuth(_)
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
+        | HandlerConfig::Redirect { .. }
+        | HandlerConfig::Rewrite { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestHeaders { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Respond { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::Headers { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Vars { .. }
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogAppend(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::RateLimit { .. }
+        | HandlerConfig::Cors { .. }
+        | HandlerConfig::AccessControl(_)
+        | HandlerConfig::TryFiles { fallback: None, .. } => {}
     }
     Ok(())
 }
@@ -4182,6 +4558,24 @@ pub(crate) fn validate_proxy_protocol_listeners(config: &PingclairConfig) -> Com
                     ),
                 });
             }
+        }
+    }
+
+    // 🚫 A listener requiring inbound PROXY protocol cannot expose HTTP/3
+    // because QUIC has no equivalent authenticated PROXY ingress. Refuse an
+    // explicit `protocols ... h3` override rather than ignoring it silently.
+    for address in &requires {
+        if pingclair_core::config::listener_options_for(&config.global.listener_options, address)
+            .and_then(|options| options.http3)
+            == Some(true)
+        {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "listener `{address}` enables both `proxy_protocol` and HTTP/3 (`protocols h3`), \
+                     but HTTP/3 does not enforce inbound PROXY protocol. Remove `h3` from that \
+                     listener's `protocols` option or disable `proxy_protocol` on `{address}`."
+                ),
+            });
         }
     }
 
@@ -5637,6 +6031,7 @@ mod tests {
             api_key: None,
             origins: Vec::new(),
             enforce_origin: false,
+            insecure_allow_plaintext_remote_admin: false,
         }
     }
 
@@ -5674,8 +6069,16 @@ mod tests {
 
         config.admin = Some(admin_listening_on(":2019"));
         assert!(
+            validate_config(&config).is_err(),
+            "wildcard plaintext remote admin must fail closed without explicit opt-in"
+        );
+
+        let mut opted_in = admin_listening_on(":2019");
+        opted_in.insecure_allow_plaintext_remote_admin = true;
+        config.admin = Some(opted_in);
+        assert!(
             validate_config(&config).is_ok(),
-            "the bare-port spelling is valid Caddy and must not be refused"
+            "wildcard admin must remain usable with explicit insecure opt-in"
         );
 
         // 🎯 `admin off` compiles to a disabled block with an empty listen. It
@@ -5692,6 +6095,7 @@ mod tests {
             api_key: None,
             origins: Vec::new(),
             enforce_origin: false,
+            insecure_allow_plaintext_remote_admin: false,
         });
         assert!(validate_config(&config).is_ok());
     }
@@ -6551,5 +6955,190 @@ mod fail_closed_handler_tests {
             country_on_asn_err.contains("country.iso_code"),
             "{country_on_asn_err}"
         );
+    }
+
+    /// 🚫 Duplicate server check inspects every hostname in `site_names()` and
+    /// canonicalizes IPv6 brackets and listeners so secondary aliases or
+    /// `::1` vs `[::1]` cannot silently override another server.
+    #[test]
+    fn duplicate_server_check_catches_secondary_names_and_ipv6_spellings() {
+        let secondary_collision: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {
+                    "name": "primary.test",
+                    "names": ["primary.test", "Alias.Test."],
+                    "listen": [":8080"],
+                    "routes": []
+                },
+                {
+                    "name": "alias.test",
+                    "listen": ["[::]:8080"],
+                    "routes": []
+                }
+            ]
+        }))
+        .unwrap();
+        let error = validate_config(&secondary_collision)
+            .expect_err("secondary name on equivalent listener must collide")
+            .to_string();
+        assert!(error.contains("alias.test"), "{error}");
+
+        let ipv6_bind_collision: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {
+                    "name": "::1",
+                    "bind": "::1",
+                    "listen": [":8080"],
+                    "routes": []
+                },
+                {
+                    "name": "[::1]",
+                    "bind": "[::1]",
+                    "listen": ["[::1]:8080"],
+                    "routes": []
+                }
+            ]
+        }))
+        .unwrap();
+        let error = validate_config(&ipv6_bind_collision)
+            .expect_err("::1 and [::1] on the same bound listener must collide")
+            .to_string();
+        assert!(error.contains("declared more than once"), "{error}");
+    }
+
+    /// 🚫 Validation runs `validate_proxy_protection_handler` inside
+    /// `error_routes` and rejects injected CR/LF/NUL headers in JSON
+    /// `Respond.headers`.
+    #[test]
+    fn error_routes_and_respond_headers_are_validated() {
+        let bad_error_route: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {
+                    "name": "example.test",
+                    "listen": [":8080"],
+                    "routes": [],
+                    "error_routes": [
+                        {
+                            "handlers": [
+                                {
+                                    "type": "reverse_proxy",
+                                    "upstreams": ["127.0.0.1:9000"],
+                                    "retry": {
+                                        "max_attempts": 99
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let error = validate_config(&bad_error_route)
+            .expect_err("invalid reverse_proxy inside error_routes must fail")
+            .to_string();
+        assert!(error.contains("max_attempts"), "{error}");
+
+        for value in ["a\r\nInjected: yes", "a\0b"] {
+            let bad_respond_header: PingclairConfig = serde_json::from_value(serde_json::json!({
+                "servers": [
+                    {
+                        "name": "example.test",
+                        "listen": [":8080"],
+                        "routes": [
+                            {
+                                "path": "/*",
+                                "handler": {
+                                    "type": "respond",
+                                    "status": 200,
+                                    "body": "ok",
+                                    "headers": {
+                                        "X-Inject": value
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .unwrap();
+            let error = validate_config(&bad_respond_header)
+                .expect_err("CR/LF/NUL in Respond.headers must fail validation")
+                .to_string();
+            assert!(error.contains("CR, LF or NUL"), "{value:?}: {error}");
+        }
+    }
+
+    /// 🚫 Security and request-only handlers placed inside `Intercept` or
+    /// `handle_response` are skipped at runtime and must be rejected at
+    /// validation time instead of silently doing nothing.
+    #[test]
+    fn intercept_rejects_handlers_skipped_in_response_context() {
+        for (label, handler_json) in [
+            ("jwt", serde_json::json!({ "type": "jwt" })),
+            (
+                "basic_auth",
+                serde_json::json!({
+                    "type": "basic_auth",
+                    "realm": "Restricted",
+                    "credentials": [
+                        {
+                            "username": "alice",
+                            "password": "$2y$14$abcdefghijklmnopqrstuvwx01234567890123456789012345678",
+                            "algorithm": "bcrypt"
+                        }
+                    ]
+                }),
+            ),
+            (
+                "access_control",
+                serde_json::json!({
+                    "type": "access_control",
+                    "allowed_ips": ["127.0.0.1/32"]
+                }),
+            ),
+            (
+                "rate_limit",
+                serde_json::json!({
+                    "type": "rate_limit",
+                    "requests": 10,
+                    "window_secs": 60
+                }),
+            ),
+            (
+                "cors",
+                serde_json::json!({
+                    "type": "cors",
+                    "allowed_origins": ["https://example.test"]
+                }),
+            ),
+        ] {
+            let config: PingclairConfig = serde_json::from_value(serde_json::json!({
+                "servers": [
+                    {
+                        "name": "example.test",
+                        "listen": [":8080"],
+                        "routes": [
+                            {
+                                "path": "/*",
+                                "handler": {
+                                    "type": "intercept",
+                                    "handlers": [
+                                        {
+                                            "handlers": [handler_json]
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .unwrap();
+            let error = validate_config(&config)
+                .expect_err(&format!("{label} inside Intercept must be rejected"))
+                .to_string();
+            assert!(error.contains("response subroute"), "{label}: {error}");
+        }
     }
 }

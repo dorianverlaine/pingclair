@@ -193,6 +193,9 @@ pub struct RequestContext {
     /// reparsing X-Forwarded-For/Forwarded five times per proxied request.
     pub(crate) transport_peer_ip: Option<IpAddr>,
     pub(crate) transport_client: Option<std::net::SocketAddr>,
+    /// 🎯 Original destination claimed by an inbound PROXY protocol header,
+    /// kept so outbound PROXY headers do not emit the internal loopback port.
+    pub(crate) transport_destination: Option<std::net::SocketAddr>,
     pub(crate) forwarded_for: Option<String>,
     /// 🌐 Verified downstream request scheme forwarded to the upstream.
     pub request_scheme: &'static str,
@@ -377,6 +380,7 @@ impl Default for RequestContext {
             remote_ip: None,
             transport_peer_ip: None,
             transport_client: None,
+            transport_destination: None,
             forwarded_for: None,
             request_scheme: "http",
             response_status: 0,
@@ -764,6 +768,29 @@ pub(crate) struct ProxySlot {
     pub(crate) buffering: RouteBuffering,
     /// 🚨 The error-route index when this proxy belongs to `handle_errors`.
     pub(crate) error_route: Option<usize>,
+}
+
+/// 🔁 Records one dispatched upstream attempt across both dynamic and balanced
+/// dial paths so `max_attempts` and retry metrics stay consistent.
+fn record_upstream_attempt(ctx: &mut RequestContext) {
+    // Attempts beyond the first. A rising retry rate against a flat error rate
+    // is a backend degrading while the proxy hides it — users are fine, the
+    // origin is not, and nothing else says so.
+    if metrics::enabled() && ctx.retry_attempts > 0 {
+        let route = ctx
+            .state
+            .as_ref()
+            .and_then(|state| {
+                ctx.route_index
+                    .and_then(|index| state.config.routes.get(index))
+                    .map(|route| route.path.as_str())
+            })
+            .unwrap_or("-");
+        metrics::UPSTREAM_RETRIES_TOTAL
+            .with_label_values(&[route, "dispatched"])
+            .inc();
+    }
+    ctx.retry_attempts += 1;
 }
 
 /// 🔤 One compiled `map` handler.
@@ -2433,14 +2460,19 @@ impl PingclairProxy {
         &self,
         session: &Session,
         headers: &http::HeaderMap,
-    ) -> (IpAddr, SocketAddr, IpAddr) {
+    ) -> (IpAddr, SocketAddr, IpAddr, Option<SocketAddr>) {
         if let Some(identity) = self.proxy_protocol_identity(session) {
             let client = self.trusted_proxies.verified_client_ip_with_fallback(
                 identity.transport_peer.ip(),
                 identity.client.ip(),
                 headers,
             );
-            return (identity.transport_peer.ip(), identity.client, client);
+            return (
+                identity.transport_peer.ip(),
+                identity.client,
+                client,
+                Some(identity.destination),
+            );
         }
         // 🔌 Port 0 stands for "no port" on a Unix-socket peer, which
         // `{remote_port}` renders as empty.
@@ -2452,6 +2484,7 @@ impl PingclairProxy {
             peer.ip(),
             peer,
             self.trusted_proxies.verified_client_ip(peer.ip(), headers),
+            None,
         )
     }
 
@@ -2465,9 +2498,11 @@ impl PingclairProxy {
                 pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
             })
         });
-        let listener = session.server_addr().and_then(|addr| match addr {
-            pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
-            pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+        let listener = ctx.transport_destination.or_else(|| {
+            session.server_addr().and_then(|addr| match addr {
+                pingora_core::protocols::l4::socket::SocketAddr::Inet(inet) => Some(*inet),
+                pingora_core::protocols::l4::socket::SocketAddr::Unix(_) => None,
+            })
         });
         crate::outbound_proxy_protocol::OutboundProxyEndpoints::resolve(client, listener)
     }
@@ -5408,10 +5443,26 @@ impl PingclairProxy {
                     ctx.request_scheme,
                     &ctx.request_vars,
                 );
-                let mut response = ResponseHeader::build(*code, Some(3)).unwrap();
-                response
-                    .insert_header("Location", location.as_ref())
-                    .unwrap();
+                let Some(location_value) =
+                    crate::http_policy::validated_redirect_location(location.as_ref())
+                else {
+                    tracing::warn!(path, "⚠️ Redirect target contained an invalid header value");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Location".into());
+                    return Ok(true);
+                };
+                let Ok(mut response) = ResponseHeader::build(*code, Some(3)) else {
+                    tracing::warn!(path, code = *code, "⚠️ Redirect status code is invalid");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Status".into());
+                    return Ok(true);
+                };
+                if response.insert_header("Location", location_value).is_err() {
+                    tracing::warn!(path, "⚠️ Redirect Location header could not be inserted");
+                    ctx.error_status = Some(500);
+                    ctx.error_message = Some("Invalid Redirect Location".into());
+                    return Ok(true);
+                }
                 self.write_local_response(session, ctx, response, LocalResponseBody::Empty, false)
                     .await?;
                 Ok(true)
@@ -6876,23 +6927,18 @@ pub(crate) fn apply_map(
                 // row"; a later row may still supply it.
                 continue;
             };
-            let expanded = if let Some(captures) = captures {
-                let mut expanded = String::new();
-                captures.expand(output, &mut expanded);
-                expanded
+            resolved = Some(if let Some(captures) = captures {
+                expand_map_output(output, &captures, request, verified_client_ip, scheme, vars)
             } else {
-                output.clone()
-            };
-            resolved = Some(
                 resolve_caddy_placeholders(
-                    &pingclair_core::config::ConfigText::from(expanded),
+                    output.as_str(),
                     request,
                     verified_client_ip,
                     scheme,
                     vars,
                 )
-                .into_owned(),
-            );
+                .into_owned()
+            });
             break;
         }
         let value = resolved.or_else(|| {
@@ -6911,6 +6957,86 @@ pub(crate) fn apply_map(
             vars.set(destination.clone(), value);
         }
     }
+}
+
+/// 🔤 Expands regex capture references (`$$`, `$name`, `${name}`) and Caddy
+/// placeholders (`{...}`) in one pass over a `map` output template so captured
+/// client text is never re-evaluated as a placeholder (and placeholder values
+/// are never re-evaluated as capture references).
+fn expand_map_output(
+    template: &str,
+    captures: &regex::Captures<'_>,
+    req: &RequestHeader,
+    verified_client_ip: Option<&str>,
+    scheme: &'static str,
+    vars: &crate::http_policy::RequestVars,
+) -> String {
+    let bytes = template.as_bytes();
+    let mut result = String::with_capacity(template.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'$' => match bytes.get(index + 1) {
+                Some(b'$') => {
+                    result.push('$');
+                    index += 2;
+                }
+                Some(b'{') => {
+                    if let Some(rel_end) = bytes[index + 2..].iter().position(|&b| b == b'}') {
+                        let end = index + 2 + rel_end + 1;
+                        captures.expand(&template[index..end], &mut result);
+                        index = end;
+                    } else {
+                        result.push('$');
+                        index += 1;
+                    }
+                }
+                _ => {
+                    let mut end = index + 1;
+                    while bytes
+                        .get(end)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > index + 1 {
+                        captures.expand(&template[index..end], &mut result);
+                        index = end;
+                    } else {
+                        result.push('$');
+                        index += 1;
+                    }
+                }
+            },
+            b'{' => {
+                let start = index + 1;
+                let end = bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'}')
+                    .map_or(bytes.len(), |rel| start + rel);
+                let resolved = resolve_single_placeholder(
+                    &template[start..end],
+                    req,
+                    verified_client_ip,
+                    scheme,
+                    vars,
+                );
+                result.push_str(&resolved);
+                index = (end + 1).min(bytes.len());
+            }
+            _ => {
+                let ch = template[index..]
+                    .chars()
+                    .next()
+                    .expect("index < bytes.len()");
+                result.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+
+    result
 }
 
 /// 💬 One typed source, resolved through the placeholder lookups.
@@ -7942,12 +8068,13 @@ impl ProxyHttp for PingclairProxy {
         // (scanners, misdirected hosts) was logged as `127.0.0.1` (#281).
         // Neither input needs a site: the trusted-proxy policy is global and
         // the tunnel registry is per listener.
-        let (transport_peer_ip, transport_client_ip, verified_client_ip) =
+        let (transport_peer_ip, transport_client_ip, verified_client_ip, transport_destination) =
             self.downstream_identity(session, &session.req_header().headers);
         ctx.verified_client_ip = Some(verified_client_ip);
         ctx.remote_ip = Some(transport_client_ip.ip());
         ctx.transport_peer_ip = Some(transport_peer_ip);
         ctx.transport_client = Some(transport_client_ip);
+        ctx.transport_destination = transport_destination;
         if self.trusted_proxies.contains(transport_peer_ip) {
             // 🛡️ Resolve the forwarding chain now, from the same headers the
             // upstream phase will see. A trusted peer is the only case where
@@ -8982,6 +9109,9 @@ impl ProxyHttp for PingclairProxy {
                     "dynamic upstream did not resolve for this request",
                 );
             };
+            // 🔁 Charge the attempt budget on dynamic dials too so `max_attempts`
+            // bounds retries the same way the balanced branch does.
+            record_upstream_attempt(ctx);
             if let Some(proxy_config) = &proxy_config {
                 ctx.streaming_response = wants_immediate_flush(proxy_config.flush_interval);
             }
@@ -9041,24 +9171,7 @@ impl ProxyHttp for PingclairProxy {
         }
 
         if let Ok((upstream, admission)) = selected {
-            // 🔁 Attempts beyond the first. A rising retry rate against a flat
-            // error rate is a backend degrading while the proxy hides it —
-            // users are fine, the origin is not, and nothing else says so.
-            if metrics::enabled() && ctx.retry_attempts > 0 {
-                let route = ctx
-                    .state
-                    .as_ref()
-                    .and_then(|state| {
-                        ctx.route_index
-                            .and_then(|index| state.config.routes.get(index))
-                            .map(|route| route.path.as_str())
-                    })
-                    .unwrap_or("-");
-                metrics::UPSTREAM_RETRIES_TOTAL
-                    .with_label_values(&[route, "dispatched"])
-                    .inc();
-            }
-            ctx.retry_attempts += 1;
+            record_upstream_attempt(ctx);
             ctx.upstream = Some(upstream.clone());
             ctx.upstream_admission = admission;
 
@@ -9306,7 +9419,7 @@ impl ProxyHttp for PingclairProxy {
             match (ctx.transport_peer_ip, ctx.transport_client) {
                 (Some(peer), Some(client)) => (peer, client),
                 _ => {
-                    let (peer, client, _) =
+                    let (peer, client, _, _) =
                         self.downstream_identity(session, &downstream_headers.headers);
                     (peer, client)
                 }
@@ -11001,3 +11114,51 @@ mod response_cache_tests;
 
 #[cfg(test)]
 mod hash_key_tests;
+
+#[cfg(test)]
+mod map_and_retry_tests {
+    use super::*;
+    use pingclair_core::config::{MapConfig, MapMapping};
+
+    #[test]
+    fn map_regex_capture_is_never_evaluated_as_a_placeholder() {
+        let config = MapConfig {
+            source: "{http.request.header.X-Input}".to_string(),
+            destinations: vec!["{out}".to_string()],
+            mappings: vec![MapMapping {
+                input: None,
+                input_regex: Some("^(.*):(.*)$".to_string()),
+                outputs: vec![Some(
+                    "{http.request.header.X-Prefix}-${1}-$2-$$1".to_string(),
+                )],
+            }],
+            defaults: Vec::new(),
+        };
+        let plan = MapPlan::new(&config).unwrap();
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request
+            .insert_header("X-Secret", "TOP_SECRET_VALUE")
+            .unwrap();
+        request.insert_header("X-Prefix", "$1").unwrap();
+        request
+            .insert_header("X-Input", "{http.request.header.X-Secret}:tail")
+            .unwrap();
+        let mut vars = crate::http_policy::RequestVars::default();
+
+        apply_map(&plan, &request, Some("198.51.100.1"), "https", &mut vars);
+
+        assert_eq!(
+            vars.get("out"),
+            Some("$1-{http.request.header.X-Secret}-tail-$1")
+        );
+    }
+
+    #[test]
+    fn record_upstream_attempt_increments_retry_attempts() {
+        let mut ctx = RequestContext::default();
+        assert_eq!(ctx.retry_attempts, 0);
+        record_upstream_attempt(&mut ctx);
+        record_upstream_attempt(&mut ctx);
+        assert_eq!(ctx.retry_attempts, 2);
+    }
+}

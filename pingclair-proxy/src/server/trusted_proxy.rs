@@ -78,7 +78,7 @@ impl TrustedProxyPolicy {
     }
 
     pub(super) fn contains(&self, address: IpAddr) -> bool {
-        self.networks.contains(address)
+        self.networks.contains(address.to_canonical())
     }
 
     pub(super) fn verified_client_ip(&self, peer: IpAddr, headers: &http::HeaderMap) -> IpAddr {
@@ -91,6 +91,10 @@ impl TrustedProxyPolicy {
         fallback: IpAddr,
         headers: &http::HeaderMap,
     ) -> IpAddr {
+        // 🛡️ Canonicalize at the trust boundary so IPv4-mapped IPv6 peers match
+        // IPv4 trust ranges and callers never observe a non-canonical fallback.
+        let transport_peer = transport_peer.to_canonical();
+        let fallback = fallback.to_canonical();
         if !self.contains(transport_peer) {
             return fallback;
         }
@@ -493,4 +497,51 @@ fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
                 .and_then(|ip| ip.parse::<IpAddr>().ok())
         });
     parsed.map(super::canonical_client_ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("test address parses")
+    }
+
+    #[test]
+    fn contains_and_verified_client_ip_canonicalize_mapped_ipv4() {
+        let policy = TrustedProxyPolicy::from_rules(&["127.0.0.1/32".to_string()]);
+        assert!(policy.contains(ip("::ffff:127.0.0.1")));
+        assert!(!policy.contains(ip("::ffff:203.0.113.7")));
+        assert!(!policy.contains(ip("::127.0.0.1")));
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        assert_eq!(
+            policy.verified_client_ip_with_fallback(
+                ip("::ffff:127.0.0.1"),
+                ip("::ffff:127.0.0.1"),
+                &headers,
+            ),
+            ip("203.0.113.7")
+        );
+
+        let empty = http::HeaderMap::new();
+        assert_eq!(
+            policy.verified_client_ip_with_fallback(
+                ip("::ffff:127.0.0.1"),
+                ip("::ffff:127.0.0.1"),
+                &empty,
+            ),
+            ip("127.0.0.1")
+        );
+
+        assert_eq!(
+            policy.verified_client_ip_with_fallback(
+                ip("198.51.100.1"),
+                ip("::ffff:127.0.0.1"),
+                &headers,
+            ),
+            ip("127.0.0.1")
+        );
+    }
 }

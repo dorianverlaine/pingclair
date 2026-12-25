@@ -24,6 +24,8 @@ async fn h3_jwt_enforces_401_without_fallthrough_and_resolves_claims() {
                 header X-Tenant {{http.auth.claims.tenant}}
                 jwt {{
                     secret HS256 {secret_b64}
+                    allow_any_issuer
+                    allow_any_audience
                 }}
                 @admin vars {{http.auth.claims.role}} admin
                 respond @admin "h3-admin:{{http.auth.claims.sub}}" 200

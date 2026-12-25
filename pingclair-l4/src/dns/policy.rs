@@ -56,3 +56,24 @@ impl Policy {
 #[cfg(test)]
 #[path = "policy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod nat64_tests {
+    use super::*;
+
+    #[test]
+    fn nat64_answers_require_explicit_allowance() {
+        let default_policy = Policy::prepare(None, &[]).unwrap();
+        for addr in ["64:ff9b::a00:1", "64:ff9b::808:808", "64:ff9b:1::1"] {
+            assert!(
+                !default_policy.permits(SocketAddr::new(addr.parse().unwrap(), 443)),
+                "{addr} must be denied by default"
+            );
+        }
+
+        let allowed = Policy::prepare(Some(&["64:ff9b::808:808/128".into()]), &[]).unwrap();
+        assert!(allowed.permits("[64:ff9b::808:808]:443".parse().unwrap()));
+        assert!(!allowed.permits("[64:ff9b::a00:1]:443".parse().unwrap()));
+        assert!(!allowed.permits("[64:ff9b:1::1]:443".parse().unwrap()));
+    }
+}

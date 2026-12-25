@@ -65,7 +65,23 @@ pub fn compile(source: &str) -> Result<PingclairConfig, FullCompileError> {
 /// `validate` and `run` still refuse those documents, because they are the
 /// paths that have to honour them.
 pub fn adapt(source: &str) -> Result<PingclairConfig, FullCompileError> {
-    compile_named_with(source, None, false)
+    compile_named_with(source, None, false, true)
+}
+
+/// 🛡️ Adapts a Pingclairfile for untrusted/API callers without validating it.
+///
+/// Disables `{$ENV}` environment variable expansion and all filesystem
+/// `import`s (both relative and absolute).
+pub fn adapt_restricted(source: &str) -> Result<PingclairConfig, FullCompileError> {
+    compile_named_with(source, None, false, false)
+}
+
+/// 🛡️ Compiles and validates a Pingclairfile for untrusted/API callers.
+///
+/// Disables `{$ENV}` environment variable expansion and all filesystem
+/// `import`s (both relative and absolute).
+pub fn compile_restricted(source: &str) -> Result<PingclairConfig, FullCompileError> {
+    compile_named_with(source, None, true, false)
 }
 
 /// 📄 The same, for a file: `.json` is parsed, anything else is adapted.
@@ -130,29 +146,34 @@ pub fn compile_named(
     source: &str,
     name: Option<&Path>,
 ) -> Result<PingclairConfig, FullCompileError> {
-    compile_named_with(source, name, true)
+    compile_named_with(source, name, true, true)
 }
 
-/// 🔧 One implementation, two callers: `compile*` validates, `adapt*` does not.
+/// 🔧 One implementation, two axes: `compile*` validates (`adapt*` does not),
+/// and `allow_unrestricted` enables `{$ENV}` expansion and filesystem imports.
 fn compile_named_with(
     source: &str,
     name: Option<&Path>,
     validate: bool,
+    allow_unrestricted: bool,
 ) -> Result<PingclairConfig, FullCompileError> {
     // 🧩 Parse and analyze the human-readable configuration. The file's own
     // directory goes with it, because a relative `import` resolves against the
     // importing file rather than the working directory — a configuration that
     // works when started from its own directory and fails from anywhere else is
     // worse than one that never worked.
-    let ast = caddyfile::parser::compile_from(source, name.and_then(|p| p.parent())).map_err(
-        |error| match name {
-            Some(path) => FullCompileError::InFile {
-                path: path.display().to_string(),
-                source: Box::new(error.into()),
-            },
-            None => error.into(),
+    let ast = if allow_unrestricted {
+        caddyfile::parser::compile_from(source, name.and_then(|p| p.parent()))
+    } else {
+        caddyfile::parser::compile_restricted(source)
+    }
+    .map_err(|error| match name {
+        Some(path) => FullCompileError::InFile {
+            path: path.display().to_string(),
+            source: Box::new(error.into()),
         },
-    )?;
+        None => error.into(),
+    })?;
 
     // 🏗️ Compile the typed tree and enforce cross-field invariants.
     let config = compile_ast(&ast)?;
@@ -181,7 +202,7 @@ fn compile_file_with(path: &Path, validate: bool) -> Result<PingclairConfig, Ful
         }
         Ok(config)
     } else {
-        compile_named_with(&source, Some(path), validate)
+        compile_named_with(&source, Some(path), validate, true)
     }
 }
 
@@ -278,7 +299,7 @@ fn compile_source_unvalidated(
         compiler::normalize_global_options(&mut config);
         Ok(config)
     } else {
-        compile_named_with(source, Some(path), false)
+        compile_named_with(source, Some(path), false, true)
     }
 }
 
@@ -2894,13 +2915,35 @@ mod directory_merge_tests {
         );
     }
 
-    /// 🛡️ The other half of the cache/tenant check: a `header_up` that reads
-    /// the request changes what the origin returns while the key stays the
-    /// client's URL, so one tenant's response would answer another's request.
+    /// 🛡️ The other half of the cache/tenant check: any `header_up` carrying a
+    /// placeholder — including `{header.*}` shorthand and `{http.vars.*}` —
+    /// changes what the origin returns while the key stays the client's URL,
+    /// so one tenant's response would answer another's request.
     #[test]
     fn a_request_dependent_header_up_cannot_be_cached() {
+        for value in [
+            "\"{http.request.header.X-Tenant}\"",
+            "\"{header.X-Org}\"",
+            "\"{http.vars.tenant}\"",
+            "\"{query.tenant}\"",
+        ] {
+            let config = format!(
+                "http://127.0.0.1:8080 {{\n    reverse_proxy 127.0.0.1:9000 {{\n        header_up X-Tenant {value}\n        cache {{\n            ttl 60s\n        }}\n    }}\n}}"
+            );
+            let error = compile(&config).expect_err(&format!("{value} must be refused"));
+            assert!(
+                error.to_string().contains("cache cannot be combined"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    /// 🛡️ `header_up` regex replacement mutates upstream headers based on
+    /// client input, so it cannot share a cached proxy.
+    #[test]
+    fn header_up_replace_cannot_be_cached() {
         let error = compile(
-            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"{http.request.header.X-Tenant}\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up >X-Tenant alice bob\n        cache {\n            ttl 60s\n        }\n    }\n}",
         )
         .expect_err("the combination must be refused");
         assert!(
@@ -2909,17 +2952,31 @@ mod directory_merge_tests {
         );
     }
 
-    /// ✅ A literal header and a site variable do not vary per client, so they
-    /// keep sharing one cached entry; refusing them would break working sites.
+    /// 🛡️ `request_header` or `vars` + `header_up` before a cached proxy
+    /// mutates upstream headers outside the cache key and must be refused.
     #[test]
-    fn static_and_site_variable_header_up_values_may_be_cached() {
-        for value in ["\"fixed\"", "\"{http.vars.tenant}\""] {
-            let config = format!(
-                "http://127.0.0.1:8080 {{\n    reverse_proxy 127.0.0.1:9000 {{\n        header_up X-Tenant {value}\n        cache {{\n            ttl 60s\n        }}\n    }}\n}}"
+    fn request_header_or_vars_before_cache_is_refused() {
+        let cases = [
+            "http://127.0.0.1:8080 {\n    request_header X-Tenant {http.request.header.X-Org}\n    reverse_proxy 127.0.0.1:9000 {\n        cache {\n            ttl 60s\n        }\n    }\n}",
+            "http://127.0.0.1:8080 {\n    vars tenant {http.request.header.X-Org}\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"{http.vars.tenant}\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        ];
+        for config in cases {
+            let error = compile(config).expect_err("the combination must be refused");
+            assert!(
+                error.to_string().contains("cache cannot be combined"),
+                "{error}"
             );
-            let compiled = compile(&config);
-            assert!(compiled.is_ok(), "{value}: {:?}", compiled.err());
         }
+    }
+
+    /// ✅ A literal header value contains no placeholders and does not vary
+    /// per client, so it may still share one cached entry.
+    #[test]
+    fn static_literal_header_up_value_may_be_cached() {
+        let compiled = compile(
+            "http://127.0.0.1:8080 {\n    reverse_proxy 127.0.0.1:9000 {\n        header_up X-Tenant \"fixed\"\n        cache {\n            ttl 60s\n        }\n    }\n}",
+        );
+        assert!(compiled.is_ok(), "{:?}", compiled.err());
     }
 
     /// 🔐 The access logger needs every header a JWT handler reads, including
@@ -2927,13 +2984,41 @@ mod directory_merge_tests {
     #[test]
     fn jwt_from_headers_are_collected_from_nested_handlers() {
         let config = compile(
-            "http://127.0.0.1:8080 {\n    handle_path /api/* {\n        jwt {\n            from_header X-Assertion\n            secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        }\n        respond \"ok\"\n    }\n}",
+            "http://127.0.0.1:8080 {\n    handle_path /api/* {\n        jwt {\n            from_header X-Assertion\n            secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n            issuer https://id.example.test\n            audience api\n        }\n        respond \"ok\"\n    }\n}",
         )
         .expect("the nested jwt configuration must compile");
         assert_eq!(
             crate::compiler::jwt_token_headers(&config),
             vec!["X-Assertion".to_string()]
         );
+    }
+
+    /// 🚫 M-15: `jwt` must declare `issuer` and `audience` explicitly unless
+    /// opted out with `allow_any_issuer` / `allow_any_audience`.
+    #[test]
+    fn jwt_requires_issuer_and_audience_unless_opted_out() {
+        let missing_both = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n    }\n    respond \"ok\"\n}",
+        )
+        .expect_err("jwt without issuer must fail closed");
+        assert!(
+            missing_both.to_string().contains("issuer"),
+            "{missing_both}"
+        );
+
+        let missing_aud = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        issuer https://id.example.test\n    }\n    respond \"ok\"\n}",
+        )
+        .expect_err("jwt without audience must fail closed");
+        assert!(
+            missing_aud.to_string().contains("audience"),
+            "{missing_aud}"
+        );
+
+        let opted_out = compile(
+            "http://127.0.0.1:8080 {\n    jwt {\n        secret HS256 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n        allow_any_issuer\n        allow_any_audience\n    }\n    respond \"ok\"\n}",
+        );
+        assert!(opted_out.is_ok(), "{:?}", opted_out.err());
     }
 
     /// 🚫 A plaintext listener cannot carry a mutual-TLS policy.
@@ -2951,6 +3036,60 @@ mod directory_merge_tests {
         assert!(
             message.contains("plaintext") && message.contains("client_auth"),
             "{message}"
+        );
+    }
+
+    /// 🚫 H-10: `client_auth` on `http_port` or mixed plaintext+TLS listeners
+    /// must be refused at compile time instead of skipping mTLS at runtime.
+    #[test]
+    fn http_port_or_mixed_listeners_cannot_claim_client_auth() {
+        // Bare `:http_port` in Caddyfile.
+        let error = compile(
+            "{\n    admin off\n    http_port 19080\n    https_port 19081\n}\n:19080 {\n    tls {\n        client_auth {\n            mode require\n        }\n    }\n    respond \"PLAINTEXT-PROTECTED\"\n}",
+        )
+        .expect_err("http_port listener with client_auth must be refused");
+        assert!(
+            error.to_string().contains("client_auth") && error.to_string().contains("plaintext"),
+            "{error}"
+        );
+
+        // JSON ServerConfig mixing plaintext `:18080` and HTTPS `:18443`.
+        let value = serde_json::json!({
+            "global": { "http_port": 18080, "https_port": 18443 },
+            "servers": [{
+                "name": "mixed.example",
+                "names": ["mixed.example"],
+                "listen": [":18080", ":18443"],
+                "tls": {
+                    "internal": true,
+                    "client_auth": { "mode": "require" }
+                },
+                "routes": [{
+                    "path": "/*",
+                    "handler": { "type": "respond", "status": 200, "body": "secret" }
+                }]
+            }]
+        });
+        let config: PingclairConfig = serde_json::from_value(value).expect("valid JSON");
+        let error = compiler::validate_config(&config)
+            .expect_err("mixed plaintext+TLS server with client_auth must be refused");
+        assert!(
+            error.to_string().contains("client_auth") && error.to_string().contains("plaintext"),
+            "{error}"
+        );
+    }
+
+    /// 🚫 H-06: explicitly enabling HTTP/3 on a listener that requires inbound
+    /// PROXY protocol must be refused at compile time.
+    #[test]
+    fn proxy_protocol_listener_cannot_explicitly_enable_http3() {
+        let error = compile(
+            "{\n    admin off\n    trusted_proxies static 127.0.0.1/32\n    servers :19443 {\n        protocols h1 h2 h3\n        listener_wrappers {\n            proxy_protocol\n        }\n    }\n}\n:19443 {\n    tls internal\n    respond \"ok\"\n}",
+        )
+        .expect_err("proxy_protocol + explicit h3 must be refused");
+        assert!(
+            error.to_string().contains("proxy_protocol") && error.to_string().contains("HTTP/3"),
+            "{error}"
         );
     }
 

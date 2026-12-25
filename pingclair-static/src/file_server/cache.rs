@@ -307,12 +307,17 @@ impl FileServer {
     // MARK: - Sidecar ETags
 }
 
+/// 🏷️ Upper bound on a sidecar `.etag` file read into memory.
+const MAX_ETAG_SIDECAR_BYTES: u64 = 4 * 1024;
+
 /// 🏷️ Reads a precomputed ETag from a sidecar file, if the site names any.
 ///
 /// The value is used as written after trimming, and quoted when it is not
 /// already: an unquoted ETag is invalid per RFC 9110 and would be dropped by
 /// caches without a word, which is the silent failure this avoids.
 fn read_sidecar_etag(file_path: &Path, extensions: &[String]) -> Option<SidecarTag> {
+    use std::io::Read;
+
     // 🕳️ The overwhelmingly common case: nothing configured, no syscall.
     if extensions.is_empty() {
         return None;
@@ -325,19 +330,63 @@ fn read_sidecar_etag(file_path: &Path, extensions: &[String]) -> Option<SidecarT
         }
         sidecar.push(extension);
         let sidecar_path = PathBuf::from(sidecar);
-        let Ok(contents) = std::fs::read_to_string(&sidecar_path) else {
+        let Ok(file) = std::fs::File::open(&sidecar_path) else {
             continue;
         };
-        let value = contents.trim();
-        // 🚫 An empty sidecar is not an ETag; fall through to the derived one
-        // rather than emitting `""`, which every cache treats as a mismatch.
-        if value.is_empty() {
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            tracing::warn!(
+                sidecar = %sidecar_path.display(),
+                "🚫 Ignoring a sidecar ETag that is not a regular file"
+            );
             continue;
         }
-        let tag = if value.starts_with('"') || value.starts_with("W/") {
-            value.to_string()
-        } else {
-            format!("\"{value}\"")
+        if meta.len() > MAX_ETAG_SIDECAR_BYTES {
+            tracing::warn!(
+                sidecar = %sidecar_path.display(),
+                size = meta.len(),
+                max_bytes = MAX_ETAG_SIDECAR_BYTES,
+                "🚫 Ignoring an oversized sidecar ETag file"
+            );
+            continue;
+        }
+        // 🛡️ Cap the read independently of `meta.len()` so a file growing
+        // between `metadata()` and `read_to_end()` cannot bypass the limit.
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        let Ok(bytes_read) = file.take(MAX_ETAG_SIDECAR_BYTES + 1).read_to_end(&mut buf) else {
+            continue;
+        };
+        if bytes_read as u64 > MAX_ETAG_SIDECAR_BYTES {
+            tracing::warn!(
+                sidecar = %sidecar_path.display(),
+                max_bytes = MAX_ETAG_SIDECAR_BYTES,
+                "🚫 Ignoring an oversized sidecar ETag file"
+            );
+            continue;
+        }
+        let Ok(mut contents) = String::from_utf8(buf) else {
+            continue;
+        };
+        let start = contents.len() - contents.trim_start().len();
+        let end = contents.trim_end().len();
+        // 🚫 An empty sidecar is not an ETag; fall through to the derived one
+        // rather than emitting `""`, which every cache treats as a mismatch.
+        if start >= end {
+            continue;
+        }
+        let tag = {
+            let value = &contents[start..end];
+            if value.starts_with('"') || value.starts_with("W/") {
+                contents.truncate(end);
+                if start > 0 {
+                    contents.drain(..start);
+                }
+                contents
+            } else {
+                format!("\"{value}\"")
+            }
         };
         // 🚫 A sidecar that is not an entity tag (an embedded line break, a
         // stray quote, a control character) is skipped with a warning and the
@@ -635,6 +684,48 @@ mod meta_cache_tests {
         assert_eq!(
             cached.last_modified.as_ref().map(header_text),
             rebuilt.last_modified.as_ref().map(header_text)
+        );
+    }
+
+    #[test]
+    fn sidecar_etag_reads_normal_file_and_ignores_oversized_or_non_regular_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.js");
+        let sidecar = dir.path().join("app.js.etag");
+        std::fs::write(&path, b"console.log(1);").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let exts = vec!["etag".to_string()];
+        let derived = FileServer::build_meta(&path, &metadata, metadata.len(), &[], 5);
+
+        // Normal quoted sidecar with surrounding whitespace.
+        std::fs::write(&sidecar, b"  \"build-123\"  \n").unwrap();
+        let quoted = FileServer::build_meta(&path, &metadata, metadata.len(), &exts, 5);
+        assert_eq!(header_text(quoted.etags.for_coding(None)), "\"build-123\"");
+
+        // Normal unquoted sidecar is quoted automatically.
+        std::fs::write(&sidecar, b"build-456\n").unwrap();
+        let unquoted = FileServer::build_meta(&path, &metadata, metadata.len(), &exts, 5);
+        assert_eq!(
+            header_text(unquoted.etags.for_coding(None)),
+            "\"build-456\""
+        );
+
+        // Oversized sidecar (> 4 KiB) is ignored and falls back to derived ETag.
+        let oversized = format!("\"{}\"", "a".repeat(MAX_ETAG_SIDECAR_BYTES as usize));
+        std::fs::write(&sidecar, oversized.as_bytes()).unwrap();
+        let fallback = FileServer::build_meta(&path, &metadata, metadata.len(), &exts, 5);
+        assert_eq!(
+            header_text(fallback.etags.for_coding(None)),
+            header_text(derived.etags.for_coding(None))
+        );
+
+        // Non-regular sidecar (directory) is ignored and falls back to derived ETag.
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let dir_fallback = FileServer::build_meta(&path, &metadata, metadata.len(), &exts, 5);
+        assert_eq!(
+            header_text(dir_fallback.etags.for_coding(None)),
+            header_text(derived.etags.for_coding(None))
         );
     }
 }

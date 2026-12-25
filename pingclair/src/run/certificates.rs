@@ -106,7 +106,12 @@ fn convert_preferred_chains(
     }
 }
 
-/// 🏛️ Collects per-site ACME issuer overrides resolved against the global defaults.
+/// 🏛️ Collects per-site ACME issuer configurations resolved against the global
+/// defaults.
+///
+/// Exact entries are emitted for every concrete publicly-issuable site, even
+/// when it inherits the global defaults, so a sibling wildcard override
+/// (`*.example.test`) cannot shadow that site at runtime.
 fn site_acme_issuers(
     config: &pingclair_core::config::PingclairConfig,
 ) -> std::collections::HashMap<String, pingclair_tls::auto_https::SiteAcmeIssuerConfig> {
@@ -137,9 +142,6 @@ fn site_acme_issuers(
             || !tls.ca_roots.is_empty()
             || tls.acme_email.is_some()
             || tls.preferred_chains.is_some();
-        if !has_override {
-            continue;
-        }
         let directory_url = tls.ca.as_deref().unwrap_or(default_directory).to_string();
         let email = tls
             .acme_email
@@ -174,15 +176,74 @@ fn site_acme_issuers(
             preferred_chains,
         };
         for name in site_names(server) {
-            if pingclair_core::config::is_valid_public_issuance_name(name) {
-                issuers.insert(
-                    name.trim_end_matches('.').to_ascii_lowercase(),
-                    site_config.clone(),
-                );
+            if !pingclair_core::config::is_valid_public_issuance_name(name) {
+                continue;
+            }
+            let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+            // 🛡️ Concrete sites always get an exact entry so wildcard overrides
+            // cannot hijack them during issuer lookup or cert-store hydration.
+            if has_override || !normalized.starts_with("*.") {
+                issuers.insert(normalized, site_config.clone());
             }
         }
     }
     issuers
+}
+
+/// 💾 Verifies `dir` is writable using an unpredictable, exclusively created
+/// probe file (`O_CREAT | O_EXCL` plus `O_NOFOLLOW` on Unix) that is removed
+/// on drop.
+fn probe_dir_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ProbeGuard(std::path::PathBuf);
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_ATTEMPTS: usize = 8;
+
+    let pid = std::process::id();
+    for _ in 0..MAX_ATTEMPTS {
+        let mut nonce = [0u8; 8];
+        boring::rand::rand_bytes(&mut nonce)
+            .map_err(|error| std::io::Error::other(format!("random probe name failed: {error}")))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe_path = dir.join(format!(
+            ".write-probe-{pid}-{nanos}-{seq}-{:016x}",
+            u64::from_le_bytes(nonce)
+        ));
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        match options.open(&probe_path) {
+            Ok(mut file) => {
+                let _guard = ProbeGuard(probe_path);
+                file.write_all(b"ok")?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique write-probe file",
+    ))
 }
 
 /// 🔐 Whether any configured site terminates TLS on any of its listeners.
@@ -306,14 +367,12 @@ pub(super) fn prepare(
     // 💾 Probe writeability before any ACME or internal-CA work: a store that
     // cannot persist certificates must fail startup with a clear message, not
     // a confusing mid-flight error later.
-    let probe = tls_store_path.join(format!(".write-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"ok").map_err(|error| {
+    probe_dir_writable(tls_store_path).map_err(|error| {
         anyhow::anyhow!(
             "🔐 TLS store {tls_store_path_str} is not writable: {error} \
              (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
         )
     })?;
-    let _ = std::fs::remove_file(&probe);
 
     let mut auto_https_config = pingclair_tls::auto_https::AutoHttpsConfig::default();
     if let Some(raw_export_dir) = &config.global.cert_export_dir {
@@ -351,11 +410,9 @@ pub(super) fn prepare(
             })?;
         }
         // 💾 Probe writeability before issuance so a read-only mount fails loudly at startup.
-        let export_probe = export_path.join(format!(".write-probe-{}", std::process::id()));
-        std::fs::write(&export_probe, b"ok").map_err(|error| {
+        probe_dir_writable(export_path).map_err(|error| {
             anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} is not writable: {error}")
         })?;
-        let _ = std::fs::remove_file(&export_probe);
         auto_https_config.export_path = Some(trimmed_export);
     }
     if let Some(email) = &config.global.email {
@@ -886,5 +943,106 @@ mod tests {
             pingclair_config::compile("http://www.example.test:8080 {\n\trespond \"hi\"\n}\n")
                 .expect("compiles");
         assert!(acme_server_sites(&config).is_empty());
+    }
+
+    /// 🏛️ A concrete site inheriting the global ACME CA must keep an exact
+    /// entry so a sibling wildcard override cannot hijack its issuer lookup.
+    #[test]
+    fn wildcard_override_does_not_shadow_concrete_site_using_global_ca() {
+        let source = r#"
+{
+    acme_ca https://global-ca.example.test/directory
+    email ops@example.test
+}
+*.example.test {
+    tls {
+        ca https://override-ca.example.test/directory
+    }
+    respond "wildcard"
+}
+foo.example.test {
+    respond "concrete-global"
+}
+baz.example.test {
+    tls {
+        ca https://custom-ca.example.test/directory
+    }
+    respond "concrete-custom"
+}
+*.other.test {
+    respond "wildcard-global"
+}
+"#;
+        let config = pingclair_config::compile(source).expect("compiles");
+        let issuers = site_acme_issuers(&config);
+
+        assert_eq!(
+            issuers
+                .get("*.example.test")
+                .map(|s| s.directory_url.as_str()),
+            Some("https://override-ca.example.test/directory")
+        );
+        assert_eq!(
+            issuers
+                .get("foo.example.test")
+                .map(|s| s.directory_url.as_str()),
+            Some("https://global-ca.example.test/directory")
+        );
+        assert_eq!(
+            issuers
+                .get("foo.example.test")
+                .and_then(|s| s.email.as_deref()),
+            Some("ops@example.test")
+        );
+        assert_eq!(
+            issuers
+                .get("baz.example.test")
+                .map(|s| s.directory_url.as_str()),
+            Some("https://custom-ca.example.test/directory")
+        );
+        assert!(
+            !issuers.contains_key("*.other.test"),
+            "wildcard site without an override should not emit an override entry"
+        );
+    }
+
+    #[test]
+    fn probe_dir_writable_succeeds_and_cleans_up_probe_file() {
+        let dir = tempfile::tempdir().unwrap();
+        probe_dir_writable(dir.path()).expect("writable tempdir probe should succeed");
+        let remaining: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            remaining.is_empty(),
+            "probe file was left behind: {remaining:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_dir_writable_does_not_follow_predictable_pid_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let legacy_probe = dir
+            .path()
+            .join(format!(".write-probe-{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &legacy_probe).unwrap();
+
+        probe_dir_writable(dir.path()).expect("probe should use a unique file");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn probe_dir_writable_rejects_missing_or_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(probe_dir_writable(&missing).is_err());
+
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(probe_dir_writable(&file).is_err());
     }
 }

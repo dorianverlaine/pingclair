@@ -108,19 +108,27 @@ mod tests {
             credentials_path_for_directory(root, "https://acme.sandbox.test:8443/directory")
                 .unwrap();
 
+        let prod_key =
+            crate::cert_store::acme_issuer_key("https://acme-v02.api.letsencrypt.org/directory")
+                .unwrap();
+        let staging_key = crate::cert_store::acme_issuer_key(
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+        )
+        .unwrap();
+        let custom_key =
+            crate::cert_store::acme_issuer_key("https://acme.sandbox.test:8443/directory").unwrap();
+
         assert_eq!(
             prod,
-            PathBuf::from("/tmp/store/acme/acme-v02.api.letsencrypt.org-directory/account.json")
+            PathBuf::from(format!("/tmp/store/acme/{prod_key}/account.json"))
         );
         assert_eq!(
             staging,
-            PathBuf::from(
-                "/tmp/store/acme/acme-staging-v02.api.letsencrypt.org-directory/account.json"
-            )
+            PathBuf::from(format!("/tmp/store/acme/{staging_key}/account.json"))
         );
         assert_eq!(
             custom,
-            PathBuf::from("/tmp/store/acme/acme.sandbox.test-8443-directory/account.json")
+            PathBuf::from(format!("/tmp/store/acme/{custom_key}/account.json"))
         );
         assert_ne!(prod, staging);
         assert_ne!(prod, custom);

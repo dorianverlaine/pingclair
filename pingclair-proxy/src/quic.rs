@@ -754,6 +754,13 @@ fn parse_h3_request_with_policy(
         if name.iter().any(|byte| byte.is_ascii_uppercase()) {
             return None;
         }
+        // 🛡️ RFC 9114 §10.3 forbids a field value that starts or ends with
+        // SP/HTAB. Rejecting it here keeps request matchers and the upstream
+        // from ever disagreeing about a padded value, and resets the stream
+        // with `H3_MESSAGE_ERROR`.
+        if crate::http_policy::trim_field_value_ows(h.value()).len() != h.value().len() {
+            return None;
+        }
         // 🔌 Connection-specific fields make the message malformed (§4.2).
         // They describe one hop of an HTTP/1.1 connection, and HTTP/3 has no
         // such hop. Refusing them here, rather than stripping them later,
@@ -811,11 +818,18 @@ fn parse_h3_request_with_policy(
     }
 
     // 🌐 `Host` is already lowercase here, because an uppercase field name was
-    // refused above.
-    let host = headers
-        .iter()
-        .find(|(name, _)| name == http::header::HOST)
-        .and_then(|(_, value)| value.to_str().ok());
+    // refused above. Refuse duplicate, invalid, or non-UTF-8 `Host` values
+    // rather than skipping the `:authority` comparison.
+    let mut host: Option<&str> = None;
+    for (name, value) in &headers {
+        if name != http::header::HOST {
+            continue;
+        }
+        if host.is_some() || !crate::http_policy::request_host_is_valid(value.as_bytes()) {
+            return None;
+        }
+        host = Some(value.to_str().ok()?);
+    }
     match (authority.as_deref(), host) {
         (Some(authority), Some(host)) if !authority.eq_ignore_ascii_case(host) => return None,
         (None, Some(host)) => authority = Some(host.to_owned()),
@@ -1225,6 +1239,130 @@ impl ResponseSink {
 /// still paces the actual wire rate.
 const BODY_QUEUE_CAP: usize = 128 * 1024;
 
+/// 🧮 Per-connection caps on response events parked in `deferred`.
+///
+/// Without a budget, draining `resp_rx` into `deferred` bypassed the channel's
+/// bound and let slow streams pin unbounded handler output. Once either cap is
+/// reached, the worker stops draining `resp_rx` so handlers block on the
+/// channel instead. Sized beside `RESP_CHANNEL_CAPACITY` (32 slots ≈ 2 MiB).
+const DEFERRED_MAX_EVENTS: usize = 64;
+const DEFERRED_MAX_BYTES: usize = BODY_QUEUE_CAP * 16;
+
+/// 🧮 Counts the payload bytes retained by one queued response event.
+fn resp_event_bytes(event: &RespEvent) -> usize {
+    fn headers_bytes(headers: &[quiche::h3::Header]) -> usize {
+        headers.iter().fold(0usize, |acc, header| {
+            acc.saturating_add(header.name().len())
+                .saturating_add(header.value().len())
+        })
+    }
+
+    match &event.msg {
+        RespMsg::Body(bytes, _) => bytes.len(),
+        RespMsg::Headers(headers, _)
+        | RespMsg::Informational(headers)
+        | RespMsg::Trailers(headers) => headers_bytes(headers),
+        RespMsg::HandlerDone | RespMsg::Abort(_) => 0,
+    }
+}
+
+/// 🧮 Bounded FIFO buffer of response events waiting on a stream's body cap.
+///
+/// All mutations keep `bytes` synchronized with `queue` so accounting cannot
+/// drift across pushes, selective pops, and dead-stream cleanups.
+#[derive(Default)]
+struct DeferredEvents {
+    queue: VecDeque<RespEvent>,
+    bytes: usize,
+}
+
+impl DeferredEvents {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 🧮 Whether parking another event stays within the connection budget.
+    fn can_defer(&self) -> bool {
+        self.queue.len() < DEFERRED_MAX_EVENTS && self.bytes < DEFERRED_MAX_BYTES
+    }
+
+    fn is_stream_blocked(&self, stream_id: u64) -> bool {
+        self.queue.iter().any(|event| event.stream_id == stream_id)
+    }
+
+    fn push(&mut self, event: RespEvent) {
+        self.bytes = self.bytes.saturating_add(resp_event_bytes(&event));
+        self.queue.push_back(event);
+    }
+
+    /// 🌊 Releases the first queued event of any stream that has room again,
+    /// preserving per-stream FIFO ordering.
+    fn take_next_fitting(&mut self, streams: &HashMap<u64, StreamState>) -> Option<RespEvent> {
+        let mut index = 0;
+        while index < self.queue.len() {
+            let stream_id = self.queue[index].stream_id;
+            let first_for_stream = !self
+                .queue
+                .iter()
+                .take(index)
+                .any(|event| event.stream_id == stream_id);
+            if first_for_stream && H3App::event_fits(streams, &self.queue[index]) {
+                let event = self.queue.remove(index)?;
+                self.bytes = self.bytes.saturating_sub(resp_event_bytes(&event));
+                return Some(event);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// 🧮 Checks parked events first, then drains `rx` only while budget remains.
+    fn take_appliable(
+        &mut self,
+        rx: &mut mpsc::Receiver<RespEvent>,
+        streams: &HashMap<u64, StreamState>,
+    ) -> Option<RespEvent> {
+        if let Some(event) = self.take_next_fitting(streams) {
+            return Some(event);
+        }
+
+        while self.can_defer() {
+            let Ok(event) = rx.try_recv() else {
+                break;
+            };
+            if !self.is_stream_blocked(event.stream_id) && H3App::event_fits(streams, &event) {
+                return Some(event);
+            }
+            self.push(event);
+        }
+        None
+    }
+
+    /// 🧹 Drops every parked event belonging to a closed or unknown stream.
+    fn drop_stream(&mut self, stream_id: u64) {
+        let mut bytes = self.bytes;
+        self.queue.retain(|event| {
+            if event.stream_id == stream_id {
+                bytes = bytes.saturating_sub(resp_event_bytes(event));
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = bytes;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 // MARK: - Connection / stream state
 
 /// Per-stream state owned by the event loop.
@@ -1281,6 +1419,45 @@ struct StreamState {
     /// see [`crate::drain`]. `None` for streams this server answered without
     /// running a handler.
     in_flight: Option<crate::drain::InFlight>,
+    /// ⏱️ Maximum stall allowed between successive response writes; `None`
+    /// disables the bound (`send_timeout 0`).
+    send_timeout: Option<Duration>,
+    /// ⏱️ Start of the current unsent write stall, armed when output waits on
+    /// QUIC flow control and cleared whenever quiche accepts bytes or no
+    /// output remains pending.
+    write_stalled_since: Option<tokio::time::Instant>,
+}
+
+impl StreamState {
+    /// 🌊 Whether this stream currently has response output waiting to enter quiche.
+    fn has_pending_write(&self) -> bool {
+        if !self.headers_sent && self.pending_headers.is_none() {
+            return !self.pending_informational.is_empty();
+        }
+        !self.pending_informational.is_empty()
+            || self.pending_headers.is_some()
+            || self.pending_body_bytes > 0
+            || self.pending_trailers.is_some()
+            || (self.body_fin && !self.fin_sent)
+    }
+
+    /// ⏱️ Updates the stalled-write clock after one flush attempt.
+    fn record_write_attempt(&mut self, made_progress: bool, now: tokio::time::Instant) {
+        if self.send_timeout.is_none() || !self.has_pending_write() {
+            self.write_stalled_since = None;
+            return;
+        }
+        if made_progress || self.write_stalled_since.is_none() {
+            self.write_stalled_since = Some(now);
+        }
+    }
+
+    /// ⏱️ Deadline after which a stalled write aborts this stream.
+    fn write_stall_deadline(&self) -> Option<tokio::time::Instant> {
+        let timeout = self.send_timeout?;
+        let since = self.write_stalled_since?;
+        since.checked_add(timeout)
+    }
 }
 
 /// 🚦 One connection's HTTP/3 layer, driven by tokio-quiche's worker loop.
@@ -1306,9 +1483,10 @@ struct H3App {
     /// Events for different streams are independent, so one blocked stream
     /// must not stop a sibling from making progress. The queue keeps arrival
     /// order and [`Self::take_appliable_event`] only releases the first
-    /// deferred event for a stream; everything else stays in the bounded
-    /// `resp_rx`, whose capacity is the real backpressure.
-    deferred: std::collections::VecDeque<RespEvent>,
+    /// deferred event for a stream; once `DEFERRED_MAX_EVENTS` or
+    /// `DEFERRED_MAX_BYTES` is reached, remaining events stay in the bounded
+    /// `resp_rx`, whose capacity applies real backpressure.
+    deferred: DeferredEvents,
     /// 🌊 Events applied since the last flush still need a write pass.
     response_write_pending: bool,
     body_notify: Arc<Notify>,
@@ -1461,28 +1639,31 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // frees capacity and retries the parked event there. A close is the
         // one thing that must not wait for the client to send something.
         //
-        // ⏱️ Nor is a header deadline: a quiet connection would otherwise
-        // never reset the stream that ran out of time.
-        let header_deadline = self.pending_headers.next_deadline();
-        let header_expiry = async move {
-            match header_deadline {
+        // ⏱️ Nor is a header or stalled-write deadline: a quiet connection
+        // would otherwise never reset the stream that ran out of time.
+        let write_deadline = self.next_write_stall_deadline();
+        let timer_deadline = match (self.pending_headers.next_deadline(), write_deadline) {
+            (Some(header), Some(write)) => Some(header.min(write)),
+            (Some(header), None) => Some(header),
+            (None, Some(write)) => Some(write),
+            (None, None) => None,
+        };
+        let timer_expiry = async move {
+            match timer_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
         tokio::select! {
-            event = self.resp_rx.recv() => {
+            event = self.resp_rx.recv(), if self.deferred.can_defer() => {
                 // 🧯 The sender is held by this app, so the channel outlives
                 // every handler; `None` cannot mean "no more work".
                 if let Some(event) = event {
-                    let blocked = self
-                        .deferred
-                        .iter()
-                        .any(|deferred| deferred.stream_id == event.stream_id);
+                    let blocked = self.deferred.is_stream_blocked(event.stream_id);
                     if !blocked && Self::event_fits(&self.streams, &event) {
                         self.apply_resp_event(event);
                     } else {
-                        self.deferred.push_back(event);
+                        self.deferred.push(event);
                     }
                 }
             }
@@ -1495,9 +1676,9 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
             // Only until it has, or every later wait would return at once.
             _ = crate::drain::stopping(), if self.goaway_from.is_none() => {}
             _ = crate::drain::closing(), if watch_close => self.close_woken = true,
-            // ⏱️ Waking is all this does too: `process_writes` resets the
-            // streams whose header deadline has passed.
-            _ = header_expiry => {}
+            // ⏱️ Waking is all this does too: `process_writes` resets streams
+            // whose header or stalled-write deadline has passed.
+            _ = timer_expiry => {}
         }
         // 🧲 Applies anything that queued behind the event that woke us.
         self.apply_available_events();
@@ -1559,6 +1740,7 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // would wait for the next packet or PTO and hang the request.
         self.retry_pending_body_drains(qconn);
         self.reset_streams_past_header_deadline(qconn);
+        self.abort_stalled_streams();
 
         // 🧮 Applies deferred events whose streams may have room again.
         self.apply_available_events();
@@ -1589,12 +1771,7 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
                     }
                     s.dead = true;
                 }
-                (!s.dead
-                    && (s.pending_headers.is_some()
-                        || s.pending_body_bytes > 0
-                        || s.pending_trailers.is_some()
-                        || (s.body_fin && !s.fin_sent)))
-                    .then_some(*id)
+                stream_needs_flush(s).then_some(*id)
             })
             .collect();
         for stream_id in dirty {
@@ -1619,11 +1796,13 @@ impl tokio_quiche::ApplicationOverQuic for H3App {
         // including anything that needed retransmitting — was discarded
         // although `grace_period` had time to spare.
         let lingering = &mut self.lingering;
+        let deferred = &mut self.deferred;
         self.streams.retain(|id, s| {
-            if s.dead
-                && let Some(token) = s.in_flight.take()
-            {
-                lingering.push((*id, token));
+            if s.dead {
+                if let Some(token) = s.in_flight.take() {
+                    lingering.push((*id, token));
+                }
+                deferred.drop_stream(*id);
             }
             !s.dead
         });
@@ -1651,6 +1830,17 @@ enum TrailerRejection {
     ResetRequired,
 }
 
+/// 🚦 Whether a stream has pending output or a reset that `flush_stream` must
+/// emit even when QUIC send credit is closed.
+fn stream_needs_flush(stream: &StreamState) -> bool {
+    !stream.dead
+        && (stream.abort_requested.is_some()
+            || stream.pending_headers.is_some()
+            || stream.pending_body_bytes > 0
+            || stream.pending_trailers.is_some()
+            || (stream.body_fin && !stream.fin_sent))
+}
+
 /// 🛑 Signals structured cancellation without treating normal stream cleanup as an abort.
 fn cancel_stream_handler(stream: &mut StreamState) {
     if let Some(cancel_tx) = stream.cancel_tx.as_ref() {
@@ -1658,6 +1848,15 @@ fn cancel_stream_handler(stream: &mut StreamState) {
     }
     stream.req_body_tx = None;
     stream.body_read_pending = false;
+}
+
+/// 🛑 Propagates a client `RESET_STREAM` consumed during `recv_body` so the
+/// handler exits instead of hanging with an `InFlight` token.
+fn handle_consumed_stream_reset(stream: &mut StreamState) {
+    cancel_stream_handler(stream);
+    stream.req_stream_finished = true;
+    stream.handler_cancelled = true;
+    stream.dead = true;
 }
 
 /// 🚫 Replaces an uncommitted handler response or requests a reset after commitment.
@@ -1905,7 +2104,7 @@ impl QuicServer {
                 streams: HashMap::with_capacity(32),
                 resp_tx,
                 resp_rx,
-                deferred: std::collections::VecDeque::new(),
+                deferred: DeferredEvents::new(),
                 response_write_pending: false,
                 body_notify: Arc::new(Notify::new()),
                 _slot: ConnectionSlot(Arc::clone(&live_connections)),
@@ -2055,6 +2254,50 @@ impl H3App {
                 self.pending_headers.not_yet_open(stream_id);
             }
         }
+    }
+
+    /// ⏱️ Returns the earliest stalled-write deadline across live streams.
+    fn next_write_stall_deadline(&self) -> Option<tokio::time::Instant> {
+        self.streams
+            .values()
+            .filter(|ss| !ss.dead && ss.abort_requested.is_none())
+            .filter_map(StreamState::write_stall_deadline)
+            .min()
+    }
+
+    /// 🚫 Aborts streams whose queued response output stalled past `send_timeout`.
+    fn abort_stalled_streams(&mut self) -> usize {
+        if !self
+            .streams
+            .values()
+            .any(|ss| !ss.dead && ss.abort_requested.is_none() && ss.write_stalled_since.is_some())
+        {
+            return 0;
+        }
+        self.abort_stalled_streams_at(tokio::time::Instant::now())
+    }
+
+    fn abort_stalled_streams_at(&mut self, now: tokio::time::Instant) -> usize {
+        let mut aborted = 0;
+        for (&stream_id, ss) in &mut self.streams {
+            if ss.dead || ss.abort_requested.is_some() {
+                continue;
+            }
+            if ss
+                .write_stall_deadline()
+                .is_some_and(|deadline| deadline <= now)
+            {
+                tracing::debug!(
+                    "⏱️ H3: aborting stream {stream_id}, response writes stalled past {:?}",
+                    ss.send_timeout
+                );
+                cancel_stream_handler(ss);
+                ss.abort_requested = Some(quiche::h3::WireErrorCode::RequestCancelled);
+                ss.write_stalled_since = None;
+                aborted += 1;
+            }
+        }
+        aborted
     }
 
     /// 🚫 Shuts both halves of a request stream with H3_REQUEST_INCOMPLETE,
@@ -2299,6 +2542,12 @@ impl H3App {
             req.path = normalized;
         }
 
+        let send_timeout = generation
+            .routes()
+            .get(crate::http_policy::request_host(&req.authority).as_ref())
+            .map_or(Some(crate::send_timeout::DEFAULT_SEND_TIMEOUT), |state| {
+                crate::send_timeout::downstream_write_timeout(&state.config.limits)
+            });
         let (req_body_tx, req_body_rx) = mpsc::channel::<Bytes>(REQ_BODY_CHANNEL_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.streams.insert(
@@ -2308,6 +2557,7 @@ impl H3App {
                 cancel_tx: Some(cancel_tx),
                 head_request,
                 in_flight: Some(crate::drain::InFlight::enter()),
+                send_timeout,
                 ..Default::default()
             },
         );
@@ -2404,6 +2654,7 @@ impl H3App {
                 pending_body_bytes: body.len(),
                 body_fin: true,
                 head_request,
+                send_timeout: Some(crate::send_timeout::DEFAULT_SEND_TIMEOUT),
                 ..Default::default()
             },
         );
@@ -2420,7 +2671,12 @@ impl H3App {
         qconn: &mut tokio_quiche::quic::QuicheConnection,
         stream_id: u64,
     ) {
-        let Self { h3, streams, .. } = self;
+        let Self {
+            h3,
+            streams,
+            pending_headers,
+            ..
+        } = self;
         let conn = qconn;
         let Some(h3) = h3.as_mut() else { return };
         let Some(ss) = streams.get_mut(&stream_id) else {
@@ -2459,6 +2715,25 @@ impl H3App {
                     // control moving.
                 }
                 Err(quiche::h3::Error::Done) => break,
+                Err(quiche::h3::Error::TransportError(quiche::Error::StreamReset(code))) => {
+                    // quiche already consumed the reset inside `recv_body`, so
+                    // `poll()` will never deliver `Event::Reset` for this stream.
+                    tracing::debug!(
+                        "H3: request stream {} reset during recv_body ({})",
+                        stream_id,
+                        code
+                    );
+                    pending_headers.settled(stream_id);
+                    handle_consumed_stream_reset(ss);
+                    if !ss.fin_sent {
+                        let _ = conn.stream_shutdown(
+                            stream_id,
+                            quiche::Shutdown::Write,
+                            quiche::h3::WireErrorCode::RequestCancelled as u64,
+                        );
+                    }
+                    return;
+                }
                 Err(e) => {
                     tracing::debug!("H3: recv_body failed on stream {}: {:?}", stream_id, e);
                     break;
@@ -2496,6 +2771,7 @@ impl H3App {
     fn apply_resp_event(&mut self, ev: RespEvent) {
         {
             let Some(ss) = self.streams.get_mut(&ev.stream_id) else {
+                self.deferred.drop_stream(ev.stream_id);
                 return;
             };
             if ss.dead || ss.handler_cancelled {
@@ -2570,42 +2846,12 @@ impl H3App {
 
     /// 🧮 Returns the next response event that can be applied right now.
     ///
-    /// Deferred events are checked first; then the channel is drained until
-    /// an event fits, parking the blocked ones. Parking is bounded by the
-    /// channel capacity, so the bounded channel remains the backpressure.
+    /// Deferred events are checked first; then the channel is drained only
+    /// while the deferred budget has room, so the bounded channel remains the
+    /// real backpressure.
     fn take_appliable_event(&mut self) -> Option<RespEvent> {
-        // 🌊 A blocked stream does not own the connection. Release the first
-        // event of any stream that has room; a later event of the same stream
-        // must wait behind its earlier one, which is why only the first
-        // deferred event per stream is eligible.
-        let mut index = 0;
-        while index < self.deferred.len() {
-            let stream_id = self.deferred[index].stream_id;
-            let first_for_stream = !self
-                .deferred
-                .iter()
-                .take(index)
-                .any(|event| event.stream_id == stream_id);
-            if first_for_stream && Self::event_fits(&self.streams, &self.deferred[index]) {
-                return self.deferred.remove(index);
-            }
-            index += 1;
-        }
-
-        // Pull until an event can run, parking every blocked one. This is
-        // bounded by the channel capacity; the caller retries when a flush
-        // frees room.
-        while let Ok(event) = self.resp_rx.try_recv() {
-            let blocked = self
-                .deferred
-                .iter()
-                .any(|deferred| deferred.stream_id == event.stream_id);
-            if !blocked && Self::event_fits(&self.streams, &event) {
-                return Some(event);
-            }
-            self.deferred.push_back(event);
-        }
-        None
+        self.deferred
+            .take_appliable(&mut self.resp_rx, &self.streams)
     }
 
     /// 🧮 Whether a response event fits its stream's body-queue cap.
@@ -2660,6 +2906,9 @@ impl H3App {
             return;
         }
 
+        let mut made_progress = false;
+        let now = tokio::time::Instant::now;
+
         // 💡 Hints leave before the answer. quiche permits exactly one
         // `send_response` per stream, so the first hint takes it and every
         // later header block — further hints, then the answer — is an
@@ -2677,6 +2926,7 @@ impl H3App {
                 Ok(()) => {
                     ss.informational_sent = true;
                     ss.pending_informational.pop_front();
+                    made_progress = true;
                 }
                 Err(quiche::h3::Error::StreamBlocked) => break,
                 Err(error) => {
@@ -2690,6 +2940,7 @@ impl H3App {
 
         if !ss.headers_sent {
             let Some((mut headers, mut fin)) = ss.pending_headers.take() else {
+                ss.record_write_attempt(made_progress, now());
                 return;
             };
             trim_h3_field_padding(&mut headers);
@@ -2739,12 +2990,14 @@ impl H3App {
             match sent {
                 Ok(()) => {
                     ss.headers_sent = true;
+                    made_progress = true;
                     if fin {
                         ss.fin_sent = true;
                     }
                 }
                 Err(quiche::h3::Error::StreamBlocked) => {
                     ss.pending_headers = Some((headers, fin));
+                    ss.record_write_attempt(made_progress, now());
                     return;
                 }
                 Err(e) => {
@@ -2774,6 +3027,7 @@ impl H3App {
                 Ok(n) => {
                     ss.pending_body_bytes -= n;
                     ss.pending_body_head += n;
+                    made_progress = true;
                     if ss.pending_body_head == chunk_len {
                         ss.pending_body.pop_front();
                         ss.pending_body_head = 0;
@@ -2798,9 +3052,13 @@ impl H3App {
             && let Some(trailers) = ss.pending_trailers.take()
         {
             match h3.send_additional_headers(conn, stream_id, &trailers, true, true) {
-                Ok(()) => ss.fin_sent = true,
+                Ok(()) => {
+                    ss.fin_sent = true;
+                    made_progress = true;
+                }
                 Err(quiche::h3::Error::StreamBlocked) => {
                     ss.pending_trailers = Some(trailers);
+                    ss.record_write_attempt(made_progress, now());
                     return;
                 }
                 Err(e) => {
@@ -2818,7 +3076,10 @@ impl H3App {
 
         if ss.body_fin && ss.pending_body_bytes == 0 && !ss.fin_sent {
             match h3.send_body(conn, stream_id, b"", true) {
-                Ok(_) => ss.fin_sent = true,
+                Ok(_) => {
+                    ss.fin_sent = true;
+                    made_progress = true;
+                }
                 Err(quiche::h3::Error::Done) => {}
                 Err(e) => {
                     tracing::debug!("🏁 H3 response FIN failed on stream {}: {:?}", stream_id, e);
@@ -2828,6 +3089,8 @@ impl H3App {
                 }
             }
         }
+
+        ss.record_write_attempt(made_progress, now());
 
         // 🌊 Keeps early-response streams alive until the request body is fully drained.
         if ss.fin_sent && ss.req_stream_finished {
@@ -2955,12 +3218,7 @@ fn h3_element_matcher_verdict(
     let Some(compiled) = element_precompile.and_then(|node| node.element_matcher.as_ref()) else {
         return MatcherVerdict::Match;
     };
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
@@ -2989,12 +3247,7 @@ fn h3_resolve_try_files(
     addresses: RequestAddresses,
     request_vars: &mut crate::http_policy::RequestVars,
 ) -> Option<String> {
-    let host = request_header
-        .headers
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .map(authority_host)
-        .unwrap_or("");
+    let host = authority_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
@@ -4988,11 +5241,16 @@ async fn handle_request_inner(
                     .await
                 }
 
-                H3Terminal::Redirect { to, code } => {
+                H3Terminal::Redirect { to, code } => 'redirect_err: {
+                    let Some(value) = crate::http_policy::validated_redirect_location(&to) else {
+                        tracing::warn!(
+                            code,
+                            "⚠️ H3 redirect target contained an invalid header value"
+                        );
+                        break 'redirect_err Err((500, "Invalid Redirect Location"));
+                    };
                     let mut hdrs = http::HeaderMap::new();
-                    if let Ok(value) = http::HeaderValue::from_str(&to) {
-                        hdrs.insert("location", value);
-                    }
+                    hdrs.insert("location", value);
                     send_h3_local_response(
                         resp_tx,
                         stream_id,
@@ -5587,6 +5845,9 @@ async fn stream_h3_subrequest_response(
         .unwrap_or((502, http::HeaderMap::new(), http::Version::HTTP_11));
 
     if let Some(handlers) = response_handlers.filter(|handlers| !handlers.is_empty()) {
+        // 🧹 Strip origin `Connection`-nominated fields before `handle_response`
+        // or `copy_response_headers` reads them (RFC 9110 §7.6.1).
+        strip_connection_named_response_headers(&mut upstream_headers);
         let mut eval_vars = request_vars.clone();
         eval_vars.set("http.reverse_proxy.status_code", status.to_string());
         if let Some(outcome) = crate::http_policy::evaluate_response_handlers(
@@ -5732,16 +5993,7 @@ async fn stream_h3_subrequest_response(
     )];
     for (name, value) in &upstream_headers {
         let lower = name.as_str();
-        if matches!(
-            lower,
-            "connection"
-                | "proxy-connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "te"
-                | "trailer"
-                | "upgrade"
-        ) {
+        if is_h3_hop_by_hop_response_header_lower(lower, &[]) {
             continue;
         }
         headers.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
@@ -7008,6 +7260,21 @@ async fn reverse_proxy_upstream(
                     up_req.insert_header(key.clone(), resolved.as_ref()).ok();
                 }
             }
+            // 🔁 Rewrites run after sets/adds and before deletions, matching
+            // `ProxyService::apply_request_header_ops` in `server.rs`.
+            if !config.headers_up_replace.is_empty() {
+                apply_h3_request_header_replacements(
+                    &mut up_req,
+                    &config.headers_up_replace,
+                    state,
+                    route_index,
+                    state
+                        .proxy_slot(proxy_index)
+                        .and_then(|slot| slot.error_route),
+                    Some(verified_client_ip),
+                    request_vars,
+                );
+            }
             // 🚫 Deletions run after the sets and before the automatic headers
             // below, the order Caddy's `HeaderOps` applies them in, so
             // `header_up -Name` also removes what the client sent.
@@ -7031,6 +7298,10 @@ async fn reverse_proxy_upstream(
                             .headers_up_remove
                             .iter()
                             .any(|key| key.eq_ignore_ascii_case(name))
+                        || config
+                            .headers_up_replace
+                            .iter()
+                            .any(|replacement| replacement.field.eq_ignore_ascii_case(name))
                 })
                 .unwrap_or(false)
         };
@@ -7055,6 +7326,16 @@ async fn reverse_proxy_upstream(
         }
         if !has_header_up("X-Real-IP") {
             up_req.insert_header("X-Real-IP", verified_client_ip).ok();
+        }
+        // 🛡️ `CF-Connecting-IP` is an identity header for deployments whose
+        // origin or WAF reads it. Rebuilt from the verified identity so an
+        // untrusted client cannot choose the address the origin trusts, while
+        // a configured `header_up CF-Connecting-IP` still wins. Matches H1/H2
+        // in `server.rs`.
+        if !has_header_up("CF-Connecting-IP") {
+            up_req
+                .insert_header("CF-Connecting-IP", verified_client_ip)
+                .ok();
         }
         // 🛡️ Rebuilt from the verified identity, because the client's own
         // `Forwarded` was dropped as unverifiable. HTTP/1.1 and HTTP/2 have
@@ -7451,6 +7732,7 @@ async fn reverse_proxy_upstream(
     let mut intercept_status: Option<u16> = None;
     let mut intercept_replacement: Option<crate::http_policy::InterceptedResponse> = None;
     let mut intercept_file: Option<pingclair_static::StreamingFile> = None;
+    let mut eval_vars: Option<crate::http_policy::RequestVars> = None;
     {
         let handlers = state
             .config
@@ -7464,12 +7746,17 @@ async fn reverse_proxy_upstream(
         if !handlers.is_empty()
             && let Some(resp) = session.response_header()
         {
-            let mut eval_vars = request_vars.clone();
+            // 🧹 Strip origin `Connection`-nominated fields before
+            // `handle_response` or `copy_response_headers` reads them
+            // (RFC 9110 §7.6.1), matching H1/H2 `upstream_response_filter`.
+            let mut upstream_headers = resp.headers.clone();
+            strip_connection_named_response_headers(&mut upstream_headers);
+            let vars = eval_vars.insert(request_vars.clone());
             if let Some(outcome) = crate::http_policy::evaluate_response_handlers(
                 handlers,
                 resp.status.as_u16(),
-                &resp.headers,
-                &mut eval_vars,
+                &upstream_headers,
+                vars,
             ) {
                 if let Some(file_server) = outcome.file_server {
                     let mut request_path = effective_uri.to_string();
@@ -7479,7 +7766,7 @@ async fn reverse_proxy_upstream(
                             client_header,
                             Some(verified_client_ip),
                             "https",
-                            &eval_vars,
+                            vars,
                         );
                         request_path = rewrite_uri(
                             &request_path,
@@ -7491,7 +7778,7 @@ async fn reverse_proxy_upstream(
                         );
                     }
                     let root = if file_server.root == "." {
-                        eval_vars.get("root").unwrap_or(".").to_string()
+                        vars.get("root").unwrap_or(".").to_string()
                     } else {
                         file_server.root.clone()
                     };
@@ -7537,6 +7824,7 @@ async fn reverse_proxy_upstream(
     // that cannot be forwarded are dropped (#273). This is the H3 half of the
     // same rule the H1/H2 response filter applies.
 
+    let intercept_vars = eval_vars.as_ref().unwrap_or(request_vars);
     let mut hdrs = Vec::new();
     if let Some(resp) = session.response_header() {
         if let Some(stream) = &intercept_file {
@@ -7564,28 +7852,19 @@ async fn reverse_proxy_upstream(
                     client_header,
                     Some(verified_client_ip),
                     "https",
-                    request_vars,
+                    intercept_vars,
                 );
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    resolved.as_bytes(),
-                ));
+                append_h3_validated_response_header(&mut hdrs, name, resolved.as_ref(), &[], true);
             }
         } else if let Some(replacement) = &intercept_replacement {
-            hdrs.push(quiche::h3::Header::new(
-                b":status",
-                replacement.status.to_string().as_bytes(),
-            ));
-            for (name, value) in &replacement.headers {
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    value.as_bytes(),
-                ));
-            }
-            hdrs.push(quiche::h3::Header::new(
-                b"content-length",
-                replacement.body.len().to_string().as_bytes(),
-            ));
+            hdrs = build_h3_replacement_headers(
+                replacement.status,
+                replacement.body.len(),
+                &replacement.headers,
+                client_header,
+                verified_client_ip,
+                intercept_vars,
+            );
         } else {
             hdrs.push(quiche::h3::Header::new(
                 b":status",
@@ -7598,19 +7877,7 @@ async fn reverse_proxy_upstream(
             let connection_named = crate::http_policy::connection_named_fields(&resp.headers);
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
-                if crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
-                    || matches!(
-                        lower,
-                        "connection"
-                            | "keep-alive"
-                            | "transfer-encoding"
-                            | "te"
-                            | "trailer"
-                            | "upgrade"
-                    )
-                    || connection_named
-                        .iter()
-                        .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+                if is_h3_hop_by_hop_response_header_lower(lower, &connection_named)
                     || intercept_remove
                         .iter()
                         .any(|removed| removed.eq_ignore_ascii_case(lower))
@@ -7625,13 +7892,9 @@ async fn reverse_proxy_upstream(
                     client_header,
                     Some(verified_client_ip),
                     "https",
-                    request_vars,
-                )
-                .into_owned();
-                hdrs.push(quiche::h3::Header::new(
-                    name.to_ascii_lowercase().as_bytes(),
-                    resolved.as_bytes(),
-                ));
+                    intercept_vars,
+                );
+                append_h3_validated_response_header(&mut hdrs, name, resolved.as_ref(), &[], false);
             }
         }
     } else {
@@ -8076,6 +8339,137 @@ async fn reverse_proxy_upstream(
 // MARK: - Response channel helpers
 
 /// 🧭 Converts H3 response header slice into a `HeaderMap` for matcher/eligibility checks (#360).
+/// 🧹 Removes fields nominated by an origin's `Connection` header before
+/// `handle_response` or `copy_response_headers` reads them (RFC 9110 §7.6.1).
+fn strip_connection_named_response_headers(headers: &mut http::HeaderMap) {
+    for name in crate::http_policy::connection_named_fields(headers) {
+        headers.remove(name.as_ref());
+    }
+}
+
+/// 🚫 Whether a lowercased response field name belongs to the origin hop and
+/// must not be forwarded over HTTP/3 (RFC 9110 §7.6.1 / RFC 9114 §4.2).
+fn is_h3_hop_by_hop_response_header_lower(lower: &str, connection_named: &[Box<str>]) -> bool {
+    crate::http_policy::HOP_BY_HOP_RESPONSE.contains(&lower)
+        || matches!(
+            lower,
+            "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade"
+        )
+        || connection_named
+            .iter()
+            .any(|removed| removed.as_ref().eq_ignore_ascii_case(lower))
+}
+
+/// 🛡️ Validates a response header name and value before encoding it for H3,
+/// rejecting control characters (CR/LF/NUL) and hop-by-hop fields.
+fn append_h3_validated_response_header(
+    headers: &mut Vec<quiche::h3::Header>,
+    name: &str,
+    value: &str,
+    origin_connection_named: &[Box<str>],
+    skip_content_length: bool,
+) {
+    let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+        tracing::warn!(header = %name, "🚫 H3 handle_response names an invalid header");
+        return;
+    };
+    let Ok(header_value) = http::HeaderValue::from_str(value) else {
+        tracing::warn!(header = %name, "🚫 H3 handle_response produced an invalid header value");
+        return;
+    };
+    let lower = header_name.as_str();
+    if (skip_content_length && lower == "content-length")
+        || is_h3_hop_by_hop_response_header_lower(lower, origin_connection_named)
+    {
+        return;
+    }
+    headers.push(quiche::h3::Header::new(
+        lower.as_bytes(),
+        header_value.as_bytes(),
+    ));
+}
+
+/// 🧩 Builds validated, hop-by-hop-filtered H3 headers for a
+/// `handle_response` replacement, matching H1/H2 placeholder resolution.
+fn build_h3_replacement_headers(
+    status: u16,
+    body_len: usize,
+    replacement_headers: &BTreeMap<String, String>,
+    request_header: &RequestHeader,
+    verified_client_ip: &str,
+    vars: &crate::http_policy::RequestVars,
+) -> Vec<quiche::h3::Header> {
+    let mut headers = Vec::with_capacity(replacement_headers.len() + 2);
+    headers.push(quiche::h3::Header::new(
+        b":status",
+        status.to_string().as_bytes(),
+    ));
+    for (name, template) in replacement_headers {
+        let resolved = crate::server::resolve_caddy_placeholders(
+            template,
+            request_header,
+            Some(verified_client_ip),
+            "https",
+            vars,
+        );
+        append_h3_validated_response_header(&mut headers, name, resolved.as_ref(), &[], true);
+    }
+    headers.push(quiche::h3::Header::new(
+        b"content-length",
+        body_len.to_string().as_bytes(),
+    ));
+    headers
+}
+
+/// 🔁 Applies `header_up >Field` regex replacements on the outbound H3 request,
+/// matching `ProxyService::apply_request_header_ops` in `server.rs`.
+fn apply_h3_request_header_replacements(
+    target: &mut RequestHeader,
+    replacements: &[pingclair_core::config::HeaderReplacement],
+    state: &ProxyState,
+    route_index: usize,
+    error_route: Option<usize>,
+    verified_client_ip: Option<&str>,
+    request_vars: &crate::http_policy::RequestVars,
+) {
+    for replacement in replacements {
+        let Some((regex, resolved_replacement)) = crate::server::compiled_header_replacement(
+            state,
+            route_index,
+            error_route,
+            replacement,
+            target,
+            verified_client_ip,
+            "https",
+            request_vars,
+        ) else {
+            continue;
+        };
+        let existing: Vec<String> = target
+            .headers
+            .get_all(&replacement.field)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect();
+        if existing.is_empty() {
+            continue;
+        }
+        let _ = target.remove_header(&replacement.field);
+        for value in existing {
+            let rewritten = regex.replace_all(&value, resolved_replacement.as_str());
+            if target
+                .append_header(replacement.field.clone(), rewritten.as_ref())
+                .is_err()
+            {
+                tracing::warn!(
+                    header = %replacement.field,
+                    "🚫 header_up replacement produced an invalid value"
+                );
+            }
+        }
+    }
+}
+
 fn h3_headers_to_map(headers: &[quiche::h3::Header]) -> http::HeaderMap {
     let mut map = http::HeaderMap::new();
     for header in headers {
@@ -8443,10 +8837,7 @@ async fn send_h3_local_response(
     )];
     for (name, value) in &headers {
         let lower = name.as_str();
-        if matches!(
-            lower,
-            "connection" | "keep-alive" | "transfer-encoding" | "te" | "trailer" | "upgrade"
-        ) {
+        if is_h3_hop_by_hop_response_header_lower(lower, &[]) {
             continue;
         }
         h3_headers.push(quiche::h3::Header::new(lower.as_bytes(), value.as_bytes()));
@@ -9022,6 +9413,10 @@ async fn send_error_response(
 mod response_wakeup_tests;
 
 #[cfg(test)]
+#[path = "quic/security_tests.rs"]
+mod security_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pingclair_core::config::{
@@ -9029,7 +9424,7 @@ mod tests {
         ReverseProxyConfig, RouteConfig, ServerConfig,
     };
 
-    fn proxy_state(handler: HandlerConfig) -> ProxyState {
+    pub(super) fn proxy_state(handler: HandlerConfig) -> ProxyState {
         ProxyState::new(ServerConfig {
             routes: vec![RouteConfig {
                 path: "/*".to_string(),
@@ -10816,7 +11211,7 @@ mod tests {
     }
 
     /// 🔎 The values one H3 header carries, in order.
-    fn h3_values(headers: &[quiche::h3::Header], name: &str) -> Vec<String> {
+    pub(super) fn h3_values(headers: &[quiche::h3::Header], name: &str) -> Vec<String> {
         headers
             .iter()
             .filter(|header| header.name().eq_ignore_ascii_case(name.as_bytes()))

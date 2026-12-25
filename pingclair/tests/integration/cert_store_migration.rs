@@ -169,8 +169,11 @@ async fn legacy_flat_public_bundle_migrates_and_serves_alongside_local_ca() {
     // 📦 Verify on-disk migration shape, mode 0600, and key-free metadata sidecar.
     assert!(!legacy_path.exists(), "legacy .json should be renamed");
     assert!(store.join("public_example_test.json.migrated").is_file());
-    let public_site_dir =
-        store.join("certificates/acme-v02.api.letsencrypt.org-directory/public.example.test");
+    let issuer_key = pingclair_tls::cert_store::acme_issuer_key(
+        "https://acme-v02.api.letsencrypt.org/directory",
+    )
+    .expect("issuer key");
+    let public_site_dir = store.join(format!("certificates/{issuer_key}/public.example.test"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -206,10 +209,10 @@ async fn legacy_flat_public_bundle_migrates_and_serves_alongside_local_ca() {
     assert_eq!(
         collect_with_extension(store, "crt"),
         vec![
-            "certificates/acme-v02.api.letsencrypt.org-directory/public.example.test/public.example.test.crt",
-            "certificates/local/internal.example.test/internal.example.test.crt",
-            "pki/authorities/local/intermediate.crt",
-            "pki/authorities/local/root.crt",
+            format!("certificates/{issuer_key}/public.example.test/public.example.test.crt"),
+            "certificates/local/internal.example.test/internal.example.test.crt".to_string(),
+            "pki/authorities/local/intermediate.crt".to_string(),
+            "pki/authorities/local/root.crt".to_string(),
         ]
     );
     let migrated_crt = public_site_dir.join("public.example.test.crt");

@@ -123,53 +123,93 @@ fn validated_safe_key(domain: &str) -> Result<String, CertStoreError> {
     Ok(key)
 }
 
-/// 🏛️ Computes certmagic v0.25.6's issuer directory segment from an ACME
-/// directory URL (`<host>-<path-with-hyphens>`, sanitized and lowercased),
-/// stripping any userinfo credentials and refusing empty or traversal keys.
+/// 🏛️ Computes an injective issuer directory segment from an ACME directory URL
+/// (`<sanitized_prefix>-<first_16_hex_chars_of_sha256>`), stripping any userinfo
+/// credentials and refusing empty or traversal keys.
+///
+/// The readable prefix follows certmagic v0.25.6's `<host>-<path-with-hyphens>`
+/// rule, while the SHA-256 suffix (computed over scheme lowercased + host/port
+/// lowercased without userinfo + raw path/query) prevents collisions between
+/// distinct URLs such as `/a/b` and `/a-b`.
+///
+/// Existing on-disk directories written without the hash suffix will not match
+/// the new key automatically; operators must migrate or re-issue after upgrade.
 pub fn acme_issuer_key(directory_url: &str) -> Result<String, CertStoreError> {
-    let raw = match directory_url.parse::<hyper::Uri>() {
+    let (raw_prefix, canonical) = match directory_url.parse::<hyper::Uri>() {
         Ok(uri) => match uri.authority() {
             Some(authority) => {
                 let authority_str = authority.as_str();
-                // 🔐 Never carry userinfo credentials into a directory name.
+                // 🔐 Never carry userinfo credentials into a directory name or hash.
                 let host_port = authority_str
                     .rsplit_once('@')
-                    .map_or(authority_str, |(_, host_port)| host_port);
+                    .map_or(authority_str, |(_, host_port)| host_port)
+                    .to_ascii_lowercase();
+                let scheme = uri.scheme_str().unwrap_or("").to_ascii_lowercase();
+                let path_and_query = uri.path_and_query().map_or("", |pq| pq.as_str());
                 let replaced_path = uri.path().replace(['/', '\\'], "-");
                 let trimmed_path = replaced_path.trim_matches('-');
-                if trimmed_path.is_empty() {
-                    host_port.to_string()
+                let prefix = if trimmed_path.is_empty() {
+                    host_port.clone()
                 } else {
                     format!("{host_port}-{trimmed_path}")
-                }
+                };
+                let canonical = if scheme.is_empty() {
+                    format!("{host_port}{path_and_query}")
+                } else {
+                    format!("{scheme}://{host_port}{path_and_query}")
+                };
+                (prefix, canonical)
             }
-            None => strip_raw_url_userinfo(directory_url),
+            None => canonicalize_raw_url(directory_url),
         },
-        Err(_) => strip_raw_url_userinfo(directory_url),
+        Err(_) => canonicalize_raw_url(directory_url),
     };
-    validated_safe_key(&raw)
+    let prefix = validated_safe_key(&raw_prefix)?;
+    Ok(format!("{prefix}-{}", short_sha256_hex(&canonical)))
 }
 
-/// 🔐 Strips scheme and any `userinfo@` prefix from unparseable URL strings so
-/// credentials never leak into fallback error messages or directory names.
-fn strip_raw_url_userinfo(raw: &str) -> String {
-    let without_scheme = raw
-        .split_once("://")
-        .map_or(raw, |(_, remainder)| remainder);
-    let (authority, path) = match without_scheme.find(['/', '\\']) {
-        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
-        None => (without_scheme, ""),
+/// 🔐 Canonicalizes unparseable URL strings while stripping any `userinfo@`
+/// prefix so credentials never leak into directory names or hash inputs.
+fn canonicalize_raw_url(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    let (scheme, remainder) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, trimmed),
+    };
+    let (authority, path_and_query) = match remainder.find(['/', '\\', '?']) {
+        Some(idx) => (&remainder[..idx], &remainder[idx..]),
+        None => (remainder, ""),
     };
     let host_port = authority
         .rsplit_once('@')
-        .map_or(authority, |(_, host_port)| host_port);
-    let replaced_path = path.replace(['/', '\\'], "-");
+        .map_or(authority, |(_, host_port)| host_port)
+        .to_ascii_lowercase();
+    let path_only = path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(path, _)| path);
+    let replaced_path = path_only.replace(['/', '\\'], "-");
     let trimmed_path = replaced_path.trim_matches('-');
-    if trimmed_path.is_empty() {
-        host_port.to_string()
+    let prefix = if trimmed_path.is_empty() {
+        host_port.clone()
     } else {
         format!("{host_port}-{trimmed_path}")
+    };
+    let canonical = match scheme {
+        Some(scheme) => format!("{scheme}://{host_port}{path_and_query}"),
+        None => format!("{host_port}{path_and_query}"),
+    };
+    (prefix, canonical)
+}
+
+/// 🔑 Returns the first 16 lowercase hex characters (64 bits) of SHA-256.
+fn short_sha256_hex(input: &str) -> String {
+    use std::fmt::Write as _;
+    let hash = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
+    let mut suffix = String::with_capacity(16);
+    for byte in &hash.as_ref()[..8] {
+        let _ = write!(suffix, "{byte:02x}");
     }
+    suffix
 }
 
 // MARK: - Record format
@@ -1240,9 +1280,12 @@ mod tests {
 
         store.store(&cert).await.expect("Store failed");
 
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
         let site_dir = temp_dir
             .path()
-            .join("certificates/acme-v02.api.letsencrypt.org-directory/a.com");
+            .join("certificates")
+            .join(prod_key)
+            .join("a.com");
         let metadata_text = std::fs::read_to_string(site_dir.join("a.com.json")).unwrap();
         assert!(
             !metadata_text.contains("PRIVATE KEY"),
@@ -1298,9 +1341,12 @@ mod tests {
         };
         store.store(&cert).await.expect("Store failed");
 
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
         let site_dir = temp_dir
             .path()
-            .join("certificates/acme-v02.api.letsencrypt.org-directory/example.com");
+            .join("certificates")
+            .join(prod_key)
+            .join("example.com");
         let mut files: Vec<String> = std::fs::read_dir(&site_dir)
             .unwrap()
             .flatten()
@@ -1365,12 +1411,13 @@ mod tests {
             .expect("Store failed");
 
         assert_eq!(store.path(), temp_dir.path());
+        let staging_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_STAGING).unwrap();
         assert!(
             temp_dir
                 .path()
-                .join(
-                    "certificates/acme-staging-v02.api.letsencrypt.org-directory/staging.example.com/staging.example.com.crt"
-                )
+                .join("certificates")
+                .join(staging_key)
+                .join("staging.example.com/staging.example.com.crt")
                 .is_file()
         );
     }
@@ -1505,11 +1552,14 @@ mod tests {
         assert!(unrelated_path.is_file());
         assert!(!root.join("custom-state.json.migrated").exists());
 
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let migrated_dir =
-                root.join("certificates/acme-v02.api.letsencrypt.org-directory/example.com");
+            let migrated_dir = root
+                .join("certificates")
+                .join(&prod_key)
+                .join("example.com");
             for file in ["example.com.crt", "example.com.key", "example.com.json"] {
                 let mode = std::fs::metadata(migrated_dir.join(file))
                     .unwrap()
@@ -1524,15 +1574,16 @@ mod tests {
         assert_eq!(
             found_crts,
             vec![
-                "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt",
-                "certificates/acme-v02.api.letsencrypt.org-directory/wildcard_.wild.test/wildcard_.wild.test.crt",
-                "certificates/local/internal.test/internal.test.crt",
+                format!("certificates/{prod_key}/example.com/example.com.crt"),
+                format!("certificates/{prod_key}/wildcard_.wild.test/wildcard_.wild.test.crt"),
+                "certificates/local/internal.test/internal.test.crt".to_string(),
             ]
         );
 
-        let migrated_crt_path = root.join(
-            "certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt",
-        );
+        let migrated_crt_path = root
+            .join("certificates")
+            .join(&prod_key)
+            .join("example.com/example.com.crt");
         #[cfg(unix)]
         let first_ino = {
             use std::os::unix::fs::MetadataExt;
@@ -1747,7 +1798,8 @@ mod tests {
         let root = temp_dir.path();
         // 🚫 Blocking the target site directory with a regular file fails identically
         // for root and non-root while letting `load_site_directories` read the parent.
-        let issuer_dir = root.join("certificates/acme-v02.api.letsencrypt.org-directory");
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
+        let issuer_dir = root.join("certificates").join(prod_key);
         std::fs::create_dir_all(&issuer_dir).unwrap();
         std::fs::write(issuer_dir.join("readonly.example"), "not-a-directory").unwrap();
 
@@ -1793,25 +1845,40 @@ mod tests {
         assert_eq!(storage_safe_key("a b+c:d"), "a_b_plus_c-d");
         assert_eq!(
             acme_issuer_key("https://acme-v02.api.letsencrypt.org/directory").unwrap(),
-            "acme-v02.api.letsencrypt.org-directory"
+            format!(
+                "acme-v02.api.letsencrypt.org-directory-{}",
+                short_sha256_hex("https://acme-v02.api.letsencrypt.org/directory")
+            )
         );
         assert_eq!(
             acme_issuer_key("https://acme-staging-v02.api.letsencrypt.org/directory").unwrap(),
-            "acme-staging-v02.api.letsencrypt.org-directory"
+            format!(
+                "acme-staging-v02.api.letsencrypt.org-directory-{}",
+                short_sha256_hex("https://acme-staging-v02.api.letsencrypt.org/directory")
+            )
         );
         assert_eq!(
-            acme_issuer_key("https://ACME.Internal:14000/dir/").unwrap(),
-            "acme.internal-14000-dir"
+            acme_issuer_key("HTTPS://ACME.Internal:14000/dir/").unwrap(),
+            format!(
+                "acme.internal-14000-dir-{}",
+                short_sha256_hex("https://acme.internal:14000/dir/")
+            )
         );
         // 🔐 Userinfo must be stripped even when URI parsing fails (e.g. spaces).
         let unparseable =
             acme_issuer_key("https://user:secret@acme.example/dir with space").unwrap();
         assert!(!unparseable.contains("user"), "{unparseable}");
         assert!(!unparseable.contains("secret"), "{unparseable}");
-        assert_eq!(unparseable, "acme.example-dir_with_space");
+        assert_eq!(
+            unparseable,
+            format!(
+                "acme.example-dir_with_space-{}",
+                short_sha256_hex("https://acme.example/dir with space")
+            )
+        );
         assert_eq!(
             acme_issuer_key("https://user:pass@acme.example/directory").unwrap(),
-            "acme.example-directory"
+            acme_issuer_key("https://acme.example/directory").unwrap()
         );
         assert!(acme_issuer_key("").is_err());
         assert!(acme_issuer_key(".!.").is_err());
@@ -1819,6 +1886,60 @@ mod tests {
         assert!(validated_safe_key("").is_err());
         assert!(validated_safe_key("..").is_err());
         assert!(validated_safe_key(".!.").is_err());
+    }
+
+    #[test]
+    fn acme_issuer_key_distinguishes_slash_and_hyphen_paths() {
+        let slash = acme_issuer_key("https://acme.example/a/b").unwrap();
+        let hyphen = acme_issuer_key("https://acme.example/a-b").unwrap();
+        assert_ne!(slash, hyphen, "distinct ACME paths must not collide");
+
+        for key in [&slash, &hyphen] {
+            let suffix = key
+                .strip_prefix("acme.example-a-b-")
+                .expect("readable prefix with hash suffix");
+            assert_eq!(suffix.len(), 16, "suffix must be 16 hex chars: {key}");
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "suffix must be lowercase hex: {key}"
+            );
+            assert!(!key.contains('/') && !key.contains('\\') && !key.contains(".."));
+        }
+
+        // Credentials never enter either the prefix or the hash suffix.
+        assert_eq!(
+            acme_issuer_key("https://user:pass@acme.example/a/b").unwrap(),
+            slash
+        );
+        assert!(!slash.contains("user") && !slash.contains("pass"));
+
+        // Scheme, trailing slash, and query differences stay distinct.
+        assert_ne!(
+            acme_issuer_key("http://acme.example/directory").unwrap(),
+            acme_issuer_key("https://acme.example/directory").unwrap()
+        );
+        assert_ne!(
+            acme_issuer_key("https://acme.example/dir").unwrap(),
+            acme_issuer_key("https://acme.example/dir/").unwrap()
+        );
+        assert_ne!(
+            acme_issuer_key("https://acme.example/dir?v=1").unwrap(),
+            acme_issuer_key("https://acme.example/dir?v=2").unwrap()
+        );
+
+        // Unparseable URLs also keep slash vs hyphen distinct and strip credentials.
+        let raw_slash = acme_issuer_key("https://user:secret@acme.example/a/b with space").unwrap();
+        let raw_hyphen =
+            acme_issuer_key("https://user:secret@acme.example/a-b with space").unwrap();
+        assert_ne!(raw_slash, raw_hyphen);
+        assert_eq!(
+            raw_slash,
+            acme_issuer_key("https://acme.example/a/b with space").unwrap()
+        );
+        assert!(!raw_slash.contains("user") && !raw_slash.contains("secret"));
+        assert!(!raw_hyphen.contains("user") && !raw_hyphen.contains("secret"));
     }
 
     #[tokio::test]
@@ -1839,12 +1960,13 @@ mod tests {
             .await
             .unwrap();
 
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
         assert!(collect_with_extension(root.path(), "pem").is_empty());
         assert_eq!(
             collect_with_extension(root.path(), "crt"),
-            vec![
-                "certificates/acme-v02.api.letsencrypt.org-directory/quiet.example/quiet.example.crt"
-            ]
+            vec![format!(
+                "certificates/{prod_key}/quiet.example/quiet.example.crt"
+            )]
         );
         store.remove("quiet.example").await.unwrap();
         assert!(collect_with_extension(root.path(), "crt").is_empty());

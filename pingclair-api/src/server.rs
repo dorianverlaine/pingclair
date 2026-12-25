@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -14,10 +15,10 @@ use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use pingclair_core::config::{AdminConfig, PingclairConfig};
 use pingclair_core::server::metric_method;
@@ -51,6 +52,68 @@ pub struct PreparedAdminPolicy {
     snapshot: Arc<AdminPolicySnapshot>,
 }
 
+/// 🔄 Snapshot of startup-baked certificate renewal window ratios.
+///
+/// `CertStore` captures both the global default and per-site ratios when the
+/// TLS manager is initialized, so any change requires a process restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenewalWindowSnapshot {
+    global_bits: Option<u64>,
+    sites: Vec<(Vec<String>, u64)>,
+}
+
+impl RenewalWindowSnapshot {
+    fn from_document(document: &Value) -> Self {
+        let global_bits = document
+            .get("global")
+            .and_then(|global| global.get("renewal_window_ratio"))
+            .and_then(Value::as_f64)
+            .map(f64::to_bits);
+
+        let mut sites: Vec<(Vec<String>, u64)> = document
+            .get("servers")
+            .and_then(Value::as_array)
+            .map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(|server| {
+                        let ratio = server
+                            .get("tls")
+                            .and_then(|tls| tls.get("renewal_window_ratio"))
+                            .and_then(Value::as_f64)?;
+                        let mut names: Vec<String> = server
+                            .get("names")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|name| !name.is_empty())
+                                    .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if names.is_empty()
+                            && let Some(name) = server
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
+                        {
+                            names.push(name.trim_end_matches('.').to_ascii_lowercase());
+                        }
+                        names.sort();
+                        names.dedup();
+                        Some((names, ratio.to_bits()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        sites.sort();
+
+        Self { global_bits, sites }
+    }
+}
+
 /// 🔐 Publishes access policy and its config document as one request-time snapshot.
 ///
 /// Connections do not capture this policy. Every request loads it immediately
@@ -59,6 +122,7 @@ pub struct PreparedAdminPolicy {
 pub struct AdminPolicy {
     bound_listen: String,
     listener_available: bool,
+    renewal_windows: RenewalWindowSnapshot,
     current: ArcSwap<AdminPolicySnapshot>,
 }
 
@@ -81,9 +145,11 @@ impl AdminPolicy {
             enforce: config.is_some_and(|admin| admin.enforce_origin),
             listen: bound_listen.clone(),
         });
+        let renewal_windows = RenewalWindowSnapshot::from_document(&document);
         Self {
             bound_listen,
             listener_available,
+            renewal_windows,
             current: ArcSwap::from_pointee(AdminPolicySnapshot {
                 enabled,
                 auth,
@@ -114,6 +180,14 @@ impl AdminPolicy {
                     "changing the Admin listen address from {} to {} requires a restart",
                     self.bound_listen, admin.listen
                 ),
+            ));
+        }
+        // 🔄 `CertStore` captures renewal window ratios once at startup, so
+        // accepting a change here would report success while renewing on the
+        // old schedule.
+        if RenewalWindowSnapshot::from_document(&document) != self.renewal_windows {
+            return Err(pingclair_proxy::server::ConfigApplyError::restart_required(
+                "tls renewal_window_ratio changed",
             ));
         }
 
@@ -172,6 +246,46 @@ struct ApplyContext<'a> {
     if_match: Option<String>,
 }
 
+/// 🚦 Maximum concurrent Admin API connections accepted at once.
+///
+/// The Admin listener handles low-rate control-plane traffic. Bounding active
+/// connections prevents a peer from exhausting file descriptors or spawning
+/// unbounded tasks by holding sockets open.
+const MAX_ADMIN_CONNECTIONS: usize = 64;
+
+/// ⏱️ Deadline for reading request headers on an Admin API connection.
+///
+/// Closes slow-header clients instead of letting them hold a connection permit
+/// indefinitely.
+const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// ⏱️ Hard lifetime ceiling for a single Admin API connection.
+///
+/// `hyper` 1.12 HTTP/1 has no idle keep-alive timeout option, so wrapping
+/// `serve_connection` ensures idle or slow-body clients release their permit.
+const ADMIN_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 🔧 Serves one HTTP/1 Admin API connection with header and lifetime timeouts.
+async fn serve_admin_connection<I>(
+    io: TokioIo<I>,
+    state: Arc<AdminState>,
+    peer_addr: SocketAddr,
+    header_read_timeout: Duration,
+    connection_timeout: Duration,
+) -> Result<Result<(), hyper::Error>, tokio::time::error::Elapsed>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let serving = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
+        .serve_connection(
+            io,
+            service_fn(move |req| handle_request(req, state.clone(), peer_addr)),
+        );
+    tokio::time::timeout(connection_timeout, serving).await
+}
+
 /// 🔧 Serves the admin API on a listener the caller has already bound.
 ///
 /// 🚫 The bind happens at startup, next to the data-plane listeners, so a taken
@@ -193,11 +307,21 @@ pub async fn run_admin_server(
     if initial_policy.auth.is_none() {
         tracing::warn!(
             "⚠️  Admin API is running WITHOUT authentication: no `api_key` configured. \
-             Only loopback clients are allowed; set `admin.api_key` to enable remote access."
+             Only loopback clients are allowed; use loopback with an SSH/TLS tunnel or \
+             set `admin.api_key` plus `insecure_allow_plaintext_remote_admin`."
+        );
+    }
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "⚠️  Admin API is bound to a non-loopback address over PLAINTEXT HTTP \
+             via `insecure_allow_plaintext_remote_admin`; bearer keys and configs are \
+             unencrypted in transit."
         );
     }
 
     tracing::info!("🔧 Admin API listening on http://{}", addr);
+    let connections = Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS));
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {
@@ -206,6 +330,18 @@ pub async fn run_admin_server(
                 tracing::warn!("🔧 Admin accept error: {}", e);
                 continue;
             }
+        };
+
+        // 🛡️ Acquire before spawning so a flood of connections cannot pile up
+        // waiting tasks; when the cap is reached, drop the socket immediately.
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            tracing::warn!(
+                %peer_addr,
+                max_connections = MAX_ADMIN_CONNECTIONS,
+                "🔧 Admin API connection cap reached; dropping connection"
+            );
+            drop(stream);
+            continue;
         };
 
         let io = TokioIo::new(stream);
@@ -217,14 +353,27 @@ pub async fn run_admin_server(
         });
 
         tokio::task::spawn(async move {
-            if let Err(err) = http1::Builder::new()
-                .serve_connection(
-                    io,
-                    service_fn(move |req| handle_request(req, state.clone(), peer_addr)),
-                )
-                .await
+            let _permit = permit;
+            match serve_admin_connection(
+                io,
+                state,
+                peer_addr,
+                ADMIN_HEADER_READ_TIMEOUT,
+                ADMIN_CONNECTION_TIMEOUT,
+            )
+            .await
             {
-                tracing::error!("🔧 Error serving connection: {:?}", err);
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("🔧 Error serving connection: {:?}", err);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        %peer_addr,
+                        timeout_secs = ADMIN_CONNECTION_TIMEOUT.as_secs(),
+                        "🔧 Admin API connection timed out"
+                    );
+                }
             }
         });
     }
@@ -594,7 +743,7 @@ async fn handle_request_inner(
                         ));
                     }
                 };
-                match pingclair_config::compile(source) {
+                match pingclair_config::compile_restricted(source) {
                     Ok(config) => config,
                     Err(error) => {
                         return Ok(response(
@@ -630,7 +779,7 @@ async fn handle_request_inner(
                         format!("Invalid config: {error}")
                     }
                 };
-                let value: Value = match serde_json::from_slice(&body_bytes) {
+                let value: Value = match parse_json_no_duplicate_keys(&body_bytes) {
                     Ok(value) => value,
                     Err(error) => {
                         return Ok(response(StatusCode::BAD_REQUEST, &describe_error(&error)));
@@ -708,10 +857,9 @@ async fn handle_request_inner(
                     ));
                 }
             };
-            // 🧩 `/adapt` converts, exactly like the CLI's `adapt`: validation
-            // is a separate question, and `POST /load` is where a document is
-            // checked before it runs.
-            let config = match pingclair_config::adapt(source) {
+            // 🧩 `/adapt` converts untrusted API input without expanding host
+            // environment variables or reading filesystem imports (G-02, G-03).
+            let config = match pingclair_config::adapt_restricted(source) {
                 Ok(config) => config,
                 Err(error) => {
                     return Ok(response(
@@ -834,12 +982,181 @@ async fn read_json_body(
             )));
         }
     };
-    serde_json::from_slice(&body_bytes).map_err(|error| {
+    let value: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
         Box::new(response(
             StatusCode::BAD_REQUEST,
             &format!("Invalid JSON: {error}"),
         ))
-    })
+    })?;
+    if let Err(depth) = check_json_depth(&value, MAX_JSON_DEPTH) {
+        return Err(Box::new(response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                r#"{{"error":"JSON nesting depth {depth} exceeds maximum of {MAX_JSON_DEPTH}"}}"#
+            ),
+        )));
+    }
+    Ok(value)
+}
+
+/// 🛡️ Maximum JSON nesting depth accepted on Admin API documents before
+/// walking or converting a `serde_json::Value`.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// 🧱 Iteratively verifies that `value` does not nest containers deeper than
+/// `max_depth`, avoiding call-stack recursion on untrusted JSON trees.
+fn check_json_depth(value: &Value, max_depth: usize) -> Result<(), usize> {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match node {
+            Value::Array(items) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(next_depth);
+                }
+                for item in items {
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push((item, next_depth));
+                    }
+                }
+            }
+            Value::Object(map) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(next_depth);
+                }
+                for child in map.values() {
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push((child, next_depth));
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// 🧱 Parses a JSON `Value` while rejecting duplicate keys in every object and
+/// enforcing [`MAX_JSON_DEPTH`] before building the tree.
+fn parse_json_no_duplicate_keys(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value =
+        serde::de::DeserializeSeed::deserialize(StrictValueSeed { depth: 0 }, &mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+struct StrictValueSeed {
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictValueSeed {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::de::DeserializeSeed::deserialize(self, deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValueSeed { depth: next_depth })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}"
+            )));
+        }
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match object.entry(key) {
+                serde_json::map::Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key `{}`",
+                        entry.key()
+                    )));
+                }
+                serde_json::map::Entry::Vacant(slot) => {
+                    let value = map.next_value_seed(StrictValueSeed { depth: next_depth })?;
+                    slot.insert(value);
+                }
+            }
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 /// 🏷️ A path-qualified validator may protect a parent of the node being edited.
@@ -1139,6 +1456,17 @@ fn commit_document(
     expected_admin_revision: u64,
     if_match: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
+    // 🛡️ Guard nesting depth iteratively before recursing into placeholder
+    // restoration or `serde_json::from_value`, so stacked traversal mutations
+    // cannot overflow the stack.
+    if let Err(depth) = check_json_depth(next, MAX_JSON_DEPTH) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Invalid config: JSON nesting depth {depth} exceeds maximum of {MAX_JSON_DEPTH}"
+            ),
+        ));
+    }
     // ♻️ A masked read replaced each secret with a placeholder; posting the
     // export back is how an operator edits everything around it. Every
     // placeholder takes the running document's value at the same secret
@@ -1509,6 +1837,365 @@ mod caddy_document_tests {
             "servers": [{ "routes": [{ "handler": { "type": "respond", "body": "hi" } }] }]
         });
         assert!(collected_upstreams(&document).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod admin_limits_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_state(listen: &str) -> Arc<AdminState> {
+        let admin: AdminConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "listen": listen,
+        }))
+        .unwrap();
+        let policy = Arc::new(AdminPolicy::new(
+            listen.to_string(),
+            Some(&admin),
+            true,
+            serde_json::json!({ "servers": [] }),
+        ));
+        Arc::new(AdminState {
+            shutdown: Arc::new(Notify::new()),
+            autosave: None,
+            publisher: None,
+            policy,
+        })
+    }
+
+    #[tokio::test]
+    async fn slow_header_times_out_before_connection_ceiling() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:2019\r\n")
+            .await
+            .unwrap();
+        let result = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Ok(Err(ref err)) if err.is_timeout()),
+            "expected hyper header read timeout, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_connection_hits_connection_timeout() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:2019\r\n\r\n")
+            .await
+            .unwrap();
+        let result = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "expected connection timeout, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_cap_drops_excess_and_recovers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = test_state(&addr.to_string());
+        let server_task = tokio::spawn(run_admin_server(
+            listener,
+            AdminServerOptions {
+                shutdown: state.shutdown.clone(),
+                autosave: None,
+                publisher: None,
+                policy: state.policy.clone(),
+            },
+        ));
+
+        let mut held = Vec::with_capacity(MAX_ADMIN_CONNECTIONS);
+        for _ in 0..MAX_ADMIN_CONNECTIONS {
+            held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let dropped = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut buf))
+            .await
+            .expect("excess connection must be closed promptly");
+        assert!(
+            matches!(dropped, Ok(0) | Err(_)),
+            "excess connection should be dropped, got {dropped:?}"
+        );
+
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut recovered = tokio::net::TcpStream::connect(addr).await.unwrap();
+        recovered
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        recovered.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after releasing permits, got {response:?}"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_before_building_value() {
+        let err = parse_json_no_duplicate_keys(br#"{"servers":[],"servers":[]}"#)
+            .expect_err("duplicate top-level key must fail");
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "unexpected error: {err}"
+        );
+
+        let nested_err = parse_json_no_duplicate_keys(br#"{"servers":[{"name":"a","name":"b"}]}"#)
+            .expect_err("duplicate nested key must fail");
+        assert!(
+            nested_err.to_string().contains("duplicate JSON object key"),
+            "unexpected error: {nested_err}"
+        );
+
+        assert!(
+            parse_json_no_duplicate_keys(br#"{"servers":[]} trailing"#).is_err(),
+            "trailing garbage must fail"
+        );
+
+        let ok = parse_json_no_duplicate_keys(br#"{"servers":[{"name":"a.example.test"}]}"#)
+            .expect("unique keys should parse");
+        assert_eq!(ok["servers"][0]["name"], "a.example.test");
+    }
+
+    #[test]
+    fn deep_json_value_is_rejected_without_stack_overflow() {
+        let mut at_limit = Value::Null;
+        for _ in 0..MAX_JSON_DEPTH {
+            let mut map = serde_json::Map::new();
+            map.insert("n".to_string(), at_limit);
+            at_limit = Value::Object(map);
+        }
+        assert!(check_json_depth(&at_limit, MAX_JSON_DEPTH).is_ok());
+
+        let mut over_limit = at_limit;
+        for _ in 0..86 {
+            let mut map = serde_json::Map::new();
+            map.insert("n".to_string(), over_limit);
+            over_limit = Value::Object(map);
+        }
+        assert!(check_json_depth(&over_limit, MAX_JSON_DEPTH).is_err());
+
+        let running = serde_json::json!({ "servers": [] });
+        let (status, message) = commit_document(&over_limit, &running, None, 0, None)
+            .expect_err("commit_document must reject overly nested JSON");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            message.contains("nesting depth"),
+            "unexpected error message: {message}"
+        );
+
+        let deep_bytes = format!(
+            "{}{}{}",
+            r#"{"n":"#.repeat(MAX_JSON_DEPTH + 1),
+            "null",
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err = parse_json_no_duplicate_keys(deep_bytes.as_bytes())
+            .expect_err("strict JSON parser must reject deep nesting");
+        assert!(
+            err.to_string().contains("nesting depth"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_endpoint_rejects_duplicate_json_keys() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let state = test_state("127.0.0.1:2019");
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let body = r#"{"servers":[],"servers":[]}"#;
+        let request = format!(
+            "POST /load HTTP/1.1\r\nHost: 127.0.0.1:2019\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        client.write_all(request.as_bytes()).await.unwrap();
+
+        let _ = serve_admin_connection(
+            TokioIo::new(server),
+            state,
+            peer,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request, got {response:?}"
+        );
+        assert!(
+            response.contains("duplicate JSON object key"),
+            "expected duplicate key error in body, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn renewal_window_ratio_changes_require_restart() {
+        let admin: AdminConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "listen": "127.0.0.1:2019",
+        }))
+        .unwrap();
+        let initial = serde_json::json!({
+            "global": { "renewal_window_ratio": 0.25 },
+            "servers": [
+                {
+                    "name": "a.example.test",
+                    "names": ["b.example.test", "a.example.test"],
+                    "tls": { "renewal_window_ratio": 0.2 }
+                },
+                {
+                    "name": "plain.example.test",
+                    "tls": {}
+                }
+            ]
+        });
+        let policy = AdminPolicy::new("127.0.0.1:2019".to_string(), Some(&admin), true, initial);
+
+        // Equivalent ratios with reordered servers/names and normalized casing pass.
+        let equivalent = serde_json::json!({
+            "global": { "renewal_window_ratio": 0.25 },
+            "servers": [
+                {
+                    "name": "plain.example.test",
+                    "tls": {}
+                },
+                {
+                    "name": "a.example.test",
+                    "names": ["A.EXAMPLE.TEST.", "b.example.test"],
+                    "tls": { "renewal_window_ratio": 0.2 }
+                }
+            ]
+        });
+        policy
+            .prepare(Some(&admin), equivalent)
+            .expect("unchanged renewal window ratios must remain hot-compatible");
+
+        let assert_restart_required = |doc: Value, label: &str| {
+            let err = match policy.prepare(Some(&admin), doc) {
+                Ok(_) => panic!("{label} must require restart"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.kind,
+                pingclair_proxy::server::ConfigApplyErrorKind::RestartRequired,
+                "{label}"
+            );
+            assert_eq!(err.message, "tls renewal_window_ratio changed", "{label}");
+        };
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.3 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "changing global ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "removing global ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.35 }
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "changing per-site ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": { "renewal_window_ratio": 0.2 }
+                    },
+                    {
+                        "name": "plain.example.test",
+                        "tls": { "renewal_window_ratio": 0.15 }
+                    }
+                ]
+            }),
+            "adding per-site ratio",
+        );
+
+        assert_restart_required(
+            serde_json::json!({
+                "global": { "renewal_window_ratio": 0.25 },
+                "servers": [
+                    {
+                        "name": "a.example.test",
+                        "names": ["a.example.test", "b.example.test"],
+                        "tls": {}
+                    },
+                    { "name": "plain.example.test", "tls": {} }
+                ]
+            }),
+            "removing per-site ratio",
+        );
     }
 }
 

@@ -58,6 +58,49 @@ pub fn parse(source: &str) -> Result<Vec<Directive>, ParseError> {
     crate::caddyfile::parser::segment_tree::parse_into_tree(&expanded)
 }
 
+/// 🛡️ Parses source text for untrusted callers without expanding `{$VAR}`.
+///
+/// Rejects `{$...}` expressions before lexing so an API request cannot read
+/// process environment variables (or silently treat them as empty strings).
+pub fn parse_restricted(source: &str) -> Result<Vec<Directive>, ParseError> {
+    refuse_env_vars(source)?;
+    crate::caddyfile::parser::segment_tree::parse_into_tree(source)
+}
+
+/// 🚫 Rejects any `{$NAME}` or `{$NAME:default}` expression in `source`.
+fn refuse_env_vars(source: &str) -> Result<(), ParseError> {
+    if let Some(start) = source.find("{$") {
+        let after = &source[start + 2..];
+        if let Some(end) = after.find('}') {
+            let spec = &after[..end];
+            let name = spec.split_once(':').map_or(spec, |(name, _)| name);
+            return Err(ParseError::Syntax {
+                message: format!(
+                    "environment variable expansion `{{${name}}}` is disabled in restricted mode"
+                ),
+                location: location_at_byte(source, start),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 📍 Computes a 1-based `line:column` [`Location`] for a byte offset in `source`.
+fn location_at_byte(source: &str, byte_offset: usize) -> Location {
+    let prefix = &source[..byte_offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = prefix
+        .rsplit_once('\n')
+        .map_or(prefix.len(), |(_, tail)| tail.len())
+        + 1;
+    Location {
+        start: byte_offset,
+        end: byte_offset,
+        line,
+        column,
+    }
+}
+
 /// 🌐 Replaces every `{$NAME}` or `{$NAME:default}` with the environment
 /// variable's value. An unset variable without a default expands to the empty
 /// string, exactly like Caddy; the result is re-tokenized, so whitespace in
@@ -141,5 +184,22 @@ mod tests {
         let d = &directives[0];
         assert_eq!(d.name, "route");
         assert_eq!(d.block.as_ref().unwrap().directives.len(), 1);
+    }
+
+    #[test]
+    fn parse_restricted_refuses_env_var_expansion() {
+        let error = parse_restricted("example.com {\n\trespond \"{$PATH}\"\n}\n")
+            .expect_err("env expansion must be refused in restricted mode")
+            .to_string();
+        assert!(error.contains("disabled in restricted mode"), "{error}");
+        assert!(error.contains("line 2:"), "{error}");
+    }
+
+    #[test]
+    fn parse_restricted_refuses_env_var_with_default() {
+        let error = parse_restricted("example.com {\n\trespond \"{$UNSET_VAR:fallback}\"\n}\n")
+            .expect_err("env expansion with default must be refused in restricted mode")
+            .to_string();
+        assert!(error.contains("UNSET_VAR"), "{error}");
     }
 }

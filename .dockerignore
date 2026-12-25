@@ -20,6 +20,9 @@
 security-findings/
 .plan-snapshots/
 verification/
+**/verification/
+.worktrees/
+*.log
 *.pem
 *.key
 .env*

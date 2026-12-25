@@ -45,6 +45,18 @@ pub(super) struct BoundListeners {
     pub(super) private_listener_reservations: Vec<std::net::TcpListener>,
 }
 
+/// 🧭 Resolves whether an HTTPS listener binds HTTP/3 and advertises `Alt-Svc`.
+///
+/// PROXY protocol wraps TCP streams only, so enabling UDP/H3 on the same port
+/// would bypass the ingress filter and expose the listener directly over QUIC.
+fn should_enable_http3(
+    requires_proxy_protocol: bool,
+    explicit_h3: Option<bool>,
+    http3_globally_enabled: bool,
+) -> bool {
+    !requires_proxy_protocol && explicit_h3.unwrap_or(http3_globally_enabled)
+}
+
 /// 🛡️ Probes, configures and registers one Pingora service per address.
 pub(super) fn register(
     server: &mut pingora::server::Server,
@@ -230,9 +242,28 @@ pub(super) fn register(
                 // afterwards because the UDP socket — and the `Alt-Svc`
                 // advertisement that sends clients to it for a day — belong to
                 // the listener, not to the process.
-                let h3_here = pingclair_core::config::listener_options_for(listener_options, addr)
-                    .and_then(|options| options.http3)
-                    .unwrap_or(http3_globally_enabled);
+                let explicit_h3 =
+                    pingclair_core::config::listener_options_for(listener_options, addr)
+                        .and_then(|options| options.http3);
+                let h3_requested = explicit_h3.unwrap_or(http3_globally_enabled);
+                let h3_here = should_enable_http3(
+                    requires_proxy_protocol,
+                    explicit_h3,
+                    http3_globally_enabled,
+                );
+                if requires_proxy_protocol && h3_requested {
+                    if explicit_h3 == Some(true) {
+                        tracing::warn!(
+                            addr = %addr,
+                            "⚠️ HTTP/3 is disabled on this listener because PROXY protocol is required"
+                        );
+                    } else {
+                        tracing::info!(
+                            addr = %addr,
+                            "ℹ️ HTTP/3 is disabled on this listener because PROXY protocol is required"
+                        );
+                    }
+                }
                 let h3_address = h3_here
                     .then(|| addr.parse::<std::net::SocketAddr>())
                     .and_then(|parsed| {
@@ -303,4 +334,22 @@ pub(super) fn register(
         https_ports,
         private_listener_reservations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_enable_http3;
+
+    #[test]
+    fn proxy_protocol_disables_http3_even_when_globally_or_explicitly_enabled() {
+        assert!(!should_enable_http3(true, None, true));
+        assert!(!should_enable_http3(true, Some(true), false));
+        assert!(!should_enable_http3(true, Some(true), true));
+        assert!(!should_enable_http3(true, Some(false), true));
+
+        assert!(should_enable_http3(false, None, true));
+        assert!(!should_enable_http3(false, None, false));
+        assert!(!should_enable_http3(false, Some(false), true));
+        assert!(should_enable_http3(false, Some(true), false));
+    }
 }

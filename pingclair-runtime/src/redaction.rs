@@ -59,19 +59,23 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-csrf-token",
 ];
 
-/// Fragments that mark a header name as credential-bearing.
-const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
-    "authorization",
-    "cookie",
+/// Whole hyphen/underscore-delimited suffixes that mark a header name as
+/// credential-bearing without masking prefix-style metadata headers such as
+/// `authorization-policy` or `x-cookie-preference`.
+const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &["authorization", "cookie", "auth", "key"];
+
+/// High-signal credential words matched as whole hyphen/underscore-delimited
+/// segments anywhere in the header name so headers such as `X-Session-Id`,
+/// `X-Hub-Signature-256`, and `X-Amz-Signature` are redacted.
+const SENSITIVE_HEADER_SEGMENTS: &[&str] = &[
     "api-key",
     "apikey",
     "token",
     "secret",
     "password",
     "credential",
-    "auth",
+    "signature",
     "session",
-    "key",
 ];
 
 /// 🔐 Header names the configuration treats as credentials even though their
@@ -101,12 +105,75 @@ where
 
 pub const REDACTED: &str = "REDACTED";
 
-fn is_sensitive_query_key(key: &str) -> bool {
+/// Maximum number of bytes decoded from a percent-encoded query key so a
+/// hostile query string cannot force unbounded scratch work.
+const MAX_DECODED_QUERY_KEY_LEN: usize = 256;
+
+fn matches_sensitive_query_key_bytes(key: &[u8]) -> bool {
     SENSITIVE_QUERY_KEYS.iter().any(|needle| {
-        key.as_bytes()
-            .windows(needle.len())
+        key.windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
     })
+}
+
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if matches_sensitive_query_key_bytes(bytes) {
+        return true;
+    }
+    if !bytes.contains(&b'%') {
+        return false;
+    }
+
+    // Perform a single bounded percent-decode so obfuscated keys such as
+    // `%74oken` match while preserving the original spelling in log output.
+    let mut decoded = [0u8; MAX_DECODED_QUERY_KEY_LEN];
+    let mut out_len = 0;
+    let mut index = 0;
+    while index < bytes.len() && out_len < decoded.len() {
+        if bytes[index] == b'%'
+            && let Some(&hi) = bytes.get(index + 1)
+            && let Some(&lo) = bytes.get(index + 2)
+            && let (Some(hi), Some(lo)) = (hex_digit_value(hi), hex_digit_value(lo))
+        {
+            decoded[out_len] = (hi << 4) | lo;
+            index += 3;
+        } else {
+            decoded[out_len] = bytes[index];
+            index += 1;
+        }
+        out_len += 1;
+    }
+    matches_sensitive_query_key_bytes(&decoded[..out_len])
+}
+
+fn contains_delimited_fragment(lower: &str, fragment: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = fragment.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    for start in 0..=(bytes.len() - needle.len()) {
+        if &bytes[start..start + needle.len()] != needle {
+            continue;
+        }
+        let end = start + needle.len();
+        let left_ok = start == 0 || matches!(bytes[start - 1], b'-' | b'_');
+        let right_ok = end == bytes.len() || matches!(bytes[end], b'-' | b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// 🙈 Whether a header must be redacted before being logged.
@@ -118,10 +185,15 @@ pub fn is_sensitive_header(name: &str) -> bool {
     if SENSITIVE_HEADERS.iter().any(|needle| lower == *needle) {
         return true;
     }
-    // 🏷️ A fragment must be a whole hyphen/underscore-delimited suffix:
-    // `X-Goog-Api-Key` and `X-Session-Key` end in `key`, while
-    // `authorization-policy` and `x-cookie-preference` are ordinary headers
-    // that merely happen to contain a credential word.
+    // 🏷️ Suffix fragments must match a whole hyphen/underscore-delimited
+    // suffix so `authorization-policy` and `x-cookie-preference` stay readable,
+    // while high-signal credential words match as whole segments anywhere.
+    if SENSITIVE_HEADER_SEGMENTS
+        .iter()
+        .any(|segment| contains_delimited_fragment(&lower, segment))
+    {
+        return true;
+    }
     SENSITIVE_HEADER_FRAGMENTS.iter().any(|fragment| {
         let Some(start) = lower.len().checked_sub(fragment.len()) else {
             return false;
@@ -310,6 +382,23 @@ mod tests {
     }
 
     #[test]
+    fn redacts_percent_encoded_query_keys() {
+        assert_eq!(redact_query("%74oken=secret-tok"), "%74oken=REDACTED");
+        assert_eq!(redact_query("%70assword=hunter2"), "%70assword=REDACTED");
+        assert_eq!(
+            redact_query("%41%50%49_%4b%45%59=key-val&page=2"),
+            "%41%50%49_%4b%45%59=REDACTED&page=2"
+        );
+        assert_eq!(
+            redact_target("/cb?%74oken=secret-tok&page=2"),
+            "/cb?%74oken=REDACTED&page=2"
+        );
+        // Harmless or malformed percent sequences stay untouched.
+        assert_eq!(redact_query("page%20num=2"), "page%20num=2");
+        assert_eq!(redact_query("bad%=1&x%2=2&y%zz=3"), "bad%=1&x%2=2&y%zz=3");
+    }
+
+    #[test]
     fn sensitive_headers_are_recognized_case_insensitively() {
         for name in [
             "Authorization",
@@ -322,6 +411,10 @@ mod tests {
             "X-Amz-Security-Token",
             "X-Forwarded-Authorization",
             "X-Session-Key",
+            "X-Session-Id",
+            "X-Hub-Signature-256",
+            "X-Amz-Signature",
+            "X-Amz-Credential",
             "DB_PASSWORD",
             "X-Custom-Secret",
         ] {

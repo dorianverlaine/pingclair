@@ -149,8 +149,11 @@ async fn spawn_tenant_echo() -> (SocketAddr, Arc<AtomicUsize>) {
     (address, hits)
 }
 
-/// 🔄 A reload that changes a site variable the route sends upstream does not
+/// 🔄 A reload that changes a static header the route sends upstream does not
 /// keep serving the entries stored under the old value.
+///
+/// Dynamic `{http.vars.*}` placeholders in `header_up` are rejected alongside
+/// `cache` (H-01 fail-closed allowlist), so this covers the safe static form.
 #[tokio::test]
 async fn test_a_reload_that_changes_site_vars_starts_the_route_cold() {
     let (origin, hits) = spawn_tenant_echo().await;
@@ -165,10 +168,8 @@ async fn test_a_reload_that_changes_site_vars_starts_the_route_cold() {
                 @readiness path __PINGCLAIR_TEST_READINESS_PATH__
                 respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
 
-                vars tenant {tenant}
-
                 reverse_proxy http://{origin} {{
-                    header_up X-Tenant {{http.vars.tenant}}
+                    header_up X-Tenant {tenant}
                     cache {{
                         ttl 60s
                     }}

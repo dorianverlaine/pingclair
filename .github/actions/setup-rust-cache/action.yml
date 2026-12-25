@@ -80,24 +80,32 @@ runs:
       id: decide
       shell: bash
       env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF: ${{ github.ref }}
         R2_ENDPOINT: ${{ inputs.r2-endpoint }}
         R2_BUCKET: ${{ inputs.r2-bucket }}
         R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
         R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
+        R2_KEY_PREFIX: ${{ inputs.r2-key-prefix }}
       run: |
         set -euo pipefail
-        # 🚫 Pull requests never touch the shared cache, whatever credentials
-        # reached this job. A read credential is scoped to the whole bucket —
-        # R2 cannot scope a long-lived token to a prefix — so a pull request
-        # that could read it could read every artifact any branch has ever
-        # compiled. Pull requests keep the Actions cache instead.
-        if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+        # 🚫 Pull requests and untrusted refs never touch the shared cache,
+        # whatever credentials reached this job. A read credential is scoped to
+        # the whole bucket — R2 cannot scope a long-lived token to a prefix — so
+        # a pull request or arbitrary branch that could read or write it could
+        # inspect or poison shared artifacts. Keep the Actions cache instead.
+        if [[ "${EVENT_NAME}" == "pull_request" ]]; then
           echo "::notice title=sccache::pull request — using the GitHub Actions cache"
           echo "backend=gha" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+        if [[ "${REF}" != "refs/heads/main" && "${REF}" != refs/tags/v* ]]; then
+          echo "::notice title=sccache::ref ${REF} is not main or a v* tag — using the GitHub Actions cache"
+          echo "backend=gha" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         if [[ -n "${R2_ENDPOINT}" && -n "${R2_BUCKET}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
-          echo "::notice title=sccache::shared cache — bucket ${R2_BUCKET}, prefix ${{ inputs.r2-key-prefix }}"
+          echo "::notice title=sccache::shared cache — bucket ${R2_BUCKET}, prefix ${R2_KEY_PREFIX}"
           echo "backend=r2" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -158,20 +166,30 @@ runs:
         # of the job. `l0` means a failing *remote* write is best-effort — a
         # Cloudflare wobble must not turn a green build red — while a failing
         # local write, which would mean a broken runner, still fails the job.
+        #
+        # 🔐 Scope the R2 credentials and backend configuration to the sccache
+        # daemon started here rather than exporting them into `$GITHUB_ENV`, so
+        # subsequent `build.rs` scripts, proc-macros, tests, and shell steps do
+        # not inherit bucket credentials. Client invocations only need
+        # `RUSTC_WRAPPER`, `CARGO_INCREMENTAL`, `SCCACHE_IDLE_TIMEOUT`, and
+        # `SCCACHE_GHA_ENABLED=false` to reuse the running daemon.
+        SCCACHE_GHA_ENABLED=false \
+        SCCACHE_MULTILEVEL_CHAIN=disk,s3 \
+        SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0 \
+        SCCACHE_DIR="${RUNNER_TEMP}/sccache" \
+        SCCACHE_CACHE_SIZE="${R2_CACHE_SIZE}" \
+        SCCACHE_BUCKET="${R2_BUCKET}" \
+        SCCACHE_ENDPOINT="${R2_ENDPOINT}" \
+        SCCACHE_REGION=auto \
+        SCCACHE_S3_USE_SSL=true \
+        SCCACHE_S3_KEY_PREFIX="${R2_KEY_PREFIX}" \
+        SCCACHE_IDLE_TIMEOUT=0 \
+        AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}" \
+        AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}" \
+          sccache --start-server
         {
           echo "SCCACHE_GHA_ENABLED=false"
-          echo "SCCACHE_MULTILEVEL_CHAIN=disk,s3"
-          echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0"
-          echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache"
-          echo "SCCACHE_CACHE_SIZE=${R2_CACHE_SIZE}"
-          echo "SCCACHE_BUCKET=${R2_BUCKET}"
-          echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}"
-          echo "SCCACHE_REGION=auto"
-          echo "SCCACHE_S3_USE_SSL=true"
-          echo "SCCACHE_S3_KEY_PREFIX=${R2_KEY_PREFIX}"
           echo "RUSTC_WRAPPER=sccache"
           echo "CARGO_INCREMENTAL=0"
           echo "SCCACHE_IDLE_TIMEOUT=0"
-          echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}"
-          echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}"
         } >> "$GITHUB_ENV"

@@ -1694,12 +1694,19 @@ fn write_headers_json(
             out.push('"');
             escape_json_into(out, name);
             out.push_str("\":\"");
-            let value = if crate::redaction::is_sensitive_header(name) {
-                crate::redaction::REDACTED
+            if crate::redaction::is_sensitive_header(name) {
+                escape_json_into(out, crate::redaction::REDACTED);
+            } else if name.eq_ignore_ascii_case("referer") {
+                match value.to_str() {
+                    Ok(raw) => {
+                        let redacted = crate::redaction::redact_referer(raw);
+                        escape_json_into(out, redacted.as_ref());
+                    }
+                    Err(_) => escape_json_into(out, "<binary>"),
+                }
             } else {
-                value.to_str().unwrap_or("<binary>")
-            };
-            escape_json_into(out, value);
+                escape_json_into(out, value.to_str().unwrap_or("<binary>"));
+            }
             out.push('"');
         };
 
@@ -2971,6 +2978,38 @@ mod header_logging_tests {
             "a header called `status` overwrote the real status field: {line}"
         );
         assert_eq!(parsed["request_headers"]["status"], "not-a-status");
+    }
+
+    /// 🙈 `request_headers.referer` carries the previous page's query string,
+    /// so secret query parameters must be redacted in JSON output too.
+    #[test]
+    fn request_headers_referer_redacts_query_secrets() {
+        let request_headers = headers(&[(
+            "referer",
+            "https://app.example.com/callback?code=oauth-secret&token=tok-secret&state=ok",
+        )]);
+        let mut entry = super::tests::entry();
+        entry.request_headers = Some(LogHeaders::new(&request_headers));
+
+        for wanted in [vec![], vec!["Referer".to_string()]] {
+            let mut logger = super::tests::logger(LogFormat::Json, vec![]);
+            logger.request_headers = wanted;
+            let line = logger.format_json(&entry);
+            let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+            let logged = parsed["request_headers"]
+                .get("referer")
+                .or_else(|| parsed["request_headers"].get("Referer"))
+                .and_then(|value| value.as_str())
+                .expect("referer header should be logged");
+            assert_eq!(
+                logged,
+                "https://app.example.com/callback?code=REDACTED&token=REDACTED&state=ok"
+            );
+            assert!(
+                !line.contains("oauth-secret") && !line.contains("tok-secret"),
+                "referer secret leaked: {line}"
+            );
+        }
     }
 }
 

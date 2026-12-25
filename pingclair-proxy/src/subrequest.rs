@@ -96,12 +96,36 @@ impl PreparedSubrequest {
 
     /// 🔐 Matches legacy JSON without allocating its normalized replacement per request.
     pub(crate) fn matches_forward_auth(&self, config: &ForwardAuthConfig) -> bool {
+        let upstream_tls_matches = match config.upstream_tls.as_deref() {
+            Some(tls) => self.config.upstream_tls.as_ref() == tls,
+            None => {
+                *self.config.upstream_tls == pingclair_core::config::UpstreamTlsConfig::default()
+            }
+        };
         self.source == config.upstream
+            && self.config.upstreams.len() == 1
             && self.config.rewrite_method.as_deref() == Some("GET")
             && self.config.rewrite_uri.as_deref() == Some(config.uri.as_str())
             && self.config.subrequest.as_ref().is_some_and(|policy| {
                 policy.continue_status_classes == [2] && policy.copy_headers == config.copy_headers
             })
+            && upstream_tls_matches
+            && self.config.proxy_protocol.is_none()
+            && self.config.headers_up.len() == 2
+            && self
+                .config
+                .headers_up
+                .get("X-Forwarded-Method")
+                .is_some_and(|value| {
+                    value.is_template() && value.as_static_str() == Some("{http.request.method}")
+                })
+            && self
+                .config
+                .headers_up
+                .get("X-Forwarded-Uri")
+                .is_some_and(|value| {
+                    value.is_template() && value.as_static_str() == Some("{http.request.uri}")
+                })
     }
 }
 
@@ -419,6 +443,54 @@ mod tests {
         assert!(plan.matches_forward_auth(&first));
         assert!(!plan.matches_forward_auth(&second));
         assert!(!plan.matches_reverse_proxy(&second.as_reverse_proxy_subrequest()));
+    }
+
+    /// 🔐 Two `forward_auth` handlers with identical upstream and URI but
+    /// different `upstream_tls.insecure_skip_verify` must not share a plan.
+    #[test]
+    fn forward_auth_plan_is_not_reused_for_different_upstream_tls() {
+        use pingclair_core::config::{ProxyProtocolVersion, UpstreamTlsConfig};
+
+        let verifying = pingclair_core::config::ForwardAuthConfig {
+            upstream: "https://127.0.0.1:9443".to_string(),
+            uri: "/auth".to_string(),
+            copy_headers: Vec::new(),
+            upstream_tls: None,
+        };
+        let skip_verify = pingclair_core::config::ForwardAuthConfig {
+            upstream_tls: Some(Box::new(UpstreamTlsConfig {
+                insecure_skip_verify: true,
+                ..Default::default()
+            })),
+            ..verifying.clone()
+        };
+
+        let verifying_plan =
+            PreparedSubrequest::new(verifying.as_reverse_proxy_subrequest()).unwrap();
+        let skip_plan = PreparedSubrequest::new(skip_verify.as_reverse_proxy_subrequest()).unwrap();
+
+        assert!(verifying_plan.matches_forward_auth(&verifying));
+        assert!(
+            !verifying_plan.matches_forward_auth(&skip_verify),
+            "a verifying plan must not answer for insecure_skip_verify=true"
+        );
+        assert!(skip_plan.matches_forward_auth(&skip_verify));
+        assert!(
+            !skip_plan.matches_forward_auth(&verifying),
+            "an insecure_skip_verify=true plan must not answer for a verifying handler"
+        );
+
+        let mut with_proxy_protocol = verifying.as_reverse_proxy_subrequest();
+        with_proxy_protocol.proxy_protocol = Some(ProxyProtocolVersion::V2);
+        let pp_plan = PreparedSubrequest::new(with_proxy_protocol).unwrap();
+        assert!(!pp_plan.matches_forward_auth(&verifying));
+
+        let mut with_extra_header = verifying.as_reverse_proxy_subrequest();
+        with_extra_header
+            .headers_up
+            .insert("X-Extra".to_string(), "1".into());
+        let header_plan = PreparedSubrequest::new(with_extra_header).unwrap();
+        assert!(!header_plan.matches_forward_auth(&verifying));
     }
 
     #[test]

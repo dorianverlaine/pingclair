@@ -170,39 +170,108 @@ fn glob_matches(pattern: &str) -> Result<Vec<PathBuf>, AdapterError> {
 ///
 /// An index with no argument for it resolves to empty, matching what the format
 /// does — a missing argument is a thin configuration, not a crash.
-fn substitute_args(directives: Vec<Directive>, args: &[String]) -> Vec<Directive> {
+fn substitute_args(
+    directives: Vec<Directive>,
+    args: &[String],
+) -> Result<Vec<Directive>, AdapterError> {
     if args.is_empty() {
-        return directives;
+        return Ok(directives);
     }
-    fn replace(text: &str, args: &[String]) -> String {
+    fn replace(text: &str, args: &[String]) -> Result<String, AdapterError> {
         let mut out = text.to_string();
+        let mut estimated_len = out.len();
+        let apply = |out: &mut String,
+                     estimated_len: &mut usize,
+                     needle: &str,
+                     value: &str|
+         -> Result<(), AdapterError> {
+            let count = out.matches(needle).count();
+            if count == 0 {
+                return Ok(());
+            }
+            let next_len = if value.len() >= needle.len() {
+                estimated_len
+                    .checked_add((value.len() - needle.len()).saturating_mul(count))
+                    .ok_or_else(|| {
+                        AdapterError::InvalidArgument(
+                            "import".into(),
+                            format!(
+                                "configuration expands beyond the {MAX_EXPANDED_BYTES}-byte expansion limit"
+                            ),
+                        )
+                    })?
+            } else {
+                estimated_len.saturating_sub((needle.len() - value.len()).saturating_mul(count))
+            };
+            if next_len > MAX_EXPANDED_BYTES {
+                return Err(AdapterError::InvalidArgument(
+                    "import".into(),
+                    format!(
+                        "configuration expands beyond the {MAX_EXPANDED_BYTES}-byte expansion limit"
+                    ),
+                ));
+            }
+            *out = out.replace(needle, value);
+            *estimated_len = next_len;
+            Ok(())
+        };
         for (index, value) in args.iter().enumerate() {
-            out = out
-                .replace(&format!("{{args[{index}]}}"), value)
-                .replace(&format!("{{args.{index}}}"), value);
+            apply(
+                &mut out,
+                &mut estimated_len,
+                &format!("{{args[{index}]}}"),
+                value,
+            )?;
+            apply(
+                &mut out,
+                &mut estimated_len,
+                &format!("{{args.{index}}}"),
+                value,
+            )?;
         }
         // 🧹 Any index the caller did not supply becomes empty rather than
         // surviving as literal braces in a value.
         for index in args.len()..args.len() + 8 {
-            out = out
-                .replace(&format!("{{args[{index}]}}"), "")
-                .replace(&format!("{{args.{index}}}"), "");
+            apply(
+                &mut out,
+                &mut estimated_len,
+                &format!("{{args[{index}]}}"),
+                "",
+            )?;
+            apply(
+                &mut out,
+                &mut estimated_len,
+                &format!("{{args.{index}}}"),
+                "",
+            )?;
         }
-        out
+        Ok(out)
     }
     directives
         .into_iter()
-        .map(|d| Directive {
+        .map(|d| {
             // 🚫 Deliberately no token run. Snippet arguments are substituted
             // into the *text* here, so the tokens in the file say `{args[0]}`
             // while `args` now says what it expanded to. A parser reading the
             // tokens would see the placeholder and undo the expansion.
-            tokens: crate::caddyfile::parser::caddy_ast::TokenRun::synthetic(),
-            name: replace(&d.name, args),
-            args: d.args.iter().map(|a| replace(a, args)).collect(),
-            block: d.block.map(|b| Block {
-                directives: substitute_args(b.directives, args),
-            }),
+            let name = replace(&d.name, args)?;
+            let replaced_args = d
+                .args
+                .iter()
+                .map(|a| replace(a, args))
+                .collect::<Result<Vec<_>, _>>()?;
+            let block = match d.block {
+                Some(b) => Some(Block {
+                    directives: substitute_args(b.directives, args)?,
+                }),
+                None => None,
+            };
+            Ok(Directive {
+                tokens: crate::caddyfile::parser::caddy_ast::TokenRun::synthetic(),
+                name,
+                args: replaced_args,
+                block,
+            })
         })
         .collect()
 }
@@ -253,10 +322,13 @@ fn substitute_block_placeholders(
     directives: Vec<Directive>,
     block: &[Directive],
     named: &HashMap<String, Vec<Directive>>,
+    context: &mut ImportContext<'_>,
 ) -> Result<Vec<Directive>, AdapterError> {
     let mut out = Vec::with_capacity(directives.len());
     for d in directives {
         if d.name == "{block}" {
+            let bytes = block.iter().map(directive_shallow_bytes).sum();
+            context.charge(block.len(), bytes)?;
             out.extend(block.iter().cloned());
             continue;
         }
@@ -266,6 +338,8 @@ fn substitute_block_placeholders(
             .and_then(|rest| rest.strip_suffix('}'))
         {
             if let Some(content) = named.get(key) {
+                let bytes = content.iter().map(directive_shallow_bytes).sum();
+                context.charge(content.len(), bytes)?;
                 out.extend(content.iter().cloned());
             }
             continue;
@@ -291,7 +365,7 @@ fn substitute_block_placeholders(
         } else {
             match d.block {
                 Some(b) => Some(Block {
-                    directives: substitute_block_placeholders(b.directives, block, named)?,
+                    directives: substitute_block_placeholders(b.directives, block, named, context)?,
                 }),
                 None => None,
             }
@@ -301,7 +375,7 @@ fn substitute_block_placeholders(
     Ok(out)
 }
 
-/// 🕳️ How deep block recursion may go.
+/// 🕳️ How deep block and import recursion may go.
 ///
 /// Separate from cycle detection, and both are needed. Cycles are about a name
 /// coming back around; this is about a *single* configuration nesting so deep
@@ -310,23 +384,80 @@ fn substitute_block_placeholders(
 /// guard is explicit rather than implied by some other limit.
 const MAX_BLOCK_DEPTH: usize = 32;
 
+/// 🛑 Total expanded directive/import-call budget across one expansion walk.
+///
+/// A non-cyclic DAG of snippets stays well below `MAX_BLOCK_DEPTH` yet doubles
+/// in size at every level; this ceiling stops exponential expansion before it
+/// turns into CPU or memory exhaustion.
+const MAX_EXPANDED_DIRECTIVES: usize = 16_384;
+
+/// 🛑 Total expanded byte budget across directive names and arguments.
+const MAX_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+
+fn directive_shallow_bytes(d: &Directive) -> usize {
+    d.name.len() + d.args.iter().map(String::len).sum::<usize>()
+}
+
 /// 🔁 Where an expansion currently is, for refusing to go in circles.
 pub struct ImportContext<'a> {
     /// Directory the importing file lives in, if it came from one.
     pub base: Option<&'a Path>,
+    /// Whether filesystem `import` targets (absolute, relative, or glob) are permitted.
+    allow_file_imports: bool,
     /// Snippet names and file paths currently being expanded.
     active: Vec<String>,
-    /// How many blocks deep this walk currently is.
+    /// How many blocks or imports deep this walk currently is.
     depth: usize,
+    /// Running count of expanded directives and snippet/file import calls.
+    expanded_directives: usize,
+    /// Running byte count of expanded directive names and arguments.
+    expanded_bytes: usize,
 }
 
 impl<'a> ImportContext<'a> {
     pub fn new(base: Option<&'a Path>) -> Self {
         Self {
             base,
+            allow_file_imports: true,
             active: Vec::new(),
             depth: 0,
+            expanded_directives: 0,
+            expanded_bytes: 0,
         }
+    }
+
+    /// 🛡️ Context for untrusted callers: snippets work under depth/size
+    /// budgets, and all filesystem `import`s (relative, absolute, glob) are
+    /// refused before touching the filesystem.
+    pub fn new_restricted() -> Self {
+        Self {
+            base: None,
+            allow_file_imports: false,
+            active: Vec::new(),
+            depth: 0,
+            expanded_directives: 0,
+            expanded_bytes: 0,
+        }
+    }
+
+    fn charge(&mut self, directives: usize, bytes: usize) -> Result<(), AdapterError> {
+        self.expanded_directives = self.expanded_directives.saturating_add(directives);
+        if self.expanded_directives > MAX_EXPANDED_DIRECTIVES {
+            return Err(AdapterError::InvalidArgument(
+                "import".into(),
+                format!("configuration expands to more than {MAX_EXPANDED_DIRECTIVES} directives"),
+            ));
+        }
+        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
+        if self.expanded_bytes > MAX_EXPANDED_BYTES {
+            return Err(AdapterError::InvalidArgument(
+                "import".into(),
+                format!(
+                    "configuration expands beyond the {MAX_EXPANDED_BYTES}-byte expansion limit"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Marks a node as being expanded, refusing if it already is.
@@ -369,6 +500,7 @@ pub fn expand(
 
     for d in directives {
         if d.name != "import" {
+            context.charge(1, directive_shallow_bytes(&d))?;
             let block = match d.block {
                 Some(block) => {
                     context.depth += 1;
@@ -407,20 +539,36 @@ pub fn expand(
 
         // 🥇 Snippets win over files, so a snippet named like a path stays
         // reachable and no filesystem lookup happens for the common case.
-        if let Some(body) = snippets.get(&pattern) {
+        if let Some(body) = snippets.get(&pattern).cloned() {
             context.enter(&pattern)?;
-            // 🧭 The order mirrors upstream's token pass: arguments are
-            // replaced and block placeholders spliced *before* the body is
-            // expanded again, so a placeholder inside a nested import's block
-            // resolves against this import's mapping, and the block's own
-            // content never sees this import's arguments.
-            let substituted = substitute_args(body.clone(), &args);
-            let substituted =
-                substitute_block_placeholders(substituted, &block_directives, &named_blocks)?;
-            let expanded = expand(substituted, snippets, context)?;
+            context.depth += 1;
+            let result = (|| {
+                context.charge(1, pattern.len())?;
+                // 🧭 The order mirrors upstream's token pass: arguments are
+                // replaced and block placeholders spliced *before* the body is
+                // expanded again, so a placeholder inside a nested import's block
+                // resolves against this import's mapping, and the block's own
+                // content never sees this import's arguments.
+                let substituted = substitute_args(body, &args)?;
+                let substituted = substitute_block_placeholders(
+                    substituted,
+                    &block_directives,
+                    &named_blocks,
+                    context,
+                )?;
+                expand(substituted, snippets, context)
+            })();
+            context.depth -= 1;
             context.leave();
-            out.extend(expanded);
+            out.extend(result?);
             continue;
+        }
+
+        if !context.allow_file_imports {
+            return Err(AdapterError::InvalidArgument(
+                "import".into(),
+                format!("filesystem import `{pattern}` is disabled in restricted mode"),
+            ));
         }
 
         for file in resolve_files(&pattern, context.base)? {
@@ -430,6 +578,7 @@ pub fn expand(
                 .display()
                 .to_string();
             context.enter(&canonical)?;
+            context.charge(1, canonical.len())?;
 
             let source = std::fs::read_to_string(&file).map_err(|e| {
                 AdapterError::InvalidArgument(
@@ -445,8 +594,11 @@ pub fn expand(
             // directory, not the directory of whoever imported it.
             let mut nested = ImportContext {
                 base: file.parent(),
+                allow_file_imports: context.allow_file_imports,
                 active: std::mem::take(&mut context.active),
-                depth: context.depth,
+                depth: context.depth + 1,
+                expanded_directives: context.expanded_directives,
+                expanded_bytes: context.expanded_bytes,
             };
             let (nested_snippets, body) = super::collect_snippets(parsed)?;
             // 🗺️ Snippet definitions from an imported file are part of the
@@ -462,11 +614,17 @@ pub fn expand(
             for (name, body) in nested_snippets {
                 snippets.insert(name, body);
             }
-            let substituted = substitute_args(body, &args);
-            let substituted =
-                substitute_block_placeholders(substituted, &block_directives, &named_blocks)?;
+            let substituted = substitute_args(body, &args)?;
+            let substituted = substitute_block_placeholders(
+                substituted,
+                &block_directives,
+                &named_blocks,
+                &mut nested,
+            )?;
             let expanded = expand(substituted, snippets, &mut nested)?;
             context.active = nested.active;
+            context.expanded_directives = nested.expanded_directives;
+            context.expanded_bytes = nested.expanded_bytes;
             context.leave();
 
             out.extend(expanded);
@@ -793,5 +951,72 @@ mod tests {
             .expect_err("must fail")
             .to_string();
         assert!(error.contains("did not come from a file"), "{error}");
+    }
+
+    /// 🛡️ Restricted mode refuses both absolute and relative filesystem
+    /// imports before touching the filesystem, even when the file exists.
+    #[test]
+    fn restricted_mode_refuses_absolute_and_relative_file_imports() {
+        let dir = temp_dir("restricted-import");
+        let secret = write(&dir, "secret.conf", "header X-Leak yes\n");
+        let absolute_source = format!("example.com {{\n\timport {}\n}}\n", secret.display());
+        let relative_source = "example.com {\n\timport ./secret.conf\n}\n";
+
+        for source in [absolute_source.as_str(), relative_source] {
+            let adapt_err = crate::adapt_restricted(source)
+                .expect_err("adapt_restricted must refuse filesystem import")
+                .to_string();
+            assert!(
+                adapt_err.contains("disabled in restricted mode"),
+                "{adapt_err}"
+            );
+
+            let compile_err = crate::compile_restricted(source)
+                .expect_err("compile_restricted must refuse filesystem import")
+                .to_string();
+            assert!(
+                compile_err.contains("disabled in restricted mode"),
+                "{compile_err}"
+            );
+        }
+    }
+
+    /// 🛡️ A 16-level doubling snippet DAG stays below depth 32 and has no
+    /// cycle, so only the expanded-directive budget stops the blow-up.
+    #[test]
+    fn a_doubling_snippet_dag_hits_the_expansion_budget() {
+        let mut source = String::from("(s0) {\n\theader X-Leaf 1\n}\n");
+        for level in 1..=16 {
+            source.push_str(&format!(
+                "(s{level}) {{\n\timport s{}\n\timport s{}\n}}\n",
+                level - 1,
+                level - 1
+            ));
+        }
+        source.push_str("example.com {\n\timport s16\n}\n");
+
+        let error = crate::adapt(&source)
+            .expect_err("16-level doubling snippet DAG must be refused")
+            .to_string();
+        assert!(
+            error.contains(&MAX_EXPANDED_DIRECTIVES.to_string()),
+            "{error}"
+        );
+    }
+
+    /// 🛡️ A linear snippet chain deeper than `MAX_BLOCK_DEPTH` is refused
+    /// because snippet recursion increments `depth`.
+    #[test]
+    fn a_deep_snippet_chain_hits_the_depth_limit() {
+        let mut source = String::from("(l0) {\n\theader X-Leaf 1\n}\n");
+        for level in 1..=33 {
+            source.push_str(&format!("(l{level}) {{\n\timport l{}\n}}\n", level - 1));
+        }
+        source.push_str("example.com {\n\timport l33\n}\n");
+
+        let error = crate::adapt(&source)
+            .expect_err("snippet chain deeper than MAX_BLOCK_DEPTH must be refused")
+            .to_string();
+        assert!(error.contains(&MAX_BLOCK_DEPTH.to_string()), "{error}");
     }
 }

@@ -36,6 +36,19 @@ pub(crate) fn respond_status(status: Option<u16>, error_status: Option<u16>) -> 
     status.or(error_status).unwrap_or(200)
 }
 
+/// 🛡️ Parses a resolved `Location` header value for `redir` without panicking.
+///
+/// Rejects C0 control bytes (including CR, LF, NUL, and HTAB) and DEL before
+/// delegating to [`http::HeaderValue::from_str`], so every transport rejects
+/// malformed targets with the same error instead of aborting or sending a
+/// headerless redirect.
+pub(crate) fn validated_redirect_location(location: &str) -> Option<http::HeaderValue> {
+    if location.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    http::HeaderValue::from_str(location).ok()
+}
+
 /// 🧰 Request-scoped variables set by `vars` handlers and read by
 /// `{http.vars.*}` placeholders and the `vars` matcher.
 ///
@@ -578,32 +591,26 @@ pub(crate) fn response_matcher_matches(
 }
 
 /// 🔍 Matches Caddy-style header value patterns (`*`, `prefix*`, `*suffix`, `*sub*`, or exact).
+///
+/// Any other `*` layout (such as `a*b*c`, `*a*b*`, or `**`) fails closed by returning `false`.
 fn wildcard_header_match(pattern: &str, value: &str) -> bool {
     let p = pattern.as_bytes();
     let v = value.as_bytes();
-    if !p.contains(&b'*') {
-        return p == v;
+    if p == b"*" {
+        return true;
     }
-    let parts: Vec<&[u8]> = p.split(|&b| b == b'*').collect();
-    let mut pos = 0usize;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
+    if let Some(rest) = p.strip_prefix(b"*") {
+        if let Some(sub) = rest.strip_suffix(b"*") {
+            return !sub.is_empty()
+                && !sub.contains(&b'*')
+                && v.windows(sub.len()).any(|w| w == sub);
         }
-        if idx == 0 {
-            if !v[pos..].starts_with(part) {
-                return false;
-            }
-            pos += part.len();
-        } else if idx + 1 == parts.len() {
-            return v[pos..].ends_with(part);
-        } else if let Some(found) = v[pos..].windows(part.len()).position(|w| w == *part) {
-            pos += found + part.len();
-        } else {
-            return false;
-        }
+        return !rest.contains(&b'*') && v.ends_with(rest);
     }
-    true
+    if let Some(prefix) = p.strip_suffix(b"*") {
+        return !prefix.contains(&b'*') && v.starts_with(prefix);
+    }
+    !p.contains(&b'*') && p == v
 }
 
 /// 🧾 Collects the upstream headers a `copy_response_headers` entry wants on
@@ -640,6 +647,28 @@ fn collect_copied_headers(
 mod response_interception_tests {
     use super::*;
     use pingclair_core::config::{ResponseHandlerConfig, ResponseMatcher};
+
+    #[test]
+    fn validated_redirect_location_rejects_control_bytes() {
+        assert_eq!(
+            validated_redirect_location("https://example.com/ok?next=1")
+                .and_then(|v| v.to_str().ok().map(str::to_owned)),
+            Some("https://example.com/ok?next=1".to_string())
+        );
+        for bad in [
+            "https://example.com/\nX-Injected: yes",
+            "https://example.com/\r\nX-Injected: yes",
+            "https://example.com/\r",
+            "https://example.com/\0",
+            "https://example.com/\tfoo",
+            "https://example.com/\x7f",
+        ] {
+            assert!(
+                validated_redirect_location(bad).is_none(),
+                "must reject {bad:?}"
+            );
+        }
+    }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -680,6 +709,35 @@ mod response_interception_tests {
             &headers(&[("x-retry", "yes")])
         ));
         assert!(!response_matcher_matches(&matcher, 500, &headers(&[])));
+    }
+
+    #[test]
+    fn wildcard_header_match_allows_only_supported_shapes() {
+        // Exact match (no `*`).
+        assert!(wildcard_header_match("exact", "exact"));
+        assert!(!wildcard_header_match("exact", "exact2"));
+        assert!(wildcard_header_match("", ""));
+        assert!(!wildcard_header_match("", "x"));
+
+        // `*` matches any value.
+        assert!(wildcard_header_match("*", "anything"));
+        assert!(wildcard_header_match("*", ""));
+
+        // `prefix*`, `*suffix`, `*sub*`.
+        assert!(wildcard_header_match("prefix*", "prefix-value"));
+        assert!(!wildcard_header_match("prefix*", "x-prefix"));
+        assert!(wildcard_header_match("*suffix", "value-suffix"));
+        assert!(!wildcard_header_match("*suffix", "suffix-x"));
+        assert!(wildcard_header_match("*sub*", "a-sub-b"));
+        assert!(!wildcard_header_match("*sub*", "a-sb-b"));
+
+        // Unsupported wildcard layouts fail closed.
+        assert!(!wildcard_header_match("a*b*c", "axbyc"));
+        assert!(!wildcard_header_match("*a*b*", "xaybz"));
+        assert!(!wildcard_header_match("a*b", "axb"));
+        assert!(!wildcard_header_match("a*b*", "axbc"));
+        assert!(!wildcard_header_match("*a*b", "xayb"));
+        assert!(!wildcard_header_match("**", "anything"));
     }
 
     #[test]
@@ -2401,15 +2459,15 @@ pub(crate) enum ResponseContent {
     /// `HEAD`; RFC 9110 §8.6, §9.3.2).
     Omitted,
     /// 🚫 No content, and no `Content-Length` either: RFC 9110 §8.6 forbids
-    /// the field on 1xx and 204.
+    /// the field on 1xx and 204, and §15.3.6 forbids content on 205.
     Forbidden,
 }
 
 impl ResponseContent {
-    /// 🧾 The rule for a status code (RFC 9110 §6.4.1, §15.3.5, §15.4.5).
+    /// 🧾 The rule for a status code (RFC 9110 §6.4.1, §15.3.5, §15.3.6, §15.4.5).
     pub(crate) fn for_status(status: u16) -> Self {
         match status {
-            100..=199 | 204 => Self::Forbidden,
+            100..=199 | 204 | 205 => Self::Forbidden,
             304 => Self::Omitted,
             _ => Self::Allowed,
         }
@@ -3942,6 +4000,15 @@ mod outbound_filter_tests {
         assert_eq!(content_length_verdict(Some(b"10"), None), Keep);
         assert_eq!(content_length_verdict(None, Some(b"3")), Drop);
         assert_eq!(content_length_verdict(None, None), Keep);
+    }
+
+    /// 🚫 RFC 9110 §15.3.6 forbids content in `205 Reset Content` responses.
+    #[test]
+    fn reset_content_205_forbids_body_and_content_length() {
+        let content = ResponseContent::for_status(205);
+        assert_eq!(content, ResponseContent::Forbidden);
+        assert!(!content.has_body());
+        assert!(!content.allows_content_length());
     }
 
     /// 🛡️ The underscore rule is one rule: the names the H1/H2 filter drops

@@ -449,18 +449,6 @@ pub(crate) fn build_environment(
         environment.insert("HTTPS".to_string(), "on".to_string().into());
     }
 
-    // 🧰 Operator variables override CGI defaults after placeholder expansion.
-    for (key, template) in &config.env {
-        let resolved = crate::server::resolve_caddy_placeholders(
-            template,
-            request,
-            input.verified_client_ip,
-            input.scheme,
-            input.request_vars,
-        );
-        environment.insert(key.clone(), resolved.into_owned().into());
-    }
-
     // 🧾 End-to-end fields exclude hop-by-hop and dedicated CGI variables.
     //
     // 🛡️ CGI is the sink where a forwarded field stops being data and becomes
@@ -470,6 +458,8 @@ pub(crate) fn build_environment(
     // client inside the script will then route its own outbound requests
     // through. That is why the shared filter refuses `proxy` outright rather
     // than only here — but here is where it would have done the damage.
+    // Written before `config.env` so client headers cannot overwrite
+    // operator-fixed `HTTP_*` variables.
     let filter = crate::http_policy::OutboundRequestFilter::for_client(&request.headers);
     for name in request.headers.keys() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -510,10 +500,24 @@ pub(crate) fn build_environment(
         };
         environment.insert(variable, joined.into());
     }
+
+    // 🧰 Operator variables override both CGI defaults and client `HTTP_*`
+    // headers after placeholder expansion.
+    for (key, template) in &config.env {
+        let resolved = crate::server::resolve_caddy_placeholders(
+            template,
+            request,
+            input.verified_client_ip,
+            input.scheme,
+            input.request_vars,
+        );
+        environment.insert(key.clone(), resolved.into_owned().into());
+    }
     Ok(environment)
 }
 
-/// 🪚 Finds the first ASCII case-insensitive path split delimiter.
+/// 🪚 Finds the first ASCII case-insensitive path split delimiter that ends a
+/// path segment, matching `pingclair_core::server::router::first_split`.
 fn split_position(path: &str, split_path: &[String]) -> Option<usize> {
     let bytes = path.as_bytes();
     for split in split_path {
@@ -527,7 +531,10 @@ fn split_position(path: &str, split_path: &[String]) -> Option<usize> {
                 .zip(needle)
                 .all(|(left, right)| left.eq_ignore_ascii_case(right))
             {
-                return Some(index + needle.len());
+                let end = index + needle.len();
+                if end == bytes.len() || bytes[end] == b'/' {
+                    return Some(end);
+                }
             }
         }
     }
@@ -868,6 +875,53 @@ mod tests {
             environment["HTTP_X_API_KEY"], b"server-secret",
             "the configured value must replace the client's, not vanish with it"
         );
+    }
+
+    /// 🪚 Split matching must stop at a path segment boundary (EOF or `/`).
+    #[test]
+    fn split_position_requires_a_path_segment_boundary() {
+        let splits = vec![".php".to_string()];
+        assert_eq!(super::split_position("/admin.php", &splits), Some(10));
+        assert_eq!(super::split_position("/admin.php/info", &splits), Some(10));
+        assert_eq!(super::split_position("/admin.php.bak", &splits), None);
+    }
+
+    /// 🛡️ Operator `config.env` entries must override colliding client `HTTP_*` headers.
+    #[test]
+    fn operator_env_overrides_client_http_headers() {
+        let mut request = RequestHeader::build(http::Method::GET, b"/index.php", None).unwrap();
+        request.insert_header("host", "example.test").unwrap();
+        request
+            .insert_header("x-server-token", "client-spoof")
+            .unwrap();
+        request
+            .insert_header("x-client-only", "kept-value")
+            .unwrap();
+        request
+            .insert_header("proxy", "http://attacker.invalid")
+            .unwrap();
+        let config = FastCgiTransportConfig {
+            root: Some("/srv/www".to_string()),
+            env: BTreeMap::from([("HTTP_X_SERVER_TOKEN".to_string(), "operator-fixed".into())]),
+            ..Default::default()
+        };
+        let environment = build_environment(
+            EnvironmentInput {
+                request: &request,
+                remote_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)),
+                remote_port: Some(44321),
+                verified_client_ip: None,
+                scheme: "https",
+                original_uri: "/index.php",
+                request_vars: &RequestVars::default(),
+            },
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(environment["HTTP_X_SERVER_TOKEN"], b"operator-fixed");
+        assert_eq!(environment["HTTP_X_CLIENT_ONLY"], b"kept-value");
+        assert!(!environment.contains_key("HTTP_PROXY"));
     }
 
     /// 🛑 Both downstream transports emit an explicit responder abort before teardown.
