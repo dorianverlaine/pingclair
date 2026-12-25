@@ -79,9 +79,10 @@ impl TrustedProxyPolicy {
     }
 
     pub(super) fn contains(&self, address: IpAddr) -> bool {
+        let canonical = address.to_canonical();
         self.networks
             .iter()
-            .any(|network| network.contains(&address))
+            .any(|network| network.contains(&canonical))
     }
 
     pub(super) fn verified_client_ip(&self, peer: IpAddr, headers: &http::HeaderMap) -> IpAddr {
@@ -94,6 +95,8 @@ impl TrustedProxyPolicy {
         fallback: IpAddr,
         headers: &http::HeaderMap,
     ) -> IpAddr {
+        let transport_peer = transport_peer.to_canonical();
+        let fallback = fallback.to_canonical();
         if !self.contains(transport_peer) {
             return fallback;
         }

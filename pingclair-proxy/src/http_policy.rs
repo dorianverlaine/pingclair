@@ -28,6 +28,41 @@ pub(crate) use cookies::CookieFold;
 mod strict_transport;
 pub(crate) use strict_transport::StrictTransport;
 
+/// 🛡️ Parses a resolved `Location` header value for `redir` without panicking.
+///
+/// Rejects C0 control bytes (including CR, LF, NUL, and HTAB) and DEL before
+/// delegating to [`http::HeaderValue::from_str`], so every transport rejects
+/// malformed targets with the same error instead of aborting or sending a
+/// headerless redirect.
+pub(crate) fn validated_redirect_location(location: &str) -> Option<http::HeaderValue> {
+    if location.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    http::HeaderValue::from_str(location).ok()
+}
+
+#[cfg(test)]
+mod redirect_location_tests {
+    use super::validated_redirect_location;
+
+    #[test]
+    fn rejects_control_bytes_in_location() {
+        assert!(validated_redirect_location("https://example.com/ok?next=1").is_some());
+        for bad in [
+            "https://example.com/\nX-Injected: yes",
+            "https://example.com/\r\nX-Injected: yes",
+            "https://example.com/\0",
+            "https://example.com/\tfoo",
+            "https://example.com/\x7f",
+        ] {
+            assert!(
+                validated_redirect_location(bad).is_none(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+}
+
 /// 🧰 Request-scoped variables set by `vars` handlers and read by
 /// `{http.vars.*}` placeholders and the `vars` matcher.
 ///

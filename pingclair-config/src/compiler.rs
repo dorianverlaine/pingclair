@@ -996,6 +996,146 @@ fn validate_log_channels_exist(config: &PingclairConfig) -> CompileResult<()> {
 /// largest — the other operator would have written a number, seen it accepted,
 /// and got something else. So the configuration is refused instead, naming both
 /// values. A single `cache` block, or several that agree, is unaffected.
+/// 🚫 H-10: Fails closed if any server claiming `tls.client_auth` binds a
+/// plaintext listener (including `http_port` or mixed plaintext+TLS JSON).
+fn validate_client_auth_listeners(config: &PingclairConfig) -> CompileResult<()> {
+    let http_port = config.global.http_port;
+    let https_port = config.global.https_port;
+    for server in &config.servers {
+        let claims_client_auth = server
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_auth.as_ref())
+            .is_some();
+        if !claims_client_auth || http_port == https_port {
+            continue;
+        }
+        let addresses = server.listen_addresses(http_port, https_port);
+        let plaintext_addresses: Vec<String> = addresses
+            .iter()
+            .filter(|address| {
+                let normalized = pingclair_core::config::normalize_listen_addr(address);
+                let declared_plaintext = server.plaintext_listen.iter().any(|declared| {
+                    pingclair_core::config::normalize_listen_addr(declared) == normalized
+                });
+                let port = normalized
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok());
+                declared_plaintext || port == Some(http_port)
+            })
+            .cloned()
+            .collect();
+        if plaintext_addresses.is_empty() {
+            continue;
+        }
+        let name = server
+            .name
+            .as_deref()
+            .or_else(|| server.names.first().map(String::as_str))
+            .unwrap_or("(unnamed site)");
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "server `{name}` declares `tls.client_auth`, but listener(s) {} are \
+                 plaintext, so mutual TLS would never be enforced there. Move the \
+                 plaintext redirect/ACME listener into a separate server block without \
+                 `tls.client_auth`, or bind this site only to TLS listeners.",
+                plaintext_addresses.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 🛡️ H-01: Rejects upstream header mutations (`request_header`, `forward_auth
+/// copy_headers`, or `reverse_proxy subrequest.copy_headers`) preceding a
+/// cached `reverse_proxy`.
+fn validate_cache_upstream_header_isolation(
+    routes: &[pingclair_core::config::RouteConfig],
+) -> CompileResult<()> {
+    if !routes
+        .iter()
+        .any(|route| handler_contains_cached_proxy(&route.handler))
+    {
+        return Ok(());
+    }
+    let mut upstream_mutated = false;
+    for route in routes {
+        upstream_mutated = check_handler_cache_isolation(&route.handler, upstream_mutated)?;
+    }
+    Ok(())
+}
+
+fn handler_contains_cached_proxy(handler: &HandlerConfig) -> bool {
+    match handler {
+        HandlerConfig::ReverseProxy(proxy) => proxy.cache.is_some(),
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => handlers
+            .iter()
+            .any(|element| handler_contains_cached_proxy(&element.handler)),
+        HandlerConfig::TryFiles { fallback, .. } => fallback
+            .as_deref()
+            .is_some_and(handler_contains_cached_proxy),
+        HandlerConfig::HandleErrors { errors } => {
+            errors.values().flatten().any(handler_contains_cached_proxy)
+        }
+        _ => false,
+    }
+}
+
+fn check_handler_cache_isolation(
+    handler: &HandlerConfig,
+    upstream_mutated: bool,
+) -> CompileResult<bool> {
+    match handler {
+        HandlerConfig::ReverseProxy(proxy) => {
+            if proxy.cache.is_some() && upstream_mutated {
+                return Err(CompileError::InvalidRoute {
+                    message: "cache cannot be combined with upstream header mutation \
+                              (`request_header` or `copy_headers`) earlier in the route: \
+                              the cache key is the client URL and would conflate responses \
+                              for different upstream resources. Remove the header mutation \
+                              or disable `cache`."
+                        .to_string(),
+                });
+            }
+            Ok(upstream_mutated
+                || proxy
+                    .subrequest
+                    .as_ref()
+                    .is_some_and(|sub| !sub.copy_headers.is_empty()))
+        }
+        HandlerConfig::RequestHeaders {
+            set, add, replace, ..
+        } => Ok(upstream_mutated || !set.is_empty() || !add.is_empty() || !replace.is_empty()),
+        HandlerConfig::ForwardAuth(cfg) => Ok(upstream_mutated || !cfg.copy_headers.is_empty()),
+        HandlerConfig::Pipeline { handlers } | HandlerConfig::HandlePath { handlers, .. } => {
+            let mut mutated = upstream_mutated;
+            for element in handlers {
+                mutated = check_handler_cache_isolation(&element.handler, mutated)?;
+            }
+            Ok(mutated)
+        }
+        HandlerConfig::FirstMatch { handlers } => {
+            let mut any_mutated = upstream_mutated;
+            for element in handlers {
+                let branch_mutated =
+                    check_handler_cache_isolation(&element.handler, upstream_mutated)?;
+                any_mutated |= branch_mutated;
+            }
+            Ok(any_mutated)
+        }
+        HandlerConfig::TryFiles { fallback, .. } => {
+            if let Some(fallback) = fallback {
+                check_handler_cache_isolation(fallback, upstream_mutated)
+            } else {
+                Ok(upstream_mutated)
+            }
+        }
+        _ => Ok(upstream_mutated),
+    }
+}
+
 fn validate_cache_ceiling_agrees(config: &PingclairConfig) -> CompileResult<()> {
     let mut agreed: Option<(usize, String)> = None;
     for server in &config.servers {
@@ -1241,6 +1381,9 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     validate_plaintext_listeners(&bound)?;
     crate::proxy_routes::refuse_shared_proxy_routes(config)?;
     crate::shared_ports::validate_shared_ports(&bound)?;
+    // 🚫 H-10: fail closed if any site declaring `tls.client_auth` binds a
+    // plaintext listener (including `http_port` or mixed plaintext+TLS JSON).
+    validate_client_auth_listeners(config)?;
     validate_cache_ceiling_agrees(config)?;
     validate_log_channels_exist(config)?;
 
@@ -1316,6 +1459,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             // 🚫 CR, LF or NUL in a configured header (see that module).
             crate::header_fields::validate_header_fields(&route.handler)?;
         }
+        validate_cache_upstream_header_isolation(&server.routes)?;
         for error_route in &server.error_routes {
             for element in &error_route.handlers {
                 validate_basic_auth_credentials(&element.handler)?;
@@ -1847,53 +1991,37 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                         message: "cache ttl must be between 1 second and 365 days".to_string(),
                     });
                 }
-                // 🛡️ The cache key is the client's URL, computed before the
-                // proxy's request-dependent rewrite and `header_up` values are
-                // applied. If those can change the upstream resource, two
-                // clients asking for the same URL can receive each other's
-                // cached response — a tenant leak, not a cache miss. Refuse the
-                // combination until the key can express the resolved request.
-                // 📌 Static `header_up` values and site variables such as
-                // `{http.vars.tenant}` stay legal: the cache scope hashes the
-                // site configuration, so those do not vary per client. A value
-                // that reads the request itself does — `{http.request.header.*}`
-                // and `{http.auth.*}` are the two a tenant could steer.
-                let request_derived_header = |value: &str| {
-                    [
-                        "{http.request.",
-                        "{http.auth.",
-                        "{client_ip}",
-                        "{remote_host}",
-                        "{remote_port}",
-                        "{scheme}",
-                        "{host}",
-                        "{path}",
-                        "{method}",
-                        "{uri}",
-                        "{error.",
-                    ]
-                    .iter()
-                    .any(|prefix| value.contains(prefix))
-                };
+                // 🛡️ H-01: The cache key is the client's URL, computed before
+                // the proxy's request-dependent rewrite and `header_up` values
+                // are applied. Refuse every non-static mutation (allowlist)
+                // until the key can express the resolved upstream request.
+                let is_static_header_value = |value: &str| !value.contains('{');
                 let request_dependent = proxy
                     .rewrite_uri
                     .as_deref()
                     .is_some_and(|uri| uri.contains('{'))
+                    || !proxy.headers_up_replace.is_empty()
+                    || proxy
+                        .subrequest
+                        .as_ref()
+                        .is_some_and(|sub| !sub.copy_headers.is_empty())
                     || proxy
                         .headers_up
                         .values()
-                        .any(|value| request_derived_header(value))
+                        .any(|value| !is_static_header_value(value))
                     || proxy
                         .headers_up_add
                         .values()
                         .flatten()
-                        .any(|value| request_derived_header(value));
+                        .any(|value| !is_static_header_value(value));
                 if request_dependent {
                     return Err(CompileError::InvalidRoute {
                         message: "cache cannot be combined with a request-dependent \
-                                  `rewrite` or `header_up` on the same proxy: the cache \
-                                  key is the client URL and would conflate responses for \
-                                  different upstream resources"
+                                  `rewrite`, `header_up`, `headers_up_replace`, or \
+                                  `copy_headers` on the same proxy: the cache key is \
+                                  the client URL and would conflate responses for \
+                                  different upstream resources. Remove the dynamic \
+                                  mutation or disable `cache`."
                             .to_string(),
                     });
                 }
@@ -2752,6 +2880,24 @@ pub(crate) fn validate_proxy_protocol_listeners(config: &PingclairConfig) -> Com
                     ),
                 });
             }
+        }
+    }
+
+    // 🚫 H-06: A listener requiring inbound PROXY protocol cannot expose HTTP/3
+    // because QUIC has no equivalent authenticated PROXY ingress. Refuse an
+    // explicit `protocols ... h3` override rather than ignoring it silently.
+    for address in &requires {
+        if pingclair_core::config::listener_options_for(&config.global.listener_options, address)
+            .and_then(|options| options.http3)
+            == Some(true)
+        {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "listener `{address}` enables both `proxy_protocol` and HTTP/3 (`protocols h3`), \
+                     but HTTP/3 does not enforce inbound PROXY protocol. Remove `h3` from that \
+                     listener's `protocols` option or disable `proxy_protocol` on `{address}`."
+                ),
+            });
         }
     }
 

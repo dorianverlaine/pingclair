@@ -41,7 +41,7 @@ impl PingclairConnectionFilter {
             return true;
         }
 
-        let ip = addr.ip();
+        let ip = addr.ip().to_canonical();
         for cidr in &self.blocked_cidrs {
             if cidr.contains(&ip) {
                 tracing::debug!("🚫 Blocked connection from {} (matched {})", ip, cidr);

@@ -205,9 +205,18 @@ async fn handle_connection(
     )
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "PROXY protocol header timed out"))??;
+    let client = SocketAddr::new(
+        crate::server::canonical_client_ip(client.ip()),
+        client.port(),
+    );
+    let transport_peer = SocketAddr::new(
+        crate::server::canonical_client_ip(transport_peer.ip()),
+        transport_peer.port(),
+    );
+    let client_ip = client.ip();
     if blocked_clients
         .iter()
-        .any(|network| network.contains(&client.ip()))
+        .any(|network| network.contains(&client_ip))
     {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
