@@ -98,6 +98,15 @@ pub enum DnsError {
     Config(String),
 }
 
+/// ⏳ Default wait before the first DNS-01 propagation lookup.
+pub const DEFAULT_PROPAGATION_DELAY: Duration = Duration::from_secs(2);
+
+/// 🔎 Default public recursive resolvers queried when none are configured.
+pub const DEFAULT_PROPAGATION_RESOLVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
+/// ⌛ Default budget spent polling DNS-01 propagation before failing.
+pub const DEFAULT_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// ⏱️ How long to wait, and how patiently, for a record to become visible.
 #[derive(Debug, Clone)]
 pub struct PropagationPolicy {
@@ -114,14 +123,49 @@ pub struct PropagationPolicy {
     pub ttl_secs: u64,
 }
 
+impl PropagationPolicy {
+    /// 🧭 Builds the effective propagation policy from optional configuration fields.
+    ///
+    /// When no resolvers are specified and `timeout` is non-zero, defaults to
+    /// [`DEFAULT_PROPAGATION_RESOLVERS`] with [`DEFAULT_PROPAGATION_DELAY`] so
+    /// newly published records do not immediately race the CA. Setting
+    /// `propagation_timeout 0s` explicitly opts out of polling.
+    pub fn from_options(
+        delay_secs: Option<u64>,
+        timeout_secs: Option<u64>,
+        resolvers: &[String],
+        ttl_secs: Option<u64>,
+    ) -> Self {
+        let timeout = timeout_secs.map_or(DEFAULT_PROPAGATION_TIMEOUT, Duration::from_secs);
+        let delay = delay_secs.map_or(DEFAULT_PROPAGATION_DELAY, Duration::from_secs);
+        let effective_resolvers = if !resolvers.is_empty() {
+            resolvers.to_vec()
+        } else if timeout.is_zero() {
+            Vec::new()
+        } else {
+            DEFAULT_PROPAGATION_RESOLVERS
+                .iter()
+                .map(|resolver| (*resolver).to_string())
+                .collect()
+        };
+        Self {
+            delay,
+            timeout,
+            resolvers: effective_resolvers,
+            ttl_secs: ttl_secs.unwrap_or(60),
+        }
+    }
+}
+
 impl Default for PropagationPolicy {
     fn default() -> Self {
         Self {
-            // 🐢 Upstream's defaults. They look generous because DNS is: a
-            // provider that has accepted a write is not a provider that is
-            // serving it yet.
+            // 🐢 Low-level struct default keeps `resolvers` empty and `delay`
+            // zero so direct unit tests stay offline and immediate; live config
+            // loading uses `PropagationPolicy::from_options`, which enables
+            // `DEFAULT_PROPAGATION_DELAY` and `DEFAULT_PROPAGATION_RESOLVERS`.
             delay: Duration::ZERO,
-            timeout: Duration::from_secs(120),
+            timeout: DEFAULT_PROPAGATION_TIMEOUT,
             resolvers: Vec::new(),
             ttl_secs: 60,
         }
@@ -276,39 +320,100 @@ async fn wait_for_propagation(
         return Ok(());
     }
 
+    tracing::info!(
+        "🔎 Waiting for DNS-01 propagation of {} via {} (timeout {:?})",
+        name,
+        policy.resolvers.join(", "),
+        policy.timeout
+    );
+
     let deadline = tokio::time::Instant::now() + policy.timeout;
     let mut attempt = 0u32;
     loop {
-        match resolve_txt(name, &policy.resolvers).await {
-            Ok(values) if values.iter().any(|value| value == expected) => {
+        let lookup = if policy.timeout.is_zero() {
+            Ok(resolve_txt_any(name, expected, &policy.resolvers).await)
+        } else {
+            tokio::time::timeout_at(deadline, resolve_txt_any(name, expected, &policy.resolvers))
+                .await
+        };
+        match lookup {
+            Ok(Ok(true)) => {
                 tracing::info!("👍 DNS-01 record for {} is visible", name);
                 return Ok(());
             }
-            Ok(_) => {}
-            Err(error) => {
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
                 tracing::debug!(
                     "🔎 DNS-01 lookup for {} did not answer yet: {}",
                     name,
                     error
                 );
             }
+            Err(_) => {
+                break;
+            }
         }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(AcmeError::ChallengeFailed(format!(
-                "the DNS-01 record for {name} was not visible to {} after {:?}; \
-                 raise `propagation_timeout` if this provider is slow",
-                policy.resolvers.join(", "),
-                policy.timeout
-            )));
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
 
-        // 🐢 A fixed two-second poll rather than a backoff. The whole window is
-        // bounded by `propagation_timeout`, and a backoff would spend most of a
-        // two-minute budget asleep past the moment the record appeared.
+        // 🐢 A fixed two-second poll rather than a backoff, capped to the
+        // remaining deadline so short timeouts return promptly.
         attempt += 1;
         tracing::debug!("⏳ DNS-01 propagation check {} for {}", attempt, name);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(remaining.min(Duration::from_secs(2))).await;
+    }
+
+    Err(AcmeError::ChallengeFailed(format!(
+        "the DNS-01 record for {name} was not visible to {} after {:?}; \
+         raise `propagation_timeout` if this provider is slow",
+        policy.resolvers.join(", "),
+        policy.timeout
+    )))
+}
+
+/// 🔎 Queries each resolver independently and returns `true` as soon as any
+/// resolver returns `expected`, so an `NXDomain`, `Refused`, or `ServFail`
+/// from one resolver cannot mask a valid record from another.
+async fn resolve_txt_any(name: &str, expected: &str, resolvers: &[String]) -> Result<bool, String> {
+    let mut first_error = None;
+    let mut join_set = tokio::task::JoinSet::new();
+    for resolver in resolvers {
+        let name = name.to_string();
+        let expected = expected.to_string();
+        let resolver = resolver.clone();
+        join_set.spawn(async move {
+            resolve_txt(&name, std::slice::from_ref(&resolver))
+                .await
+                .map(|values| values.iter().any(|value| value == &expected))
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        match result {
+            Ok(Ok(true)) => {
+                join_set.abort_all();
+                return Ok(true);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(join_error) => {
+                if first_error.is_none() {
+                    first_error = Some(join_error.to_string());
+                }
+            }
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(false),
     }
 }
 
@@ -341,7 +446,8 @@ async fn resolve_txt(name: &str, resolvers: &[String]) -> Result<Vec<String>, St
         // `127.0.0.1:5353` has to be carried over by hand or it becomes `:53`.
         let mut connection = ConnectionConfig::new(ProtocolConfig::Udp);
         connection.port = address.port();
-        config.add_name_server(NameServerConfig::new(address.ip(), true, vec![connection]));
+        // 🚫 Do not trust negative responses across servers in the same pool.
+        config.add_name_server(NameServerConfig::new(address.ip(), false, vec![connection]));
     }
 
     let mut options = ResolverOpts::default();
@@ -356,10 +462,8 @@ async fn resolve_txt(name: &str, resolvers: &[String]) -> Result<Vec<String>, St
         .txt_lookup(format!("{name}."))
         .await
         .map_err(|error| error.to_string())?;
-    // 🧵 One TXT record is a list of ≤255-byte chunks, and a key authorization
-    // is longer than that often enough to matter — the chunks have to be
-    // rejoined before comparing, or a long value never matches and the
-    // propagation wait times out on a record that is actually correct.
+    // 🧵 Join multi-chunk TXT RDATA without a separator per RFC 1035 so a
+    // split record still matches the 43-byte base64url DNS-01 digest.
     Ok(lookup
         .answers()
         .iter()
@@ -409,5 +513,178 @@ mod tests {
             Dns01Handler::challenge_name("example.com"),
             "_acme-challenge.example.com"
         );
+    }
+
+    #[test]
+    fn propagation_policy_defaults_enable_delay_and_resolvers_and_timeout_zero_opts_out() {
+        let defaults = PropagationPolicy::from_options(None, None, &[], None);
+        assert_eq!(defaults.delay, DEFAULT_PROPAGATION_DELAY);
+        assert_eq!(defaults.timeout, DEFAULT_PROPAGATION_TIMEOUT);
+        assert_eq!(defaults.resolvers, vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(defaults.ttl_secs, 60);
+
+        let opt_out = PropagationPolicy::from_options(Some(0), Some(0), &[], Some(120));
+        assert_eq!(opt_out.delay, Duration::ZERO);
+        assert_eq!(opt_out.timeout, Duration::ZERO);
+        assert!(opt_out.resolvers.is_empty());
+        assert_eq!(opt_out.ttl_secs, 120);
+
+        let custom = PropagationPolicy::from_options(
+            Some(5),
+            Some(30),
+            &["127.0.0.1:5353".to_string()],
+            None,
+        );
+        assert_eq!(custom.delay, Duration::from_secs(5));
+        assert_eq!(custom.timeout, Duration::from_secs(30));
+        assert_eq!(custom.resolvers, vec!["127.0.0.1:5353"]);
+    }
+
+    struct StubProvider;
+
+    #[async_trait]
+    impl DnsProvider for StubProvider {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        async fn upsert_txt(
+            &self,
+            _fqdn: &str,
+            _value: &str,
+            _ttl_secs: u64,
+        ) -> Result<RecordHandle, DnsError> {
+            Ok("stub-handle".to_string())
+        }
+
+        async fn delete_txt(&self, _handle: &RecordHandle) -> Result<(), DnsError> {
+            Ok(())
+        }
+    }
+
+    async fn spawn_mock_txt_server(
+        txt_after_queries: usize,
+        txt_value: String,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
+        use hickory_resolver::proto::rr::rdata::TXT;
+        use hickory_resolver::proto::rr::{RData, Record};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback UDP socket");
+        let addr = socket.local_addr().expect("local addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(req) = Message::from_vec(&buf[..len]) else {
+                    continue;
+                };
+                let seen = hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut resp = Message::response(req.id, req.op_code);
+                resp.metadata.message_type = MessageType::Response;
+                resp.metadata.recursion_available = true;
+                resp.queries = req.queries.clone();
+                if seen >= txt_after_queries
+                    && let Some(query) = req.queries.first()
+                {
+                    let record = Record::from_rdata(
+                        query.name().clone(),
+                        60,
+                        RData::TXT(TXT::new(vec![txt_value.clone()])),
+                    );
+                    resp.add_answer(record);
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                if let Ok(bytes) = resp.to_vec() {
+                    let _ = socket.send_to(&bytes, peer).await;
+                }
+            }
+        });
+        (addr, hits, task)
+    }
+
+    #[tokio::test]
+    async fn deploy_waits_until_txt_record_is_visible_on_udp_resolver() {
+        let expected = "expected-dns01-digest".to_string();
+        let (addr, hits, task) = spawn_mock_txt_server(2, expected.clone()).await;
+        let handler = Dns01Handler::new(
+            Arc::new(StubProvider),
+            PropagationPolicy {
+                delay: Duration::ZERO,
+                timeout: Duration::from_secs(10),
+                resolvers: vec![addr.to_string()],
+                ttl_secs: 60,
+            },
+        );
+        let challenge = ChallengeResponse {
+            challenge_type: ChallengeType::Dns01,
+            domain: "example.com".to_string(),
+            token: "tok".to_string(),
+            key_authorization: expected,
+        };
+        handler
+            .deploy(&challenge)
+            .await
+            .expect("deploy succeeds once TXT appears");
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "handler must keep polling after initial NXDOMAIN"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_propagation_times_out_when_record_stays_absent() {
+        let (addr, _hits, task) = spawn_mock_txt_server(usize::MAX, "never".to_string()).await;
+        let policy = PropagationPolicy {
+            delay: Duration::ZERO,
+            timeout: Duration::from_millis(200),
+            resolvers: vec![addr.to_string()],
+            ttl_secs: 60,
+        };
+        let err = wait_for_propagation("_acme-challenge.example.com", "digest", &policy)
+            .await
+            .expect_err("absent record must time out");
+        assert!(err.to_string().contains("propagation_timeout"), "{err}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_propagation_skips_lookup_when_timeout_is_zero() {
+        let policy = PropagationPolicy::from_options(Some(0), Some(0), &[], None);
+        assert!(policy.resolvers.is_empty());
+        wait_for_propagation("_acme-challenge.example.com", "digest", &policy)
+            .await
+            .expect("zero timeout with no explicit resolvers skips lookup");
+    }
+
+    #[tokio::test]
+    async fn wait_for_propagation_succeeds_when_one_resolver_returns_nxdomain() {
+        let expected = "visible-on-second-resolver".to_string();
+        let (bad_addr, _bad_hits, bad_task) =
+            spawn_mock_txt_server(usize::MAX, "never".to_string()).await;
+        let (good_addr, _good_hits, good_task) = spawn_mock_txt_server(1, expected.clone()).await;
+        let policy = PropagationPolicy {
+            delay: Duration::ZERO,
+            timeout: Duration::from_secs(5),
+            resolvers: vec![bad_addr.to_string(), good_addr.to_string()],
+            ttl_secs: 60,
+        };
+        wait_for_propagation("_acme-challenge.example.com", &expected, &policy)
+            .await
+            .expect("second resolver answer must satisfy propagation");
+        bad_task.abort();
+        good_task.abort();
     }
 }

@@ -633,6 +633,38 @@ pub(crate) fn validate_dns_challenge(challenge: &DnsChallengeConfig) -> CompileR
             .to_string(),
         });
     }
+    const MAX_PROPAGATION_SECS: u64 = 31_536_000;
+    if let Some(secs) = challenge.propagation_delay_secs
+        && secs > MAX_PROPAGATION_SECS
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "`propagation_delay` ({secs}s) exceeds maximum {MAX_PROPAGATION_SECS}s"
+            ),
+        });
+    }
+    if let Some(secs) = challenge.propagation_timeout_secs
+        && secs > MAX_PROPAGATION_SECS
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "`propagation_timeout` ({secs}s) exceeds maximum {MAX_PROPAGATION_SECS}s"
+            ),
+        });
+    }
+    for resolver in &challenge.resolvers {
+        let valid = match resolver.parse::<std::net::SocketAddr>() {
+            Ok(addr) => addr.port() != 0,
+            Err(_) => resolver.parse::<std::net::IpAddr>().is_ok(),
+        };
+        if !valid {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "DNS-01 resolver `{resolver}` must be an IP address or IP:port endpoint with a nonzero port"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 

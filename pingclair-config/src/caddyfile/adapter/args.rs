@@ -81,6 +81,26 @@ pub(super) fn parse_required_duration(directive: &Directive) -> Result<u64, Adap
         .ok_or_else(|| AdapterError::InvalidArgument(directive.name.clone(), value.clone()))
 }
 
+/// ⏱️ Parses one mandatory, non-negative duration argument (allowing `0s` opt-out).
+pub(super) fn parse_non_negative_duration(directive: &Directive) -> Result<u64, AdapterError> {
+    let value = directive.args.first().ok_or_else(|| {
+        AdapterError::ArgumentCount(directive.name.clone(), 1, directive.args.len())
+    })?;
+    if directive.args.len() != 1 {
+        return Err(AdapterError::ArgumentCount(
+            directive.name.clone(),
+            1,
+            directive.args.len(),
+        ));
+    }
+    if matches!(value.trim(), "0" | "0ms" | "0s" | "0m" | "0h" | "0d") {
+        return Ok(0);
+    }
+    parse_duration_ms(value)
+        .filter(|millis| *millis <= 31_536_000_000)
+        .ok_or_else(|| AdapterError::InvalidArgument(directive.name.clone(), value.clone()))
+}
+
 /// 🔄 Parses one renewal-window ratio, which is a fraction and not a duration.
 ///
 /// A fraction of the certificate's lifetime rather than a fixed window: a fixed
