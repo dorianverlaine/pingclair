@@ -313,24 +313,79 @@ impl CompiledLogTemplate {
         let mut raw_parts = Vec::new();
         let bytes = normalized.as_bytes();
         let mut cursor = 0usize;
+        let mut literal_brace_depth = 0usize;
+        let mut escaped_open_braces = 0usize;
+        let mut in_json_string = false;
         let mut literal = String::new();
 
         while cursor < bytes.len() {
             match bytes[cursor] {
+                b'\\' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'\\' => {
+                    literal.push_str("\\\\");
+                    cursor += 2;
+                }
+                b'\\' if cursor + 1 < bytes.len() && matches!(bytes[cursor + 1], b'{' | b'}') => {
+                    literal.push(bytes[cursor + 1] as char);
+                    cursor += 2;
+                }
+                b'\\' if in_json_string && cursor + 1 < bytes.len() => {
+                    literal.push('\\');
+                    let ch = normalized[cursor + 1..]
+                        .chars()
+                        .next()
+                        .expect("valid utf-8 char");
+                    literal.push(ch);
+                    cursor += 1 + ch.len_utf8();
+                }
+                b'"' if literal_brace_depth > 0 => {
+                    in_json_string = !in_json_string;
+                    literal.push('"');
+                    cursor += 1;
+                }
                 b'{' => {
                     if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'{' {
                         literal.push('{');
+                        escaped_open_braces += 1;
                         cursor += 2;
                         continue;
                     }
-                    let Some(rel_end) = normalized[cursor + 1..].find('}') else {
+                    let rest = &normalized[cursor + 1..];
+                    // 🧩 Inside a literal JSON object value/key (outside strings),
+                    // `{` followed by optional whitespace and `"` starts a nested
+                    // JSON object rather than a placeholder.
+                    if !in_json_string && rest.trim_start().starts_with('"') {
+                        literal.push('{');
+                        literal_brace_depth += 1;
+                        cursor += 1;
+                        continue;
+                    }
+                    // 🧩 Inside a literal JSON string, a `{` whose text before
+                    // `}` contains whitespace or another `{` (or has no `}`) is
+                    // literal string text rather than a placeholder.
+                    let next_close = rest.find('}');
+                    let next_open = rest.find('{');
+                    if in_json_string {
+                        let is_literal_in_string = match next_close {
+                            None => true,
+                            Some(rel_end) => {
+                                next_open.is_some_and(|open| open < rel_end)
+                                    || rest[..rel_end]
+                                        .chars()
+                                        .any(|ch| ch.is_whitespace() || ch == '"')
+                            }
+                        };
+                        if is_literal_in_string {
+                            literal.push('{');
+                            cursor += 1;
+                            continue;
+                        }
+                    }
+                    let Some(rel_end) = next_close else {
                         return Err(
                             "log format transform template contains an unclosed `{`".to_string()
                         );
                     };
-                    let token_start = cursor + 1;
-                    let token_end = token_start + rel_end;
-                    let token = &normalized[token_start..token_end];
+                    let token = &rest[..rel_end];
                     if token.contains('{') {
                         return Err(format!(
                             "nested `{{` is not allowed inside placeholder `{{{token}}}`"
@@ -340,11 +395,30 @@ impl CompiledLogTemplate {
                         raw_parts.push(TemplatePart::Literal(std::mem::take(&mut literal)));
                     }
                     push_token_parts(token, &mut raw_parts)?;
-                    cursor = token_end + 1;
+                    cursor += 1 + rel_end + 1;
                 }
                 b'}' => {
-                    if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'}' {
+                    // 🧩 Inside a JSON string, a lone `}` is literal text and
+                    // does not close the enclosing JSON object.
+                    if in_json_string {
                         literal.push('}');
+                        cursor += 1;
+                        continue;
+                    }
+                    // 🧩 Close an open literal JSON object before checking `}}`
+                    // escapes so nested objects ending in `}}` close both levels.
+                    if literal_brace_depth > 0 {
+                        literal.push('}');
+                        literal_brace_depth -= 1;
+                        cursor += 1;
+                        continue;
+                    }
+                    if escaped_open_braces > 0
+                        && cursor + 1 < bytes.len()
+                        && bytes[cursor + 1] == b'}'
+                    {
+                        literal.push('}');
+                        escaped_open_braces -= 1;
                         cursor += 2;
                         continue;
                     }
@@ -361,6 +435,10 @@ impl CompiledLogTemplate {
                     cursor += ch.len_utf8();
                 }
             }
+        }
+
+        if literal_brace_depth > 0 {
+            return Err("log format transform template contains an unclosed `{`".to_string());
         }
 
         if !literal.is_empty() {
@@ -576,15 +654,21 @@ fn push_token_parts(token: &str, out: &mut Vec<TemplatePart>) -> Result<(), Stri
     }
 
     Err(format!(
-        "unknown log transform placeholder `{{{token}}}`; supported fields include common_log, combined_log, ts, request_id, client_ip, remote_port, method, host, path, uri, protocol, status, bytes, duration_ms, duration, ttfb_ms, route, upstream, user_agent, referer, error, tls_version, tls_cipher, request>headers><Name>[>[0]], resp_headers><Name>[>[0]], and extra.<key>"
+        "unknown log transform placeholder `{{{token}}}`; supported fields include common_log, combined_log, ts, request_id, client_ip, remote_port, method, host, path, uri, protocol, status, bytes, duration_ms, duration, ttfb_ms, route, upstream, user_agent, referer, error, tls_version, tls_cipher, request>headers><Name>[>[0]|>0], resp_headers><Name>[>[0]|>0], and extra.<key>"
     ))
 }
 
 fn parse_header_name(raw: &str, full_token: &str) -> Result<String, String> {
-    let trimmed = raw.strip_suffix(">[0]").unwrap_or(raw);
-    if trimmed.is_empty() || trimmed.contains('>') || trimmed.chars().any(char::is_whitespace) {
+    let trimmed = raw
+        .strip_suffix(">[0]")
+        .or_else(|| raw.strip_suffix(">0"))
+        .unwrap_or(raw);
+    if trimmed.is_empty()
+        || trimmed.contains('>')
+        || http::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err()
+    {
         return Err(format!(
-            "invalid header name `{raw}` in log transform placeholder `{{{full_token}}}`"
+            "invalid header name `{raw}` in log transform placeholder `{{{full_token}}}`; expected `<Name>`, `<Name>>0`, or `<Name>>[0]`"
         ));
     }
     Ok(trimmed.to_ascii_lowercase())
@@ -761,6 +845,90 @@ mod tests {
         ] {
             let err =
                 parse_log_filter_field(invalid).expect_err(&format!("{invalid:?} must be refused"));
+            assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_braces_and_zero_indexed_header_suffix_compile() {
+        let compiled = CompiledLogTemplate::compile(&LogTransformConfig {
+            template: r#"{"ts":"{ts}","nested":{"status":{status},"referer":"{request>headers>Referer>0}","cache":"{resp_headers>X-Cache>0}"}}"#.to_string(),
+            time_format: Some(LogTimeFormat::Rfc3339Nano),
+            time_local: false,
+        })
+        .expect("JSON template must compile");
+        assert!(
+            compiled
+                .parts()
+                .contains(&TemplatePart::Literal(r#"{"ts":""#.to_string()))
+        );
+        assert!(
+            compiled
+                .parts()
+                .contains(&TemplatePart::Field(TemplateField::RequestHeader(
+                    "referer".to_string()
+                )))
+        );
+        assert!(
+            compiled
+                .parts()
+                .contains(&TemplatePart::Field(TemplateField::ResponseHeader(
+                    "x-cache".to_string()
+                )))
+        );
+
+        let escaped = CompiledLogTemplate::compile(&LogTransformConfig {
+            template: r#"\{status\} {status}"#.to_string(),
+            time_format: None,
+            time_local: false,
+        })
+        .expect("escaped braces must compile");
+        assert_eq!(
+            escaped.parts(),
+            &[
+                TemplatePart::Literal("{status} ".to_string()),
+                TemplatePart::Field(TemplateField::Status),
+            ]
+        );
+
+        let backslash_and_string_braces = CompiledLogTemplate::compile(&LogTransformConfig {
+            template: r#"{"msg":"hello } { world","path":"\\{status}","auth":"{request>headers>Authorization>0}"}"#.to_string(),
+            time_format: None,
+            time_local: false,
+        })
+        .expect("escaped backslash and string braces must compile");
+        assert!(
+            backslash_and_string_braces
+                .parts()
+                .contains(&TemplatePart::Field(TemplateField::Status))
+        );
+        assert!(
+            backslash_and_string_braces
+                .parts()
+                .contains(&TemplatePart::Field(TemplateField::RequestHeader(
+                    "authorization".to_string()
+                )))
+        );
+
+        for invalid in [
+            r#"{"ts":"{ts}""#,
+            r#"{"ts":"{ts}"}}"#,
+            r#"{"a":1}}}"#,
+            r#"{request>headers>Referer>1}"#,
+            r#"{request>headers>Referer>0>0}"#,
+            r#"{request>headers>Bad@Header>0}"#,
+            r#"{"unknown":"{not_a_field}"}"#,
+            r#"{unknown field}"#,
+            r#"{foo:bar}"#,
+            r#"{"status":{status:invalid}}"#,
+            r#"{"empty":{}}"#,
+        ] {
+            let err = CompiledLogTemplate::compile(&LogTransformConfig {
+                template: invalid.to_string(),
+                time_format: None,
+                time_local: false,
+            })
+            .expect_err(&format!("{invalid:?} must be refused"));
             assert!(!err.is_empty());
         }
     }

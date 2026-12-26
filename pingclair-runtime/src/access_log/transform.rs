@@ -414,7 +414,7 @@ fn escape_transform_str(out: &mut String, value: &str) {
         };
         out.push_str(&value[start..index]);
         if replacement.is_empty() {
-            let _ = write!(out, "\\x{byte:02x}");
+            let _ = write!(out, "\\u{byte:04x}");
         } else {
             out.push_str(replacement);
         }
@@ -540,5 +540,36 @@ mod tests {
         logger.exclude_fields = vec!["request_headers".to_string()];
         let line_all = logger.format_transform(&e, logger.compiled_transform.as_ref().unwrap());
         assert_eq!(line_all, "- - -");
+    }
+
+    #[test]
+    fn json_transform_template_emits_valid_json_with_control_byte_escaping() {
+        let mut req = http::HeaderMap::new();
+        req.insert(
+            "referer",
+            "https://docs.example.com/?token=secret&q=a\"b"
+                .parse()
+                .unwrap(),
+        );
+        let mut e = log_tests::entry();
+        e.user_agent = "agent\n\r\t\"\\\x00\x08\x0c\x1f\x7fctrl";
+        e.request_headers = Some(LogHeaders::new(&req));
+
+        let logger = transform_logger(
+            r#"{"ts":"{ts}","nested":{"status":{status},"ua":"{user_agent}","referer":"{request>headers>Referer>0}"}}"#,
+            Some(LogTimeFormat::Rfc3339Nano),
+        );
+        let line = logger.format_transform(&e, logger.compiled_transform.as_ref().unwrap());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("rendered transform line must be valid JSON");
+        assert_eq!(parsed["nested"]["status"], 200);
+        assert_eq!(
+            parsed["nested"]["ua"],
+            "agent\n\r\t\"\\\x00\x08\x0c\x1f\x7fctrl"
+        );
+        assert_eq!(
+            parsed["nested"]["referer"],
+            "https://docs.example.com/?token=REDACTED&q=a\"b"
+        );
     }
 }
