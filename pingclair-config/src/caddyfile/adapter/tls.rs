@@ -2,7 +2,9 @@
 // Copyright 2026 Dorian Verlaine
 
 use super::AdapterError;
-use super::args::{parse_renewal_window_ratio, parse_required_duration};
+use super::args::{
+    parse_non_negative_duration, parse_renewal_window_ratio, parse_required_duration,
+};
 use crate::caddyfile::parser::ast::*;
 use crate::caddyfile::parser::caddy_ast::Directive;
 use pingclair_core::config::{ClientAuthConfig, ClientAuthMode, DnsProviderConfig, TrustPool};
@@ -419,13 +421,13 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
                     tls.dns_challenge
                         .get_or_insert_default()
                         .propagation_delay_secs =
-                        Some(parse_required_duration(sub)?.div_ceil(1000));
+                        Some(parse_non_negative_duration(sub)?.div_ceil(1000));
                 }
                 "propagation_timeout" => {
                     tls.dns_challenge
                         .get_or_insert_default()
                         .propagation_timeout_secs =
-                        Some(parse_required_duration(sub)?.div_ceil(1000));
+                        Some(parse_non_negative_duration(sub)?.div_ceil(1000));
                 }
                 "dns_challenge_override_domain" => {
                     tls.dns_challenge
@@ -847,6 +849,30 @@ mod dns_challenge_tests {
         assert_eq!(challenge.ttl_secs, Some(310));
         assert_eq!(challenge.propagation_delay_secs, Some(30));
         assert_eq!(challenge.propagation_timeout_secs, Some(600));
+    }
+
+    #[test]
+    fn propagation_delay_and_timeout_allow_zero_opt_out() {
+        let cfg = crate::compile(
+            r#"
+            example.com {
+                tls {
+                    dns cloudflare token-value
+                    propagation_delay 0s
+                    propagation_timeout 0s
+                }
+                respond "ok"
+            }
+            "#,
+        )
+        .expect("0s propagation opt-out must compile");
+        let challenge = cfg.servers[0]
+            .tls
+            .as_ref()
+            .and_then(|t| t.dns_challenge.as_ref())
+            .expect("dns challenge");
+        assert_eq!(challenge.propagation_delay_secs, Some(0));
+        assert_eq!(challenge.propagation_timeout_secs, Some(0));
     }
 
     /// 🏢 The zone and the request deadline are challenge settings, not

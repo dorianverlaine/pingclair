@@ -585,16 +585,12 @@ pub(super) fn prepare(
                 )
             })?;
 
-            let propagation = pingclair_tls::dns01::PropagationPolicy {
-                delay: std::time::Duration::from_secs(
-                    challenge.propagation_delay_secs.unwrap_or(0),
-                ),
-                timeout: std::time::Duration::from_secs(
-                    challenge.propagation_timeout_secs.unwrap_or(120),
-                ),
-                resolvers: challenge.resolvers.clone(),
-                ttl_secs: challenge.ttl_secs.unwrap_or(60),
-            };
+            let propagation = pingclair_tls::dns01::PropagationPolicy::from_options(
+                challenge.propagation_delay_secs,
+                challenge.propagation_timeout_secs,
+                &challenge.resolvers,
+                challenge.ttl_secs,
+            );
             let handler: Arc<dyn pingclair_tls::acme::ChallengeHandler> = Arc::new(
                 pingclair_tls::dns01::Dns01Handler::new(provider, propagation)
                     .with_override_domain(challenge.challenge_override_domain.clone()),
