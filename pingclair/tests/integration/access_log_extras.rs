@@ -71,3 +71,87 @@ async fn log_append_adds_fields_and_log_name_selects_one_destination() {
         "log_name must select the named logger instead of every destination"
     );
 }
+
+#[tokio::test]
+async fn format_filter_deletes_individual_headers_in_json_access_log() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let access = dir.path().join("access.log");
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            log {{
+                output file {}
+                format filter {{
+                    wrap json
+                    fields {{
+                        request>headers>Cf-Access-Jwt-Assertion delete
+                        request_headers>cf-access-authenticated-user-email delete
+                        response_headers>set-cookie delete
+                    }}
+                }}
+            }}
+
+            header Set-Cookie "session=resp-secret"
+            respond "ok"
+        }}
+        "#,
+        access.display()
+    );
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let response = no_proxy_client()
+        .get(server.url(0, "/healthz"))
+        .header("Cf-Access-Jwt-Assertion", "dummy-jwt")
+        .header("Cf-Access-Authenticated-User-Email", "test@example.com")
+        .header("X-Keep", "visible")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let recorded =
+        wait_for_captured_line(&access, "\"path\":\"/healthz\"", Duration::from_secs(10)).await;
+    let line = recorded
+        .lines()
+        .find(|line| line.contains("\"path\":\"/healthz\""))
+        .expect("healthz access log line present");
+    let value: serde_json::Value =
+        serde_json::from_str(line).expect("access log line is valid JSON");
+    let req_headers = value["request_headers"]
+        .as_object()
+        .expect("request_headers object present");
+    assert!(
+        !req_headers.contains_key("cf-access-jwt-assertion"),
+        "cf-access-jwt-assertion must be deleted: {value}"
+    );
+    assert!(
+        !req_headers.contains_key("cf-access-authenticated-user-email"),
+        "cf-access-authenticated-user-email must be deleted: {value}"
+    );
+    assert_eq!(
+        req_headers.get("x-keep").and_then(|v| v.as_str()),
+        Some("visible")
+    );
+    let resp_headers = value["response_headers"]
+        .as_object()
+        .expect("response_headers object present");
+    assert!(
+        !resp_headers.contains_key("set-cookie"),
+        "set-cookie must be deleted from response_headers: {value}"
+    );
+    assert!(
+        resp_headers.contains_key("content-type"),
+        "unrelated response header must remain: {value}"
+    );
+    assert!(!line.contains("dummy-jwt"));
+    assert!(!line.contains("test@example.com"));
+    assert!(!line.contains("resp-secret"));
+}

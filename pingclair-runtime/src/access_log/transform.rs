@@ -13,6 +13,25 @@ use pingclair_core::config::{CompiledLogTemplate, LogTimeFormat, TemplateField, 
 use std::fmt::Write as _;
 
 impl AccessLogger {
+    fn is_template_field_excluded(&self, field: &TemplateField) -> bool {
+        match field {
+            TemplateField::Extra(key) => self.is_extra_excluded(key),
+            TemplateField::UserAgent => {
+                !self.included("user_agent") || self.is_request_header_excluded("user-agent")
+            }
+            TemplateField::Referer => {
+                !self.included("referer") || self.is_request_header_excluded("referer")
+            }
+            TemplateField::RequestHeader(name) => {
+                !self.included("request_headers") || self.is_request_header_excluded(name)
+            }
+            TemplateField::ResponseHeader(name) => {
+                !self.included("response_headers") || self.is_response_header_excluded(name)
+            }
+            _ => field.filter_key().is_some_and(|key| !self.included(key)),
+        }
+    }
+
     /// 📝 Writes one HTTP access record using a precompiled `transform` template.
     pub(super) fn format_transform(
         &self,
@@ -24,9 +43,7 @@ impl AccessLogger {
             match part {
                 TemplatePart::Literal(text) => out.push_str(text),
                 TemplatePart::Field(field) => {
-                    if let Some(filter_key) = field.filter_key()
-                        && !self.included(filter_key)
-                    {
+                    if self.is_template_field_excluded(field) {
                         out.push('-');
                         continue;
                     }
@@ -48,9 +65,7 @@ impl AccessLogger {
             match part {
                 TemplatePart::Literal(text) => out.push_str(text),
                 TemplatePart::Field(field) => {
-                    if let Some(filter_key) = field.filter_key()
-                        && !self.included(filter_key)
-                    {
+                    if self.is_template_field_excluded(field) {
                         out.push('-');
                         continue;
                     }
@@ -496,5 +511,34 @@ mod tests {
             line,
             "1758600000125\tGET\t/search?api_key=REDACTED&q=hello\\n\\\"forged\t200\tREDACTED\tREDACTED\treq-42\tREDACTED\tHIT"
         );
+    }
+
+    #[test]
+    fn transform_filter_deletes_individual_headers_and_whole_groups() {
+        let mut req = http::HeaderMap::new();
+        req.insert("x-user-email", "alice@example.com".parse().unwrap());
+        req.insert("x-trace-id", "req-7".parse().unwrap());
+        let mut resp = http::HeaderMap::new();
+        resp.insert("x-cache", "MISS".parse().unwrap());
+
+        let mut e = log_tests::entry();
+        e.request_headers = Some(LogHeaders::new(&req));
+        e.response_headers = Some(LogHeaders::new(&resp));
+
+        let mut logger = transform_logger(
+            "{request>headers>X-User-Email} {request>headers>X-Trace-Id} {resp_headers>X-Cache}",
+            None,
+        );
+        logger.exclude_request_headers = vec!["x-user-email".to_string()];
+        logger.exclude_response_headers = vec!["x-cache".to_string()];
+
+        let line = logger.format_transform(&e, logger.compiled_transform.as_ref().unwrap());
+        assert_eq!(line, "- req-7 -");
+        assert!(!line.contains("alice@example.com"));
+        assert!(!line.contains("MISS"));
+
+        logger.exclude_fields = vec!["request_headers".to_string()];
+        let line_all = logger.format_transform(&e, logger.compiled_transform.as_ref().unwrap());
+        assert_eq!(line_all, "- - -");
     }
 }

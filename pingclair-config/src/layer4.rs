@@ -55,6 +55,23 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                     "layer4 log cannot record HTTP headers, negotiated TLS, or select hostnames",
                 ));
             }
+            for field in &log.exclude_fields {
+                if let Ok(target) = pingclair_core::config::parse_log_filter_field(field) {
+                    match target {
+                        pingclair_core::config::LogFilterTarget::RequestHeader(_)
+                        | pingclair_core::config::LogFilterTarget::ResponseHeader(_)
+                        | pingclair_core::config::LogFilterTarget::Extra(_)
+                        | pingclair_core::config::LogFilterTarget::Field(
+                            "tls_version" | "tls_cipher" | "request_headers" | "response_headers",
+                        ) => {
+                            return Err(invalid(format!(
+                                "layer4 log cannot exclude HTTP or TLS field `{field}`"
+                            )));
+                        }
+                        pingclair_core::config::LogFilterTarget::Field(_) => {}
+                    }
+                }
+            }
             if log
                 .level
                 .as_deref()

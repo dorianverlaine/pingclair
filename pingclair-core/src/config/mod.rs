@@ -41,8 +41,9 @@ pub use listener_tls::{
 };
 pub use loader::ConfigLoader;
 pub use observability::{
-    CompiledLogTemplate, DEFAULT_TRACE_BODY_BYTES, LogTimeFormat, LogTransformConfig,
-    MAX_TRACE_BODY_BYTES, TemplateField, TemplatePart, TraceConfig, TraceLevel,
+    CompiledLogTemplate, DEFAULT_TRACE_BODY_BYTES, LogFilterTarget, LogTimeFormat,
+    LogTransformConfig, MAX_TRACE_BODY_BYTES, TemplateField, TemplatePart, TraceConfig, TraceLevel,
+    parse_log_filter_field,
 };
 pub use pingclair_tls::jwt::JwtAlgorithm;
 pub use secret::SecretString;
