@@ -5,6 +5,7 @@
 //! and request Cache-Control is read across every field line.
 
 use super::*;
+use crate::cache_policy::request_cache_control_bypasses_cache;
 use pingora_cache::eviction::{CacheEntryKey, CacheEntryKeyRef};
 use pingora_cache::key::CacheKey;
 use std::time::{Duration as StdDuration, SystemTime};

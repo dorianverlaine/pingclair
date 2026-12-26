@@ -22,7 +22,6 @@ use pingora_proxy::{ProxyHttp, Session};
 
 // 🗄️ Response caching. Already linked through pingora-proxy; named directly so
 // the storage and metadata types are reachable.
-use pingora_cache::cache_control::CacheControl;
 use pingora_cache::key::{CacheKey, HashBinary};
 
 use crate::cache_budget::CACHE_EVICTION;
@@ -31,7 +30,7 @@ use pingora_cache::eviction::EvictionManager;
 use pingora_cache::eviction::simple_lru;
 use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
 use pingora_cache::predictor::Predictor;
-use pingora_cache::{CacheMeta, MemCache, NoCacheReason, RespCacheable, filters};
+use pingora_cache::{CacheMeta, MemCache, NoCacheReason, RespCacheable};
 
 use arc_swap::ArcSwap;
 use async_recursion::async_recursion;
@@ -42,10 +41,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::cache_policy::{
-    OriginFreshness, cache_defaults, heuristic_lifetime, origin_freshness,
-    uncacheable_response_reason,
-};
 use crate::encoding::{ResponseEncoder, negotiate};
 use crate::http_policy::{
     CorsDecision, ResponseContent, ResponseHeaderPolicy, evaluate_cors, generate_request_id,
@@ -864,6 +859,14 @@ impl ProxyState {
         self.proxy_lookup
             .get(&(proxy as *const ReverseProxyConfig as usize))
             .copied()
+    }
+
+    /// 🌊 Immediate-flush flag computed at load for cache admission before upstream selection.
+    pub(crate) fn is_route_streaming(&self, route_index: usize) -> bool {
+        self.route_streaming
+            .get(route_index)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// 🧭 The first proxy on a route, for phases that run before dispatch.
@@ -3080,25 +3083,7 @@ impl PingclairProxy {
     /// refused outright.
     fn request_may_be_served_from_cache(session: &Session) -> bool {
         let request = session.req_header();
-        if !matches!(request.method, http::Method::GET | http::Method::HEAD) {
-            return false;
-        }
-        if request.headers.contains_key("authorization") || request.headers.contains_key("cookie") {
-            return false;
-        }
-        // 🔌 A protocol upgrade is a `GET`, so the method check above lets it
-        // through. What follows is a live tunnel, not a document — there is
-        // nothing to store and a replayed handshake is not a connection.
-        //
-        // A `101` is already absent from the status defaults, so nothing would
-        // be stored anyway. This is stated rather than left implied: relying on
-        // a table entry's absence means the protection disappears the day
-        // somebody adds one, and nothing would say so.
-        if is_websocket_upgrade(&request.headers) {
-            return false;
-        }
-        // 🚫 A client asking to bypass the cache is asking the shared cache too.
-        !request_cache_control_bypasses_cache(&request.headers)
+        crate::cache_policy::request_may_be_served_from_cache(&request.method, &request.headers)
     }
 
     /// 🔎 Borrows the matched route's reverse-proxy configuration.
@@ -6676,23 +6661,6 @@ async fn purge_cached_entry(primary: Vec<u8>) -> bool {
     true
 }
 
-/// 🚫 Recognizes only cache-bypass directives, across every field line, without
-/// mistaking an extension name or a directive value for a request to bypass.
-fn request_cache_control_bypasses_cache(headers: &http::HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|directive| {
-            let name = directive
-                .split_once('=')
-                .map_or(directive, |(name, _)| name);
-            let name = name.trim();
-            name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache")
-        })
-}
-
 /// 🔮 Remembers which keys turned out to be uncacheable, so the next request
 /// for one skips the lock and the storage lookup and goes straight upstream.
 ///
@@ -6703,7 +6671,7 @@ fn request_cache_control_bypasses_cache(headers: &http::HeaderMap) -> bool {
 /// amount of memory and can only ever be wrong in the safe direction: a false
 /// "probably cacheable" just means doing the full check, which is what would
 /// have happened anyway.
-fn response_cache_predictor() -> &'static Predictor<32> {
+pub(crate) fn response_cache_predictor() -> &'static Predictor<32> {
     static PREDICTOR: OnceLock<&'static Predictor<32>> = OnceLock::new();
     PREDICTOR.get_or_init(|| Box::leak(Box::new(Predictor::new(8192, None))))
 }
@@ -6715,7 +6683,7 @@ fn response_cache_predictor() -> &'static Predictor<32> {
 /// timeout bounds how long a waiter blocks before giving up and going to the
 /// origin itself, so a slow origin degrades into today's behaviour rather than
 /// into a stall.
-fn response_cache_lock() -> &'static CacheKeyLockImpl {
+pub(crate) fn response_cache_lock() -> &'static CacheKeyLockImpl {
     static LOCK: OnceLock<&'static CacheKeyLockImpl> = OnceLock::new();
     // 📌 The extra deref is load-bearing: `get_or_init` hands back a
     // reference *to* the stored `&'static` pointer, and a `&&dyn Trait` will
@@ -6734,7 +6702,7 @@ fn response_cache_lock() -> &'static CacheKeyLockImpl {
 /// per cacheable request keeps the two from drifting, at the cost of the value
 /// being as fresh as the last request rather than the last second. For a
 /// ceiling you are watching for saturation, that is the right trade.
-fn record_cache_outcome(session: &Session, host: &str, route: &str) {
+pub(crate) fn record_cache_phase(phase: pingora_cache::CachePhase, host: &str, route: &str) {
     use pingora_cache::CachePhase;
 
     // 🍃 Off by default, so a cached site pays nothing here unless the
@@ -6748,7 +6716,7 @@ fn record_cache_outcome(session: &Session, host: &str, route: &str) {
     // cached?"). Phases that mean the request never reached a decision are not
     // counted at all rather than being folded into `miss`, which would make the
     // hit ratio quietly wrong.
-    let outcome = match session.cache.phase() {
+    let outcome = match phase {
         CachePhase::Hit => "hit",
         CachePhase::Miss | CachePhase::Expired => "miss",
         CachePhase::Stale | CachePhase::StaleUpdating => "stale",
@@ -6765,6 +6733,10 @@ fn record_cache_outcome(session: &Session, host: &str, route: &str) {
         metrics::CACHE_SIZE_BYTES.set(eviction.total_size() as i64);
         metrics::CACHE_EVICTED_BYTES_TOTAL.set(eviction.evicted_size() as i64);
     }
+}
+
+fn record_cache_outcome(session: &Session, host: &str, route: &str) {
+    record_cache_phase(session.cache.phase(), host, route);
 }
 
 /// Resolve Caddy-style `{placeholder}` variables in a header value string
@@ -7819,11 +7791,7 @@ impl ProxyHttp for PingclairProxy {
             );
         };
         let request = session.req_header();
-        let host = request
-            .headers
-            .get("host")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
+        let host = crate::http_policy::request_authority(request);
         let path_and_query = request
             .uri
             .path_and_query()
@@ -7848,95 +7816,16 @@ impl ProxyHttp for PingclairProxy {
         response: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> pingora_core::Result<RespCacheable> {
-        let corrected_response = ctx
-            .cache_revalidation_headers
-            .as_ref()
-            .map(|headers| headers.apply(response));
-        let response = corrected_response.as_ref().unwrap_or(response);
         let Some(ttl_secs) = ctx.cache_ttl_secs else {
             return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
                 "cache not enabled for this route",
             )));
         };
-
-        if let Some(reason) = uncacheable_response_reason(response) {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(reason)));
-        }
-
-        // 📜 Pingora applies storage restrictions and sanitizes private fields;
-        // RFC 9111 age accounting below supplies the time already spent upstream.
-        let cache_control = CacheControl::from_resp_headers(response);
-        if crate::cache_policy::strips_vary(cache_control.as_ref()) {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
-                "origin keeps Vary out of the stored copy",
-            )));
-        }
-        let decision = filters::resp_cacheable(
-            cache_control.as_ref(),
-            response.clone(),
-            // 🛡️ Requests carrying credentials never reach here: they are
-            // refused before the cache is enabled at all.
-            false,
-            cache_defaults(),
-        );
-
-        // ⏳ The route's `ttl` is a fallback, not an override — the same shape
-        // as nginx's `proxy_cache_valid`. An origin that states its own
-        // lifetime knows more about its content than the proxy config does,
-        // so it wins; the route only answers for responses that say nothing.
-        //
-        // 🔐 Age correction retains Pingora's sanitized stored headers. Raw
-        // clock fields must not restore fields stripped by private or no-cache.
-        let RespCacheable::Cacheable(meta) = decision else {
-            return Ok(decision);
-        };
-        let delay = ctx
-            .cache_request_started
-            .map_or(Duration::ZERO, |started| started.elapsed());
-        match origin_freshness(cache_control.as_ref(), response) {
-            OriginFreshness::Stated => {
-                let lifetime = Duration::from_secs(meta.fresh_sec());
-                return Ok(crate::cache_age::account(
-                    meta,
-                    response,
-                    cache_control.as_ref(),
-                    lifetime,
-                    delay,
-                ));
-            }
-            OriginFreshness::StaleOnArrival => {
-                // 🔁 One second in the past is how Pingora itself stores a
-                // response that must be revalidated before every reuse.
-                tracing::debug!(
-                    status = response.status.as_u16(),
-                    "🔁 origin sent conflicting Expires; stored stale, route ttl not applied"
-                );
-                return Ok(crate::cache_age::account(
-                    meta,
-                    response,
-                    cache_control.as_ref(),
-                    Duration::ZERO,
-                    delay,
-                ));
-            }
-            OriginFreshness::Silent => {}
-        }
-
-        // 🚫 Pingora only reaches here through `cache_defaults`, which lists the
-        // same statuses, so `None` means the two tables drifted apart. Refusing
-        // is the safe answer to that: nothing is stored for longer than meant.
-        let Some(fresh_for) = heuristic_lifetime(response.status, Duration::from_secs(ttl_secs))
-        else {
-            return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
-                "no lifetime for this status",
-            )));
-        };
-        Ok(crate::cache_age::account(
-            meta,
+        Ok(crate::cache_policy::decide_response_cacheability(
             response,
-            cache_control.as_ref(),
-            fresh_for,
-            delay,
+            ttl_secs,
+            ctx.cache_request_started,
+            ctx.cache_revalidation_headers.as_ref(),
         ))
     }
 
@@ -7953,11 +7842,7 @@ impl ProxyHttp for PingclairProxy {
         ctx: &mut Self::CTX,
         request: &RequestHeader,
     ) -> Option<HashBinary> {
-        let vary = crate::cache_vary::variance(meta.headers(), &request.headers);
-        match ctx.cache_upstream {
-            None => vary,
-            Some(upstream) => Some(crate::cache_key::with_variance(&upstream, vary)),
-        }
+        crate::cache_policy::compute_variance(meta, &request.headers, ctx.cache_upstream)
     }
 
     /// Request filter (Handle static files and early return)

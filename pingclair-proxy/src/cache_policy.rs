@@ -3,22 +3,177 @@
 
 //! 🗄️ What the response cache may store, and for how long.
 //!
-//! The H1/H2 proxy is a shared cache: one stored response is replayed to every
-//! later visitor. The rules here decide which upstream responses are safe to
-//! share and how long each stays fresh. They are pure functions of a response
-//! header, kept apart from the Pingora lifecycle in `server.rs` so the policy
-//! can be read, and tested, in one place. H3 has no response cache, so nothing
-//! here has a second transport to stay in parity with.
+//! Both the H1/H2 proxy (`server.rs`) and the HTTP/3 path (`h3_cache.rs`) share
+//! this response cache as a single store: one stored response is replayed to
+//! every later visitor across transports. The rules here decide which requests
+//! may consult the cache, which upstream responses are safe to share, how long
+//! each stays fresh, and which request fields participate in `Vary` variance.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use pingora_cache::cache_control::{CacheControl, InterpretCacheControl};
-use pingora_cache::filters::calculate_expires_header_time;
+use pingora_cache::filters::{self, calculate_expires_header_time};
+use pingora_cache::key::HashBinary;
 use pingora_cache::meta::CacheMetaDefaults;
+use pingora_cache::{CacheMeta, NoCacheReason, RespCacheable};
 use pingora_http::ResponseHeader;
 
 use crate::server::is_streaming_content_type;
+
+/// 🚫 Recognizes only cache-bypass directives, across every field line, without
+/// mistaking an extension name or a directive value for a request to bypass.
+pub(crate) fn request_cache_control_bypasses_cache(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|directive| {
+            let name = directive
+                .split_once('=')
+                .map_or(directive, |(name, _)| name);
+            let name = name.trim();
+            name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache")
+        })
+}
+
+/// 🔎 Reports whether a shared copy of this request's response is meaningful.
+///
+/// `Authorization` and `Cookie` both mean "this answer is for this caller",
+/// and a cache keyed only on the URL cannot tell two callers apart. Storing
+/// such a response is how a proxy serves one person's account page to the
+/// next visitor. RFC 9111 §3.5 allows caching authorized responses under
+/// narrow conditions; none of them are implemented yet, so both are
+/// refused outright.
+pub(crate) fn request_may_be_served_from_cache(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+) -> bool {
+    if !matches!(method, &http::Method::GET | &http::Method::HEAD) {
+        return false;
+    }
+    if headers.contains_key("authorization") || headers.contains_key("cookie") {
+        return false;
+    }
+    // 🔌 A protocol upgrade is a `GET`, so the method check above lets it
+    // through. What follows is a live tunnel, not a document — there is
+    // nothing to store and a replayed handshake is not a connection.
+    //
+    // A `101` is already absent from the status defaults, so nothing would
+    // be stored anyway. This is stated rather than left implied: relying on
+    // a table entry's absence means the protection disappears the day
+    // somebody adds one, and nothing would say so.
+    if crate::http_policy::is_websocket_upgrade(headers) {
+        return false;
+    }
+    // 🚫 A client asking to bypass the cache is asking the shared cache too.
+    !request_cache_control_bypasses_cache(headers)
+}
+
+/// 🗄️ Decides whether an upstream response may be stored, shared by H1/H2 and H3.
+///
+/// Two stages: a short list of refusals this proxy owns, then RFC 9111's
+/// freshness rules. Anything a shared copy could get wrong is refused
+/// before the standard logic runs, because the cost of a wrong answer here
+/// is not an error — it is the wrong bytes, served repeatedly, in silence.
+pub(crate) fn decide_response_cacheability(
+    response: &ResponseHeader,
+    ttl_secs: u64,
+    request_started: Option<Instant>,
+    revalidation_headers: Option<&crate::cache_age::RevalidationHeaders>,
+) -> RespCacheable {
+    let corrected_response = revalidation_headers.map(|headers| headers.apply(response));
+    let response = corrected_response.as_ref().unwrap_or(response);
+
+    if let Some(reason) = uncacheable_response_reason(response) {
+        return RespCacheable::Uncacheable(NoCacheReason::Custom(reason));
+    }
+
+    // 📜 Pingora applies storage restrictions and sanitizes private fields;
+    // RFC 9111 age accounting below supplies the time already spent upstream.
+    let cache_control = CacheControl::from_resp_headers(response);
+    if strips_vary(cache_control.as_ref()) {
+        return RespCacheable::Uncacheable(NoCacheReason::Custom(
+            "origin keeps Vary out of the stored copy",
+        ));
+    }
+    let decision = filters::resp_cacheable(
+        cache_control.as_ref(),
+        response.clone(),
+        // 🛡️ Requests carrying credentials never reach here: they are
+        // refused before the cache is enabled at all.
+        false,
+        cache_defaults(),
+    );
+
+    // ⏳ The route's `ttl` is a fallback, not an override — the same shape
+    // as nginx's `proxy_cache_valid`. An origin that states its own
+    // lifetime knows more about its content than the proxy config does,
+    // so it wins; the route only answers for responses that say nothing.
+    //
+    // 🔐 Age correction retains Pingora's sanitized stored headers. Raw
+    // clock fields must not restore fields stripped by private or no-cache.
+    let RespCacheable::Cacheable(meta) = decision else {
+        return decision;
+    };
+    let delay = request_started.map_or(Duration::ZERO, |started| started.elapsed());
+    match origin_freshness(cache_control.as_ref(), response) {
+        OriginFreshness::Stated => {
+            let lifetime = Duration::from_secs(meta.fresh_sec());
+            return crate::cache_age::account(
+                meta,
+                response,
+                cache_control.as_ref(),
+                lifetime,
+                delay,
+            );
+        }
+        OriginFreshness::StaleOnArrival => {
+            // 🔁 One second in the past is how Pingora itself stores a
+            // response that must be revalidated before every reuse.
+            tracing::debug!(
+                status = response.status.as_u16(),
+                "🔁 origin sent conflicting Expires; stored stale, route ttl not applied"
+            );
+            return crate::cache_age::account(
+                meta,
+                response,
+                cache_control.as_ref(),
+                Duration::ZERO,
+                delay,
+            );
+        }
+        OriginFreshness::Silent => {}
+    }
+
+    // 🚫 Pingora only reaches here through `cache_defaults`, which lists the
+    // same statuses, so `None` means the two tables drifted apart. Refusing
+    // is the safe answer to that: nothing is stored for longer than meant.
+    let Some(fresh_for) = heuristic_lifetime(response.status, Duration::from_secs(ttl_secs)) else {
+        return RespCacheable::Uncacheable(NoCacheReason::Custom("no lifetime for this status"));
+    };
+    crate::cache_age::account(meta, response, cache_control.as_ref(), fresh_for, delay)
+}
+
+/// 🎯 Builds the variance key from the request fields `Vary` names, and from
+/// the upstream a placeholder dial resolved to.
+///
+/// Without this a response that differs by request header is stored under a
+/// key that cannot tell the variants apart, and the first one stored is
+/// served to everyone. `Vary: *` is handled earlier by refusing to store at
+/// all, since it means "no two requests are interchangeable".
+pub(crate) fn compute_variance(
+    meta: &CacheMeta,
+    request_headers: &http::HeaderMap,
+    cache_upstream: Option<HashBinary>,
+) -> Option<HashBinary> {
+    let vary = crate::cache_vary::variance(meta.headers(), request_headers);
+    match cache_upstream {
+        None => vary,
+        Some(upstream) => Some(crate::cache_key::with_variance(&upstream, vary)),
+    }
+}
 
 /// 🩹 How long a not-found stays stored when the origin says nothing.
 ///
