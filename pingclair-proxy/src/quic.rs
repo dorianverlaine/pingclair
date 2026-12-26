@@ -282,7 +282,7 @@ impl CertTable {
         self.inner.rcu(|current| {
             let mut next = (**current).clone();
             next.certs
-                .insert(certificate_name(name).into_owned(), entry.clone());
+                .insert(certificate_name(name).into_owned(), Arc::clone(&entry));
             Arc::new(next)
         });
         Ok(())
@@ -343,14 +343,14 @@ impl CertTable {
         }
 
         if let Some(entry) = snap.certs.get(servername) {
-            return Some(entry.clone());
+            return Some(Arc::clone(entry));
         }
 
         for (pattern, entry) in &snap.certs {
             if let Some(suffix) = pattern.strip_prefix("*.")
                 && covers_suffix(servername, suffix)
             {
-                return Some(entry.clone());
+                return Some(Arc::clone(entry));
             }
         }
 
@@ -2027,7 +2027,7 @@ impl QuicServer {
             // 🔐 Certificates come from the in-memory table, never from disk;
             // see `IN_MEMORY_CERT_SENTINEL`.
             connection_hook: Some(Arc::new(CertTableSslHook::new(
-                self.certs.clone(),
+                Arc::clone(&self.certs),
                 self.proxy.listener_policy(),
             ))),
         };
@@ -2095,8 +2095,8 @@ impl QuicServer {
             let (resp_tx, resp_rx) = mpsc::channel::<RespEvent>(RESP_CHANNEL_CAPACITY);
             connection.start(H3App {
                 tls_identity: None,
-                proxy: self.proxy.clone(),
-                connector: self.connector.clone(),
+                proxy: Arc::clone(&self.proxy),
+                connector: Arc::clone(&self.connector),
                 h3_config: Arc::clone(&h3_config),
                 h3: None,
                 remote_addr,
@@ -2562,8 +2562,8 @@ impl H3App {
             },
         );
 
-        let proxy = self.proxy.clone();
-        let connector = self.connector.clone();
+        let proxy = Arc::clone(&self.proxy);
+        let connector = Arc::clone(&self.connector);
         let resp_tx = self.resp_tx.clone();
         let done_tx = resp_tx.clone();
         let notify = Arc::clone(&self.body_notify);
@@ -4381,7 +4381,7 @@ async fn handle_request(
     let mut request_vars = crate::http_policy::RequestVars::default();
     let result = run_until_request_cancelled(
         &mut cancel_rx,
-        handle_request_inner(
+        Box::pin(handle_request_inner(
             &proxy,
             &generation,
             &connector,
@@ -4399,7 +4399,7 @@ async fn handle_request(
             &mut matched_route,
             &mut response_policy,
             &mut request_vars,
-        ),
+        )),
     )
     .await;
     let body_drain_blocked = !body_rx.is_empty();
@@ -4896,7 +4896,7 @@ async fn handle_request_inner(
         *error_state = Some(state);
         return Err((404, "No Matching Route"));
     };
-    *error_state = Some(state.clone());
+    *error_state = Some(Arc::clone(&state));
     *matched_route = Some(route_index);
     let handler = &state
         .config

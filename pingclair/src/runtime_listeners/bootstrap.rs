@@ -41,14 +41,16 @@ impl BootstrapRuntime {
     ) -> Result<Vec<BootstrapListener>, ConfigApplyError> {
         let mut listeners = Vec::with_capacity(policies.len());
         for (address, prepared) in policies {
-            let policy = Arc::new(PublishedListenerPolicy::new(prepared.client_auth.clone()));
+            let policy = Arc::new(PublishedListenerPolicy::new(Arc::clone(
+                &prepared.client_auth,
+            )));
             let proxy = crate::run::sites::build_listener_proxy(
                 config,
                 address,
                 tls_manager,
                 &self.trusted_proxy_manager,
                 false,
-                policy.clone(),
+                Arc::clone(&policy),
             );
             for server in &prepared.servers {
                 proxy.add_server(server.clone());
@@ -67,7 +69,7 @@ impl BootstrapRuntime {
             options.keepalive_request_limit =
                 pingclair_proxy::keepalive_requests::resolve(&listener_limits);
             let app = ResourceGuardedProxy::new(
-                pingora_proxy::HttpProxy::new(proxy.clone(), self.configuration.clone()),
+                pingora_proxy::HttpProxy::new(proxy.clone(), Arc::clone(&self.configuration)),
                 listener_limits,
                 options,
             );

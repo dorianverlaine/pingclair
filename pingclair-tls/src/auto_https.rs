@@ -817,7 +817,7 @@ mod tests {
         let release = Arc::new(Notify::new());
         let issuer = Arc::new(GatedIssuer {
             entered: entered_tx,
-            release: release.clone(),
+            release: Arc::clone(&release),
             calls: AtomicUsize::new(0),
             failures_before_success: AtomicUsize::new(0),
         });
@@ -828,7 +828,7 @@ mod tests {
                 ..Default::default()
             },
             store,
-            issuer.clone() as Arc<dyn CertificateIssuer>,
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
         ));
         Harness {
             auto,
@@ -951,7 +951,7 @@ mod tests {
         let mut harness = harness(true);
 
         let first = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
         // ⏳ Deterministic: the issuer itself says when it has been entered.
@@ -961,7 +961,7 @@ mod tests {
         );
 
         let second = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
 
@@ -1010,7 +1010,7 @@ mod tests {
             .store(1, Ordering::SeqCst);
 
         let first = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
         assert_eq!(
@@ -1019,7 +1019,7 @@ mod tests {
         );
 
         let second = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1066,7 +1066,7 @@ mod tests {
         let mut harness = harness(true);
 
         let abandoned = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
         assert_eq!(
@@ -1079,7 +1079,7 @@ mod tests {
         assert!(abandoned.await.unwrap_err().is_cancelled());
 
         let retry = tokio::spawn({
-            let auto = harness.auto.clone();
+            let auto = Arc::clone(&harness.auto);
             async move { auto.get_certificate("example.com", &solver()).await }
         });
         assert_eq!(
@@ -1108,7 +1108,7 @@ mod tests {
 
         let attempts: Vec<_> = (0..MAX_CONCURRENT_ISSUANCES * 2)
             .map(|index| {
-                let auto = harness.auto.clone();
+                let auto = Arc::clone(&harness.auto);
                 tokio::spawn(async move {
                     auto.get_certificate(&format!("site{index}.example"), &solver())
                         .await

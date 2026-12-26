@@ -65,7 +65,7 @@ async fn h3_graceful_stop_sends_goaway_and_finishes_the_running_request() {
         quiche::connect(Some("h3.pingclair.test"), &scid, local, server, &mut config).unwrap();
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut sent_at: Option<tokio::time::Instant> = None;
     let mut stop_begun = false;

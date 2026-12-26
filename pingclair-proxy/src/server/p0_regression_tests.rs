@@ -78,23 +78,26 @@ fn original_uri_variables_are_precomputed_from_configuration() {
 fn hot_reload_retains_only_compatible_route_protection_state() {
     let proxy = PingclairProxy::new();
     proxy.add_server(protected_server(2));
-    let before = proxy.get_state("reload.example").unwrap().route_protections[0]
-        .as_ref()
-        .unwrap()
-        .clone();
+    let before = std::sync::Arc::clone(
+        proxy.get_state("reload.example").unwrap().route_protections[0]
+            .as_ref()
+            .unwrap(),
+    );
 
     proxy.update_config(vec![protected_server(2)]);
-    let retained = proxy.get_state("reload.example").unwrap().route_protections[0]
-        .as_ref()
-        .unwrap()
-        .clone();
+    let retained = std::sync::Arc::clone(
+        proxy.get_state("reload.example").unwrap().route_protections[0]
+            .as_ref()
+            .unwrap(),
+    );
     assert!(Arc::ptr_eq(&before, &retained));
 
     proxy.update_config(vec![protected_server(3)]);
-    let replaced = proxy.get_state("reload.example").unwrap().route_protections[0]
-        .as_ref()
-        .unwrap()
-        .clone();
+    let replaced = std::sync::Arc::clone(
+        proxy.get_state("reload.example").unwrap().route_protections[0]
+            .as_ref()
+            .unwrap(),
+    );
     assert!(!Arc::ptr_eq(&retained, &replaced));
 }
 
@@ -261,7 +264,7 @@ fn a_response_file_server_is_built_once_per_configuration() {
     // would be serving from the wrong root.
     let elsewhere = crate::http_policy::ResponseFileServer {
         root: "/srv/other".to_string(),
-        ..wanted.clone()
+        ..wanted
     };
     assert!(!Arc::ptr_eq(
         &first,
@@ -336,7 +339,7 @@ fn request_ids_are_unique_under_concurrent_generation() {
 
     let handles: Vec<_> = (0..thread_count)
         .map(|_| {
-            let barrier = barrier.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
                 (0..per_thread)
@@ -582,8 +585,8 @@ fn concurrent_add_server_calls_never_lose_entries() {
 
     let handles: Vec<_> = (0..thread_count)
         .map(|i| {
-            let proxy = proxy.clone();
-            let barrier = barrier.clone();
+            let proxy = std::sync::Arc::clone(&proxy);
+            let barrier = std::sync::Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
                 proxy.add_server(minimal_server_config(&format!("host-{i}.example.com")));
@@ -616,8 +619,8 @@ fn concurrent_reads_never_observe_a_torn_or_panicking_state_during_reload() {
     let reload_count = 200;
 
     let writer = {
-        let proxy = proxy.clone();
-        let stop = stop.clone();
+        let proxy = std::sync::Arc::clone(&proxy);
+        let stop = std::sync::Arc::clone(&stop);
         std::thread::spawn(move || {
             for i in 0..reload_count {
                 proxy.update_config(vec![
@@ -631,8 +634,8 @@ fn concurrent_reads_never_observe_a_torn_or_panicking_state_during_reload() {
 
     let readers: Vec<_> = (0..8)
         .map(|_| {
-            let proxy = proxy.clone();
-            let stop = stop.clone();
+            let proxy = std::sync::Arc::clone(&proxy);
+            let stop = std::sync::Arc::clone(&stop);
             std::thread::spawn(move || {
                 let mut observed_none_for_stable = false;
                 while stop.load(Ordering::Relaxed) == 0 {

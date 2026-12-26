@@ -128,7 +128,7 @@ impl BodyCache {
             lru: VecDeque::new(),
             bytes: 0,
             budget,
-            entry_budget: ENTRIES.get_or_init(|| Budget::new(16_384)).clone(),
+            entry_budget: Arc::clone(ENTRIES.get_or_init(|| Budget::new(16_384))),
         }
     }
 
@@ -222,8 +222,13 @@ impl FileServer {
             mtime_ns,
             size,
         };
-        if let Some(meta) = self.meta_cache.read().unwrap().get(&key) {
-            return Ok(meta.clone());
+        if let Some(meta) = self
+            .meta_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(meta));
         }
 
         let mut meta = Self::build_meta(
@@ -233,17 +238,25 @@ impl FileServer {
             &self.config.etag_file_extensions,
             self.config.encode.gzip_level,
         );
-        let _guard = self.meta_write.lock().unwrap();
+        let _guard = self.meta_write.lock().unwrap_or_else(|e| e.into_inner());
         // Whoever published first wins; the double-check avoids rebuilding
         // the map after a concurrent miss already inserted the entry.
-        if let Some(meta) = self.meta_cache.read().unwrap().get(&key) {
-            return Ok(meta.clone());
+        if let Some(meta) = self
+            .meta_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(Arc::clone(meta));
         }
         let mut reservation = self.meta_budget.reserve(1);
         if reservation.is_none() {
             // 🧮 Drop this route's old snapshot before retrying. Active readers
             // retain their slots, so a full budget may deliberately skip admission.
-            self.meta_cache.write().unwrap().clear();
+            self.meta_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             reservation = self.meta_budget.reserve(1);
         }
         let Some(reservation) = reservation else {
@@ -251,7 +264,10 @@ impl FileServer {
         };
         meta.reservation = Some(reservation);
         let meta = Arc::new(meta);
-        self.meta_cache.write().unwrap().insert(key, meta.clone());
+        self.meta_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&meta));
         Ok(meta)
     }
 
@@ -415,7 +431,7 @@ impl FileServer {
         key: &FileKey,
         lock: &Arc<tokio::sync::Mutex<()>>,
     ) {
-        let mut map = map.lock().unwrap();
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
         if map.get(key).is_some_and(|l| Arc::ptr_eq(l, lock)) {
             map.remove(key);
         }

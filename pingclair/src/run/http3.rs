@@ -95,10 +95,10 @@ pub(super) fn start(
         // asynchronous startup read could otherwise overwrite the first new
         // manual generation after `/load` had already reported success.
         tls_runtime.block_on(refresh_h3_cert_table(&cert_table, tls_manager, &h3_domains));
-        let table_for_task = cert_table.clone();
-        let tls_for_task = tls_manager.clone();
-        let proxies_for_task = port_proxies.clone();
-        let periodic_domains_for_task = h3_periodic_domains.clone();
+        let table_for_task = cert_table;
+        let tls_for_task = Arc::clone(tls_manager);
+        let proxies_for_task = Arc::clone(port_proxies);
+        let periodic_domains_for_task = h3_periodic_domains;
         let blocked_for_task = blocked_networks.to_vec();
         bg_handle.spawn(async move {
             for (addr_str, socket_addr, socket) in https_ports {
@@ -115,7 +115,7 @@ pub(super) fn start(
                 let server = pingclair_proxy::quic::QuicServer::new(
                     socket_addr,
                     proxy,
-                    table_for_task.clone(),
+                    Arc::clone(&table_for_task),
                     h3_pool_size,
                     worker_threads,
                     blocked_for_task.clone(),

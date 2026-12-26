@@ -579,7 +579,7 @@ mod tests {
             .expect("bind loopback UDP socket");
         let addr = socket.local_addr().expect("local addr");
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_task = hits.clone();
+        let hits_task = Arc::clone(&hits);
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             loop {

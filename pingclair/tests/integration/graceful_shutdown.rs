@@ -54,7 +54,7 @@ async fn spawn_slow_big_origin(delay: Duration, bytes: usize) -> (SocketAddr, Ar
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let received = Arc::new(AtomicUsize::new(0));
-    let counter = received.clone();
+    let counter = Arc::clone(&received);
     tokio::spawn(async move {
         let body = vec![b'x'; bytes];
         let head =
@@ -65,7 +65,7 @@ async fn spawn_slow_big_origin(delay: Duration, bytes: usize) -> (SocketAddr, Ar
             };
             let body = body.clone();
             let head = head.clone();
-            let received = counter.clone();
+            let received = Arc::clone(&counter);
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request).await;

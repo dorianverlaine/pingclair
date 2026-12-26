@@ -118,7 +118,7 @@ async fn dribble_headers(server: SocketAddr, decoy: bool, window: std::ops::Rang
         quiche::connect(Some("h3.pingclair.test"), &scid, local, server, &mut config).unwrap();
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let give_up_at = tokio::time::Instant::now() + Duration::from_secs(if decoy { 14 } else { 10 });
     let mut decoy = decoy.then(|| Dribble::on(8));
     let mut target = Dribble::on(0);

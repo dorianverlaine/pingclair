@@ -530,7 +530,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingWriter {
     fn make_writer(&'a self) -> Self::Writer {
         QueueWriter {
             tx: self.tx.clone(),
-            dropped: self.dropped.clone(),
+            dropped: Arc::clone(&self.dropped),
             buf: Vec::new(),
         }
     }

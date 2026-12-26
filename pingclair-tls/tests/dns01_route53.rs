@@ -488,7 +488,7 @@ async fn route53_preserves_concurrent_apex_wildcard_and_foreign_txt_records() {
     );
 
     let handler = Dns01Handler::new(
-        provider.clone(),
+        Arc::clone(&provider) as Arc<dyn DnsProvider>,
         PropagationPolicy {
             delay: Duration::ZERO,
             timeout: Duration::from_secs(5),

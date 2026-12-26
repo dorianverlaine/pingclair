@@ -85,7 +85,7 @@ async fn zero_ttl_has_no_implicit_freshness_but_explicit_valid_can_override_it()
 async fn excessive_cnames_addresses_and_empty_answers_revoke_the_whole_live_pool() {
     timeout(Duration::from_secs(45), async {
         let mode = Arc::new(AtomicU8::new(0));
-        let control = mode.clone();
+        let control = std::sync::Arc::clone(&mode);
         let dns = dns::Dns::new(move |query| {
             let mut reply = dns::response(query);
             let mut name = query.queries[0].name().clone();
@@ -160,7 +160,7 @@ async fn excessive_cnames_addresses_and_empty_answers_revoke_the_whole_live_pool
 async fn dns_timeout_and_shutdown_release_tcp_workers_while_existing_tunnels_survive() {
     timeout(Duration::from_secs(40), async {
         let mode = Arc::new(AtomicU8::new(0));
-        let control = mode.clone();
+        let control = std::sync::Arc::clone(&mode);
         let (dns, tcp) = dns::Dns::with_tcp(move |query| {
             let mut reply = dns::response(query);
             if control.load(Ordering::Acquire) == 1 {

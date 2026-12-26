@@ -784,7 +784,7 @@ pub(crate) fn render_template(source: &str, root: &str) -> Result<String, String
         let format = go_layout_to_chrono(&layout);
         Ok(chrono::Local::now().format(&format).to_string())
     });
-    let include_root = root_owned.clone();
+    let include_root = root_owned;
     env.add_function("include", move |path: String| {
         let root_path = std::path::Path::new(&include_root);
         let target =

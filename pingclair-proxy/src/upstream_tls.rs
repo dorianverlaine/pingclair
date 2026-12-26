@@ -274,10 +274,10 @@ impl UpstreamTls {
             peer.sni = name.clone();
         }
         if let Some(ca) = &self.ca {
-            peer.options.ca = Some(ca.clone());
+            peer.options.ca = Some(Arc::clone(ca));
         }
         if let Some(client_cert_key) = &self.client_cert_key {
-            peer.client_cert_key = Some(client_cert_key.clone());
+            peer.client_cert_key = Some(Arc::clone(client_cert_key));
         }
         peer.options.verify_cert = self.verify;
         peer.options.verify_hostname = self.verify;

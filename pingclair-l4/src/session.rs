@@ -249,7 +249,7 @@ impl PreparedListener {
         peer: SocketAddr,
         local: Option<SocketAddr>,
     ) -> io::Result<()> {
-        let policy = self.policy.clone();
+        let policy = Arc::clone(&self.policy);
         let mut observation = Observation::new(&policy.metrics, policy.logger.is_some());
         observation.log = policy
             .logger

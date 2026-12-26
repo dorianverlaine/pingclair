@@ -233,9 +233,9 @@ impl crate::acme::ChallengeHandler for PersistentChallengeHandler {
 impl Clone for PersistentChallengeHandler {
     fn clone(&self) -> Self {
         Self {
-            tokens: self.tokens.clone(),
+            tokens: Arc::clone(&self.tokens),
             storage_path: self.storage_path.clone(),
-            persist_lock: self.persist_lock.clone(),
+            persist_lock: Arc::clone(&self.persist_lock),
         }
     }
 }

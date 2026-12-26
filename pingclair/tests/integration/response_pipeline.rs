@@ -23,15 +23,15 @@ pub(super) async fn spawn_scripted_origin(response: Vec<u8>) -> (SocketAddr, Arc
         .unwrap();
     let address = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
+    let counter = Arc::clone(&hits);
     let response = Arc::new(response);
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let counter = counter.clone();
-            let response = response.clone();
+            let counter = Arc::clone(&counter);
+            let response = Arc::clone(&response);
             tokio::spawn(async move {
                 read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(5)).await;
                 counter.fetch_add(1, Ordering::SeqCst);

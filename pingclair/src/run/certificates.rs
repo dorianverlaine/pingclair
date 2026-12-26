@@ -598,7 +598,7 @@ pub(super) fn prepare(
             for name in names {
                 policy = policy.with_override(
                     name,
-                    pingclair_tls::acme::ChallengeSolver::dns01(handler.clone()),
+                    pingclair_tls::acme::ChallengeSolver::dns01(Arc::clone(&handler)),
                 );
                 tracing::info!(
                     "📡 {} will be proved with DNS-01 through `{}`",

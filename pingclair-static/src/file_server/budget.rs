@@ -97,7 +97,7 @@ impl Budget {
             })
             .ok()?;
         Some(Reservation {
-            budget: self.clone(),
+            budget: Arc::clone(self),
             amount,
         })
     }

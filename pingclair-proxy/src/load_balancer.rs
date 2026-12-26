@@ -345,7 +345,7 @@ impl LeastConnTracker {
             .min_by_key(|(_, (_, ctr))| ctr.load(Ordering::Relaxed))?;
 
         let upstream = self.upstreams.get(min_idx)?.clone();
-        let counter = self.counters[min_idx].1.clone();
+        let counter = Arc::clone(&self.counters[min_idx].1);
         // Increment before returning — decremented by the caller via release()
         counter.fetch_add(1, Ordering::Relaxed);
         Some((upstream, counter))
@@ -636,7 +636,7 @@ impl LoadBalancer {
             Arc::new(Self::from_tracked(
                 resolve_entries(backup, resolver.as_ref()),
                 strategy,
-                resolver.clone(),
+                Arc::clone(&resolver) as Arc<dyn Resolve>,
                 None,
             ))
         });
@@ -657,7 +657,7 @@ impl LoadBalancer {
             Arc::new(Self::from_tracked(
                 resolve_entries(backup, resolver.as_ref()),
                 strategy,
-                resolver.clone(),
+                Arc::clone(&resolver) as Arc<dyn Resolve>,
                 None,
             ))
         });
@@ -1489,7 +1489,7 @@ fn build_pool(
         let checker = HealthChecker::new(
             settings.config.clone(),
             settings.peer_template.clone(),
-            recovery.clone(),
+            Arc::clone(recovery),
         )
         .expect("validated active health-check configuration must build");
         native.set_health_check(Box::new(checker));
@@ -1503,7 +1503,7 @@ fn build_pool(
         Strategy::LeastConn | Strategy::First => Pool {
             native_rr: None,
             native_ketama: None,
-            ordered_backends: Some(LeastConnTracker::new(backends, health.clone())),
+            ordered_backends: Some(LeastConnTracker::new(backends, Arc::clone(&health))),
             active_health,
             recovery_slots,
             slow_start,
@@ -1695,7 +1695,7 @@ mod tests {
                 grace_period,
             });
             let source = Self {
-                shared: shared.clone(),
+                shared: Arc::clone(&shared),
             };
             (shared, source)
         }
@@ -1886,7 +1886,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         resolver.set("app", "172.20.0.9:8080");
@@ -2184,7 +2184,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
         assert_eq!(selected(&lb), "172.20.0.3:8080");
 
@@ -2204,7 +2204,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
         let peer = pingora_core::upstreams::peer::HttpPeer::new(
             "172.20.0.3:8080",
@@ -2255,7 +2255,7 @@ mod tests {
             vec![entry("https://app.internal:8443")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         resolver.set("app.internal", "172.20.0.9:8443");
@@ -2278,7 +2278,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         resolver.fail("app");
@@ -2306,7 +2306,7 @@ mod tests {
             vec![entry("http://app-a:8080"), entry("http://app-b:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         resolver.fail("app-a");
@@ -2328,7 +2328,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
         // Boot happened before the app container existed.
         assert!(lb.select(None).is_none());
@@ -2349,7 +2349,7 @@ mod tests {
             vec![entry("http://app-a:8080"), entry("http://app-b:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         // app-a is refusing connections, so it is out of rotation.
@@ -2374,7 +2374,7 @@ mod tests {
             vec![entry("http://127.0.0.1:8001")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         assert!(!lb.needs_dns_refresh());
@@ -2390,7 +2390,7 @@ mod tests {
             vec![entry("http://app:8080")],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            resolver,
         );
 
         let before = Arc::as_ptr(&lb.pool.load_full());
@@ -2409,7 +2409,7 @@ mod tests {
             vec![entry("http://primary:8080")],
             vec![entry("http://standby:8080")],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
         assert!(lb.needs_dns_refresh());
 
@@ -2434,7 +2434,7 @@ mod tests {
             ],
             vec![],
             Strategy::RoundRobin,
-            resolver.clone(),
+            Arc::clone(&resolver) as Arc<dyn Resolve>,
         );
 
         resolver.set("heavy", "172.20.0.9:8080");

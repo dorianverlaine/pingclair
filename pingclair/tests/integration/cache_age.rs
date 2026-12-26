@@ -66,13 +66,13 @@ async fn test_upstream_response_delay_consumes_freshness() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
+    let counter = Arc::clone(&hits);
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let counter = counter.clone();
+            let counter = Arc::clone(&counter);
             tokio::spawn(async move {
                 super::read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(5)).await;
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -103,13 +103,13 @@ async fn test_revalidated_response_keeps_its_new_upstream_age() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
+        let counter = Arc::clone(&hits);
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let counter = counter.clone();
+                let counter = Arc::clone(&counter);
                 tokio::spawn(async move {
                     super::read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(5))
                         .await;

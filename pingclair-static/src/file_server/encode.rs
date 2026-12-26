@@ -128,7 +128,11 @@ impl FileServer {
             _ => None,
         };
         if let Some(key) = &content_key
-            && let Some(cached) = self.content_cache.lock().unwrap().get(key)
+            && let Some(cached) = self
+                .content_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
         {
             return Ok((cached, None));
         }
@@ -158,7 +162,7 @@ impl FileServer {
                     };
                     self.compress_cache
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(key, compressed.clone());
                 }
                 Ok((compressed, Some(enc.to_string())))
@@ -167,7 +171,7 @@ impl FileServer {
                 if let Some(key) = content_key {
                     self.content_cache
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .insert(key, content.clone());
                 }
                 Ok((content, None))

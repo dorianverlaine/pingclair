@@ -164,7 +164,7 @@ pub async fn run_ingress(
         // 🧱 The permit is held for the whole tunnel, matching how the Pingora
         // app holds its own for the lifetime of a downstream connection.
         let permit = match &admission {
-            Some(admission) => match admission.clone().try_acquire_owned() {
+            Some(admission) => match Arc::clone(admission).try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
                     tracing::warn!(
@@ -178,7 +178,7 @@ pub async fn run_ingress(
             None => None,
         };
 
-        let registry = registry.clone();
+        let registry = Arc::clone(&registry);
         let blocked_clients = blocked_clients.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -547,7 +547,7 @@ mod tests {
             let internal_addr = internal_listener.local_addr().unwrap();
             let registry = Arc::new(ProxyProtocolRegistry::default());
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let origin_registry = registry.clone();
+            let origin_registry = Arc::clone(&registry);
             let origin = tokio::spawn(async move {
                 let (mut stream, internal_peer) = internal_listener.accept().await.unwrap();
                 let mut buf = [0u8; 3];

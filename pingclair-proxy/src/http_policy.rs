@@ -1256,7 +1256,9 @@ static PROXY_REPLACEMENT_REGEXES: LazyLock<Mutex<HashMap<String, std::sync::Arc<
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn compiled_proxy_regex(pattern: &str) -> Result<std::sync::Arc<Regex>, regex::Error> {
-    let mut cache = PROXY_REPLACEMENT_REGEXES.lock().unwrap();
+    let mut cache = PROXY_REPLACEMENT_REGEXES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(compiled) = cache.get(pattern) {
         return Ok(std::sync::Arc::clone(compiled));
     }

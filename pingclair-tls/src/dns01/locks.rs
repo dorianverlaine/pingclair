@@ -84,9 +84,9 @@ mod tests {
 
         let mut tasks = Vec::new();
         for _ in 0..4 {
-            let locks = locks.clone();
-            let running = running.clone();
-            let peak = peak.clone();
+            let locks = Arc::clone(&locks);
+            let running = Arc::clone(&running);
+            let peak = Arc::clone(&peak);
             tasks.push(tokio::spawn(async move {
                 let _guard = locks
                     .acquire(("_acme-challenge.example.com".into(), "same".into()))

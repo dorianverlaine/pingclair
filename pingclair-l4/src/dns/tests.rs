@@ -398,7 +398,7 @@ async fn removed_pools_cancel_immediately_and_retired_transports_hold_the_global
         }
         runtime.publish(draft);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let running = runtime.clone();
+        let running = std::sync::Arc::clone(&runtime);
         let coordinator = tokio::spawn(async move {
             running
                 .run(async {

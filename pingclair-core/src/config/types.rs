@@ -4852,7 +4852,7 @@ mod tests {
             },
             Matcher::Query {
                 name: "q".into(),
-                condition: condition.clone(),
+                condition,
             },
             Matcher::Host(vec!["example.com".into()]),
             Matcher::RemoteIp(IpRanges::parse(["10.0.0.1"]).unwrap()),

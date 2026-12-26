@@ -19,7 +19,7 @@ async fn concurrent_connections_distribute_initial_attempts() {
     let pool = std::sync::Arc::new(Upstream::from_addresses(addresses(3)).unwrap());
     let mut tasks = Vec::new();
     for _ in 0..30 {
-        let pool = pool.clone();
+        let pool = std::sync::Arc::clone(&pool);
         tasks.push(tokio::spawn(async move {
             pool.connect_with(Duration::from_secs(5), |address| async move { Ok(address) })
                 .await

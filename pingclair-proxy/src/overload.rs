@@ -97,13 +97,13 @@ impl RouteProtection {
         let live = live();
         self.backends.rcu(|current| {
             if current.keys().all(|address| live.contains(address)) {
-                return current.clone();
+                return Arc::clone(current);
             }
             Arc::new(
                 current
                     .iter()
                     .filter(|(address, _)| live.contains(*address))
-                    .map(|(address, protection)| (*address, protection.clone()))
+                    .map(|(address, protection)| (*address, Arc::clone(protection)))
                     .collect::<HashMap<_, _>>(),
             )
         });
@@ -137,7 +137,7 @@ impl RouteProtection {
         let Some(slots) = self.route_slots.as_ref() else {
             return Ok(RouteAdmission::unlimited());
         };
-        match slots.clone().try_acquire_owned() {
+        match Arc::clone(slots).try_acquire_owned() {
             Ok(permit) => return Ok(RouteAdmission::new(permit, &self.host, &self.route)),
             Err(TryAcquireError::Closed) => return Err(AdmissionError::QueueFull),
             Err(TryAcquireError::NoPermits) => {}
@@ -154,7 +154,7 @@ impl RouteProtection {
             })?;
         debug_assert!(pending < self.overload.max_pending);
         let pending_guard = PendingGuard::new(&self.pending, &self.host, &self.route);
-        let wait = slots.clone().acquire_owned();
+        let wait = Arc::clone(slots).acquire_owned();
         let result = tokio::time::timeout(
             Duration::from_millis(self.overload.pending_timeout_ms),
             wait,
@@ -194,7 +194,7 @@ impl RouteProtection {
     /// 🧩 Returns the stable backend state, adding only newly resolved addresses.
     fn backend(&self, address: SocketAddr) -> Arc<BackendProtection> {
         if let Some(existing) = self.backends.load().get(&address) {
-            return existing.clone();
+            return Arc::clone(existing);
         }
         let created = Arc::new(BackendProtection::new(
             self.overload.upstream_max_connections,
@@ -205,10 +205,10 @@ impl RouteProtection {
         ));
         self.backends.rcu(|current| {
             if current.contains_key(&address) {
-                return current.clone();
+                return Arc::clone(current);
             }
             let mut next = (**current).clone();
-            next.insert(address, created.clone());
+            next.insert(address, Arc::clone(&created));
             Arc::new(next)
         });
         self.backends
@@ -336,8 +336,7 @@ impl BackendProtection {
             .transpose()?;
         let permit = match &self.slots {
             Some(slots) => Some(
-                slots
-                    .clone()
+                Arc::clone(slots)
                     .try_acquire_owned()
                     .map_err(|_| AdmissionError::UpstreamCapacity)?,
             ),
@@ -469,7 +468,7 @@ impl CircuitBreaker {
         };
         drop(inner);
         Ok(CircuitAdmission {
-            breaker: self.clone(),
+            breaker: Arc::clone(self),
             probe,
             reported: false,
         })
@@ -655,7 +654,7 @@ mod tests {
         }));
         let held = protection.admit_route().await.unwrap();
         let waiting = {
-            let protection = protection.clone();
+            let protection = Arc::clone(&protection);
             tokio::spawn(async move { protection.admit_route().await })
         };
         tokio::time::sleep(Duration::from_millis(1)).await;

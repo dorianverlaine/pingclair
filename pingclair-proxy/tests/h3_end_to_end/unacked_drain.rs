@@ -50,7 +50,7 @@ async fn h3_response_unacknowledged_when_the_stop_begins_is_still_delivered() {
         quiche::connect(Some("h3.pingclair.test"), &scid, local, server, &mut config).unwrap();
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut blackout_until: Option<tokio::time::Instant> = None;
     let mut stop: Option<tokio::task::JoinHandle<pingclair_proxy::drain::Stopped>> = None;

@@ -42,7 +42,7 @@ pub(super) async fn wait_value(
 async fn pool_availability_expires_without_clients_and_refresh_reasons_are_bounded() {
     timeout(Duration::from_secs(30), async {
         let mode = Arc::new(AtomicU8::new(1));
-        let dns = controlled(mode.clone()).await;
+        let dns = controlled(std::sync::Arc::clone(&mode)).await;
         let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
         let address = origin.local_addr().unwrap();
         let _origin = Echo::new(origin, b'A');

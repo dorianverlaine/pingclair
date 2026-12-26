@@ -232,11 +232,7 @@ async fn digitalocean_discovers_delegated_zone_enforces_min_ttl_and_cleans_up() 
                         data: body["data"].as_str().unwrap().to_string(),
                         ttl: body["ttl"].as_u64().unwrap(),
                     };
-                    guard
-                        .records
-                        .entry(zone.to_string())
-                        .or_default()
-                        .push(rec.clone());
+                    guard.records.entry(zone.to_string()).or_default().push(rec);
                     return (
                         "201 Created",
                         "application/json",
@@ -279,7 +275,7 @@ async fn digitalocean_discovers_delegated_zone_enforces_min_ttl_and_cleans_up() 
     let provider =
         Arc::new(DigitalOceanProvider::with_options("do-secret-token".into(), options).unwrap());
     let handler = Dns01Handler::new(
-        provider.clone(),
+        Arc::clone(&provider) as Arc<dyn DnsProvider>,
         PropagationPolicy {
             delay: Duration::ZERO,
             timeout: Duration::from_secs(2),

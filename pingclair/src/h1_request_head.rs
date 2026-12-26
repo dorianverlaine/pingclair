@@ -72,7 +72,9 @@ pub(crate) fn prepare_request_head(head: &mut BytesMut) -> Result<(), HeadReject
     let line = head[..line_end]
         .strip_suffix(b"\r")
         .unwrap_or(&head[..line_end]);
-    let version = line.rsplit(|byte| *byte == b' ').next().unwrap();
+    let Some(version) = line.rsplit(|byte| *byte == b' ').next() else {
+        return Err(HeadRejection::BadRequest);
+    };
     if version.len() != 8
         || !version.starts_with(b"HTTP/")
         || !version[5].is_ascii_digit()
@@ -163,7 +165,9 @@ fn unfold_headers(head: &mut BytesMut, start: usize) -> Result<(), HeadRejection
 /// different Host. Reconcile that one field before Pingora's consistency check,
 /// after validating the original Host so malformed values cannot be hidden.
 fn normalize_absolute_host(head: &mut BytesMut, line_end: usize) -> Result<(), HeadRejection> {
-    let target = head[..line_end].split(|byte| *byte == b' ').nth(1).unwrap();
+    let Some(target) = head[..line_end].split(|byte| *byte == b' ').nth(1) else {
+        return Err(HeadRejection::BadRequest);
+    };
     let RawTargetAuthority::Absolute {
         scheme, authority, ..
     } = raw_target_authority(target)

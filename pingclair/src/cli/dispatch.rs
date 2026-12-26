@@ -893,7 +893,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 let base = if listen == ":80" {
                     format!("{domain}:443")
                 } else {
-                    listen.clone()
+                    listen
                 };
                 listen_for_site(&base, true)
             } else if listen.starts_with(':') {
@@ -901,7 +901,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             } else if listen.parse::<u16>().is_ok() {
                 format!("[::]:{listen}")
             } else {
-                listen.clone()
+                listen
             };
             let domain_name = domain.clone().unwrap_or_else(|| "_".to_string());
             let tls = domain.as_ref().map(|domain| {
@@ -916,7 +916,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             use pingclair_core::config::{HandlerConfig, RouteConfig, ServerConfig};
 
             let mut server = ServerConfig {
-                name: Some(domain_name.clone()),
+                name: Some(domain_name),
                 names: domain.clone().map_or_else(Vec::new, |d| vec![d]),
                 bind: None,
                 proxy_protocol_listen: Vec::new(),
@@ -966,7 +966,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
             // Resolve absolute path
             let root_path = std::fs::canonicalize(&root)
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or(root.clone());
+                .unwrap_or(root);
 
             let template_root = root_path.clone();
             let file_handler = HandlerConfig::FileServer {

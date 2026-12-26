@@ -85,7 +85,7 @@ async fn h3_stream_outliving_the_grace_period_ends_with_a_prompt_close() {
         quiche::connect(Some("h3.pingclair.test"), &scid, local, server, &mut config).unwrap();
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut requested = false;
     let mut received = 0usize;

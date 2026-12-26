@@ -128,13 +128,16 @@ pub struct DnsPreparation {
 
 impl DnsPreparation {
     pub(crate) fn observe(&mut self, source: &Source, listener: &str, route: usize) {
-        self.observers
-            .push(metrics::Binding::prepare(source.0.clone(), listener, route));
+        self.observers.push(metrics::Binding::prepare(
+            Arc::clone(&source.0),
+            listener,
+            route,
+        ));
     }
 
     pub(crate) fn source(&mut self, config: &Layer4Dns) -> io::Result<Source> {
         if let Some(pool) = self.pools.iter().find(|pool| pool.config == *config) {
-            return Ok(Source(pool.clone()));
+            return Ok(Source(Arc::clone(pool)));
         }
         if self.pools.len() == 256 {
             return Err(io::Error::new(
@@ -148,8 +151,8 @@ impl DnsPreparation {
                 && pool.own == self.own
                 && pool.resolver.endpoints == resolver.endpoints
         }) {
-            self.pools.push(pool.clone());
-            return Ok(Source(pool.clone()));
+            self.pools.push(Arc::clone(pool));
+            return Ok(Source(Arc::clone(pool)));
         }
         let policy = Policy::prepare(config.allow_ip.as_deref(), &self.own)?;
         let pool = Arc::new(Pool {
@@ -163,7 +166,7 @@ impl DnsPreparation {
             cursor: AtomicUsize::new(0),
             cancel: Mutex::new(None),
         });
-        self.pools.push(pool.clone());
+        self.pools.push(Arc::clone(&pool));
         Ok(Source(pool))
     }
 }
@@ -199,7 +202,7 @@ impl DnsRuntime {
         let _publication = self.publication.lock().expect("DNS publication");
         let observers = next.observers;
         let next = Arc::new(next.pools);
-        let previous = self.active.swap(next.clone());
+        let previous = self.active.swap(Arc::clone(&next));
         for pool in previous
             .iter()
             .filter(|pool| !next.iter().any(|new| Arc::ptr_eq(pool, new)))
