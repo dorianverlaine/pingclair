@@ -80,7 +80,11 @@ local_sha="$(git rev-parse HEAD)"
     || fail "${base} (${local_sha:0:10}) differs from ${remote}/${base} (${remote_sha:0:10}); pull or push first"
 
 git rev-parse --verify --quiet "refs/tags/v${version}" >/dev/null && fail "tag v${version} already exists"
-latest="$(git tag -l 'v*' | python3 "${versions}" latest-tag)"
+if [[ "${base}" != "main" ]]; then
+    latest="$(git tag -l 'v*' | python3 "${versions}" latest-tag --line "${line}")"
+else
+    latest="$(git tag -l 'v*' | python3 "${versions}" latest-tag)"
+fi
 if [[ -n "${latest}" ]]; then
     python3 "${versions}" newer "${version}" "${latest}" \
         || fail "${version} is not newer than the latest release tag v${latest}"

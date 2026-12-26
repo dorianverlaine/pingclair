@@ -63,8 +63,12 @@ def version_key(version: str) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
     )
 
 
-def latest_version(tags: Iterable[str]) -> str | None:
+def latest_version(tags: Iterable[str], line: str | None = None) -> str | None:
     """Return the highest release version among ``v``-prefixed tags.
+
+    When ``line`` is given (for example ``"0.2"``), only tags whose
+    ``major.minor`` matches that maintenance line are considered so a patch on
+    an older line is compared against its own line instead of a newer minor.
 
     📌 Tags that do not parse are skipped rather than refused: the repository
     already has history, and one oddly named old tag must not block every
@@ -73,7 +77,9 @@ def latest_version(tags: Iterable[str]) -> str | None:
     versions = [
         tag[1:]
         for tag in (raw.strip() for raw in tags)
-        if tag.startswith("v") and is_valid_release_version(tag[1:])
+        if tag.startswith("v")
+        and is_valid_release_version(tag[1:])
+        and (line is None or tag[1:].split("-", 1)[0].rsplit(".", 1)[0] == line)
     ]
     return max(versions, key=version_key, default=None)
 
@@ -87,7 +93,7 @@ def _main(argv: list[str]) -> int:
     usage = (
         "usage: versions.py check <version>\n"
         "       versions.py github-flags <version>\n"
-        "       versions.py latest-tag < tags\n"
+        "       versions.py latest-tag [--line <X.Y>] < tags\n"
         "       versions.py newer <version> <than>"
     )
     if not argv:
@@ -112,8 +118,18 @@ def _main(argv: list[str]) -> int:
         print(f"make_latest={'false' if pre else 'true'}")
         return 0
 
-    if command == "latest-tag" and not args:
-        latest = latest_version(sys.stdin)
+    if command == "latest-tag":
+        line: str | None = None
+        if args == []:
+            pass
+        elif len(args) == 2 and args[0] == "--line" and re.fullmatch(
+            r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", args[1]
+        ):
+            line = args[1]
+        else:
+            print(usage, file=sys.stderr)
+            return 2
+        latest = latest_version(sys.stdin, line=line)
         if latest is not None:
             print(latest)
         return 0
