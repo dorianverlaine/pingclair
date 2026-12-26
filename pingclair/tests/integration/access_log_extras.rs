@@ -155,3 +155,57 @@ async fn format_filter_deletes_individual_headers_in_json_access_log() {
     assert!(!line.contains("test@example.com"));
     assert!(!line.contains("resp-secret"));
 }
+
+#[tokio::test]
+async fn transform_json_template_emits_valid_json_and_supports_indexed_header() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let access = dir.path().join("transform.log");
+    let config = format!(
+        r#"
+        {{
+            admin off
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            log {{
+                output file {}
+                format transform `{{"ts":"{{ts}}","nested":{{"status":{{status}},"path":"{{path}}","referer":"{{request>headers>Referer>0}}"}}}}` {{
+                    time_format rfc3339_nano
+                }}
+            }}
+
+            respond "ok"
+        }}
+        "#,
+        access.display()
+    );
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let response = no_proxy_client()
+        .get(server.url(0, "/json-log"))
+        .header("Referer", "https://ref.example.com/?token=secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let recorded =
+        wait_for_captured_line(&access, "\"path\":\"/json-log\"", Duration::from_secs(10)).await;
+    let line = recorded
+        .lines()
+        .find(|line| line.contains("\"path\":\"/json-log\""))
+        .expect("transform JSON access log line present");
+    let value: serde_json::Value =
+        serde_json::from_str(line).expect("transform JSON line is valid JSON");
+    assert_eq!(value["nested"]["status"], 200);
+    assert_eq!(value["nested"]["path"], "/json-log");
+    assert_eq!(
+        value["nested"]["referer"],
+        "https://ref.example.com/?token=REDACTED"
+    );
+    assert!(!line.contains("secret"));
+}
