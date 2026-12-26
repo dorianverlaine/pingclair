@@ -57,6 +57,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "api-key",
     "x-auth-token",
     "x-csrf-token",
+    "cf-access-jwt-assertion",
 ];
 
 /// Whole hyphen/underscore-delimited suffixes that mark a header name as
@@ -76,6 +77,7 @@ const SENSITIVE_HEADER_SEGMENTS: &[&str] = &[
     "credential",
     "signature",
     "session",
+    "jwt",
 ];
 
 /// 🔐 Header names the configuration treats as credentials even though their
@@ -417,6 +419,8 @@ mod tests {
             "X-Amz-Credential",
             "DB_PASSWORD",
             "X-Custom-Secret",
+            "Cf-Access-Jwt-Assertion",
+            "X-Goog-IAP-JWT-Assertion",
         ] {
             assert!(is_sensitive_header(name), "{name} should be sensitive");
         }

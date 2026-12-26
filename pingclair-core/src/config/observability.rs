@@ -117,6 +117,108 @@ pub struct TraceConfig {
     pub body_bytes: usize,
 }
 
+/// 🔎 Canonical target parsed from one `format filter` `exclude_fields` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogFilterTarget {
+    /// Top-level access-log field name (canonical spelling).
+    Field(&'static str),
+    /// Dynamic `log_append` field from `extra.<key>`.
+    Extra(String),
+    /// Lowercased request header name.
+    RequestHeader(String),
+    /// Lowercased response header name.
+    ResponseHeader(String),
+}
+
+/// 🔎 Parses and validates a `format filter` field path at load time.
+///
+/// Supports both Caddy-style (`request>headers><Name>`, `resp_headers><Name>`,
+/// `response>headers><Name>`) and Pingclair JSON-style
+/// (`request_headers><Name>`, `response_headers><Name>`) header paths, plus
+/// `extra.<key>` and standard top-level fields.
+pub fn parse_log_filter_field(raw: &str) -> Result<LogFilterTarget, String> {
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid log filter field `{raw}`; field names must be non-empty and contain no whitespace"
+        ));
+    }
+
+    let canonical = match raw {
+        "ts" => Some("ts"),
+        "request_id" => Some("request_id"),
+        "method" | "request>method" => Some("method"),
+        "host" | "request>host" => Some("host"),
+        "path" | "uri" | "request>uri" => Some("path"),
+        "status" => Some("status"),
+        "bytes" | "size" | "bytes_sent" => Some("bytes"),
+        "bytes_received" => Some("bytes_received"),
+        "duration_ms" => Some("duration_ms"),
+        "duration" | "session_time" => Some("duration"),
+        "ttfb_ms" => Some("ttfb_ms"),
+        "client_ip" | "remote_addr" | "request>client_ip" | "request>remote_ip" => {
+            Some("client_ip")
+        }
+        "remote_port" | "request>remote_port" => Some("remote_port"),
+        "route" => Some("route"),
+        "upstream" | "upstream_addr" => Some("upstream"),
+        "protocol" | "proto" | "request>proto" => Some("protocol"),
+        "user_agent" => Some("user_agent"),
+        "referer" => Some("referer"),
+        "error" | "outcome" => Some("error"),
+        "tls_version" | "request>tls>version" => Some("tls_version"),
+        "tls_cipher" | "request>tls>cipher_suite" => Some("tls_cipher"),
+        "listener" => Some("listener"),
+        "upstream_bytes_received" => Some("upstream_bytes_received"),
+        "upstream_bytes_sent" => Some("upstream_bytes_sent"),
+        "upstream_connect_time" => Some("upstream_connect_time"),
+        "request_headers" | "request>headers" => Some("request_headers"),
+        "response_headers" | "resp_headers" | "response>headers" => Some("response_headers"),
+        _ => None,
+    };
+    if let Some(field) = canonical {
+        return Ok(LogFilterTarget::Field(field));
+    }
+
+    if let Some(rest) = raw
+        .strip_prefix("request>headers>")
+        .or_else(|| raw.strip_prefix("request_headers>"))
+        .or_else(|| raw.strip_prefix("request_header."))
+    {
+        return parse_filter_header_name(rest, raw).map(LogFilterTarget::RequestHeader);
+    }
+
+    if let Some(rest) = raw
+        .strip_prefix("resp_headers>")
+        .or_else(|| raw.strip_prefix("response>headers>"))
+        .or_else(|| raw.strip_prefix("response_headers>"))
+        .or_else(|| raw.strip_prefix("response_header."))
+    {
+        return parse_filter_header_name(rest, raw).map(LogFilterTarget::ResponseHeader);
+    }
+
+    if let Some(key) = raw.strip_prefix("extra.") {
+        if key.is_empty() || key.contains('>') {
+            return Err(format!(
+                "invalid extra field name `{key}` in log filter field `{raw}`"
+            ));
+        }
+        return Ok(LogFilterTarget::Extra(key.to_string()));
+    }
+
+    Err(format!(
+        "unknown or unsupported log filter field `{raw}`; supported forms include `request>headers><Name>`, `request_headers><Name>`, `request_header.<Name>`, `resp_headers><Name>`, `response>headers><Name>`, `response_headers><Name>`, `response_header.<Name>`, `extra.<key>`, and standard top-level fields (`ts`, `request_id`, `method`, `host`, `path`, `status`, `bytes`, `bytes_received`, `duration_ms`, `duration`, `ttfb_ms`, `client_ip`, `remote_port`, `route`, `upstream`, `protocol`, `user_agent`, `referer`, `error`, `tls_version`, `tls_cipher`, `listener`, `upstream_bytes_received`, `upstream_bytes_sent`, `upstream_connect_time`, `request_headers`, `response_headers`)"
+    ))
+}
+
+fn parse_filter_header_name(raw: &str, full: &str) -> Result<String, String> {
+    if raw.is_empty() || http::header::HeaderName::from_bytes(raw.as_bytes()).is_err() {
+        return Err(format!(
+            "invalid header name `{raw}` in log filter field `{full}`"
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 /// 🧩 Fixed set of fields a precompiled `format transform` line may render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateField {
@@ -593,5 +695,73 @@ mod tests {
         assert_eq!(parsed, cfg);
         assert_eq!(DEFAULT_TRACE_BODY_BYTES, 1024);
         assert_eq!(MAX_TRACE_BODY_BYTES, 65536);
+    }
+
+    #[test]
+    fn parse_log_filter_field_accepts_aliases_and_refuses_unknown_paths() {
+        assert_eq!(
+            parse_log_filter_field("request>headers>Cf-Access-Jwt-Assertion").unwrap(),
+            LogFilterTarget::RequestHeader("cf-access-jwt-assertion".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("request_headers>Authorization").unwrap(),
+            LogFilterTarget::RequestHeader("authorization".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("request_header.X-Trace-Id").unwrap(),
+            LogFilterTarget::RequestHeader("x-trace-id".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("response_headers>Set-Cookie").unwrap(),
+            LogFilterTarget::ResponseHeader("set-cookie".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("resp_headers>X-Cache").unwrap(),
+            LogFilterTarget::ResponseHeader("x-cache".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("response>headers>Server").unwrap(),
+            LogFilterTarget::ResponseHeader("server".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("request>remote_ip").unwrap(),
+            LogFilterTarget::Field("client_ip")
+        );
+        assert_eq!(
+            parse_log_filter_field("request>headers").unwrap(),
+            LogFilterTarget::Field("request_headers")
+        );
+        assert_eq!(
+            parse_log_filter_field("resp_headers").unwrap(),
+            LogFilterTarget::Field("response_headers")
+        );
+        assert_eq!(
+            parse_log_filter_field("extra.tenant").unwrap(),
+            LogFilterTarget::Extra("tenant".to_string())
+        );
+        assert_eq!(
+            parse_log_filter_field("upstream_connect_time").unwrap(),
+            LogFilterTarget::Field("upstream_connect_time")
+        );
+        assert_eq!(
+            parse_log_filter_field("listener").unwrap(),
+            LogFilterTarget::Field("listener")
+        );
+
+        for invalid in [
+            "",
+            "request headers>Authorization",
+            "request>headers>",
+            "request>headers>Bad>Name",
+            "response_headers>Bad Header",
+            "extra.",
+            "extra.a>b",
+            "request>nonexistent",
+            "unknown_field",
+        ] {
+            let err =
+                parse_log_filter_field(invalid).expect_err(&format!("{invalid:?} must be refused"));
+            assert!(!err.is_empty());
+        }
     }
 }

@@ -3042,15 +3042,28 @@ fn validate_inline_response_matcher(
     Ok(())
 }
 
-/// 📝 Validates every `format transform` template across channels, sites, and L4 listeners.
+/// 🔎 Validates every `format filter` exclusion path against supported fields.
+fn validate_log_filter_fields(context: &str, log: &LogConfig) -> CompileResult<()> {
+    for field in &log.exclude_fields {
+        pingclair_core::config::parse_log_filter_field(field).map_err(|message| {
+            CompileError::InvalidServer {
+                message: format!("{context}: {message}"),
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// 📝 Validates every `format transform` template and `format filter` path across channels, sites, and L4 listeners.
 fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
-    if let Some(default_log) = &config.logging.default
-        && matches!(default_log.format, CoreLogFormat::Transform(_))
-    {
-        return Err(CompileError::InvalidServer {
-            message: "unnamed global `log` configures the process lifecycle logger (`text` or `json`); use site `log` or a named channel `log <name> { ... }` for `format transform`"
-                .to_string(),
-        });
+    if let Some(default_log) = &config.logging.default {
+        if matches!(default_log.format, CoreLogFormat::Transform(_)) {
+            return Err(CompileError::InvalidServer {
+                message: "unnamed global `log` configures the process lifecycle logger (`text` or `json`); use site `log` or a named channel `log <name> { ... }` for `format transform`"
+                    .to_string(),
+            });
+        }
+        validate_log_filter_fields("global `log`", default_log)?;
     }
     for (name, log) in &config.logging.channels {
         if let CoreLogFormat::Transform(cfg) = &log.format {
@@ -3060,17 +3073,19 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                 }
             })?;
         }
+        validate_log_filter_fields(&format!("log channel `{name}`"), log)?;
     }
     for server in &config.servers {
         let label = server.name.as_deref().unwrap_or("_");
-        if let Some(log) = &server.log
-            && let CoreLogFormat::Transform(cfg) = &log.format
-        {
-            pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
-                CompileError::InvalidServer {
-                    message: format!("site `{label}` log: {message}"),
-                }
-            })?;
+        if let Some(log) = &server.log {
+            if let CoreLogFormat::Transform(cfg) = &log.format {
+                pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                    CompileError::InvalidServer {
+                        message: format!("site `{label}` log: {message}"),
+                    }
+                })?;
+            }
+            validate_log_filter_fields(&format!("site `{label}` log"), log)?;
         }
         for named in &server.named_logs {
             if let CoreLogFormat::Transform(cfg) = &named.config.format {
@@ -3080,17 +3095,22 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                     }
                 })?;
             }
+            validate_log_filter_fields(
+                &format!("site `{label}` log `{}`", named.name),
+                &named.config,
+            )?;
         }
     }
     for (index, l4) in config.layer4.iter().enumerate() {
-        if let Some(log) = &l4.log
-            && let CoreLogFormat::Transform(cfg) = &log.format
-        {
-            pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
-                CompileError::InvalidServer {
-                    message: format!("layer4 listener #{} log: {message}", index + 1),
-                }
-            })?;
+        if let Some(log) = &l4.log {
+            if let CoreLogFormat::Transform(cfg) = &log.format {
+                pingclair_core::config::CompiledLogTemplate::compile(cfg).map_err(|message| {
+                    CompileError::InvalidServer {
+                        message: format!("layer4 listener #{} log: {message}", index + 1),
+                    }
+                })?;
+            }
+            validate_log_filter_fields(&format!("layer4 listener #{} log", index + 1), log)?;
         }
     }
     Ok(())

@@ -777,6 +777,33 @@ mod log_format_tests {
                 .contains(&"request>headers>Authorization".to_string())
         );
     }
+
+    #[test]
+    fn filter_delete_accepts_header_aliases_and_rejects_unknown_paths() {
+        let cfg = log_of(
+            ":80 {\n log {\n format filter {\n wrap json\n fields {\n request>headers>Cf-Access-Jwt-Assertion delete\n request_headers>cf-access-authenticated-user-email delete\n response_headers>set-cookie delete\n }\n }\n }\n respond \"ok\" 200\n}",
+        );
+        assert_eq!(cfg.exclude_fields.len(), 3);
+
+        let err = compile(
+            ":80 {\n log {\n format filter {\n wrap json\n fields {\n request>nonexistent delete\n }\n }\n }\n respond \"ok\" 200\n}",
+        )
+        .expect_err("unknown filter path must be refused")
+        .to_string();
+        assert!(err.contains("request>nonexistent"), "{err}");
+
+        let mut json_cfg = cfg;
+        json_cfg.exclude_fields.push("bogus_field".to_string());
+        let mut config = compile(":80 {\n respond \"ok\" 200\n}").expect("base config");
+        config.servers[0].log = Some(json_cfg);
+        let json = serde_json::to_string(&config).expect("serialize");
+        let parsed: pingclair_core::config::PingclairConfig =
+            serde_json::from_str(&json).expect("deserialize");
+        let err = crate::compiler::validate_config(&parsed)
+            .expect_err("JSON config with unknown filter path must be refused")
+            .to_string();
+        assert!(err.contains("bogus_field"), "{err}");
+    }
 }
 
 #[cfg(test)]

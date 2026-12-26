@@ -463,7 +463,13 @@ pub struct AccessLogger {
     format: LogFormat,
     compiled_transform: Option<pingclair_core::config::CompiledLogTemplate>,
     /// Field names the config asked to drop (`format filter { fields { x delete } }`).
-    exclude: Vec<String>,
+    exclude_fields: Vec<String>,
+    /// Dynamic `log_append` keys excluded by `extra.<key> delete`.
+    exclude_extras: Vec<String>,
+    /// Lowercased request header names excluded by `format filter`.
+    exclude_request_headers: Vec<String>,
+    /// Lowercased response header names excluded by `format filter`.
+    exclude_response_headers: Vec<String>,
     /// 🚚 Hands finished lines to the writer thread.
     ///
     /// Bounded and never blocking. See [`LogWriter`] for why both matter.
@@ -1368,10 +1374,27 @@ impl AccessLogger {
         let include_tls =
             config.include_tls || compiled_transform.as_ref().is_some_and(|t| t.needs_tls());
 
+        let (exclude_fields, exclude_extras, exclude_request_headers, exclude_response_headers) =
+            compile_log_exclusions(&config.exclude_fields)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let request_headers = config
+            .request_headers
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let response_headers = config
+            .response_headers
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+
         Ok(Some(Self {
             format: config.format.clone(),
             compiled_transform,
-            exclude: config.exclude_fields.clone(),
+            exclude_fields,
+            exclude_extras,
+            exclude_request_headers,
+            exclude_response_headers,
             // 📏 1024 lines. Big enough to absorb a burst that a healthy sink
             // drains in milliseconds, small enough that a stalled sink costs
             // bounded memory rather than growing until the box dies.
@@ -1381,8 +1404,8 @@ impl AccessLogger {
                 config.rotation.clone(),
                 rotate_path,
             ),
-            request_headers: config.request_headers.clone(),
-            response_headers: config.response_headers.clone(),
+            request_headers,
+            response_headers,
             include_tls,
             namespaces: NamespaceFilter::new(config.include.clone(), config.exclude.clone()),
             sampling: config.sampling.map(SamplingWindow::new),
@@ -1398,7 +1421,23 @@ impl AccessLogger {
     fn included(&self, field: &str) -> bool {
         // ⚡ Most loggers exclude nothing. A tiny linear list avoids hashing
         // every field of every record and returns after one length check.
-        !self.exclude.iter().any(|excluded| excluded == field)
+        !self.exclude_fields.iter().any(|excluded| excluded == field)
+    }
+
+    pub(super) fn is_extra_excluded(&self, name: &str) -> bool {
+        self.exclude_extras.iter().any(|excluded| excluded == name)
+    }
+
+    pub(super) fn is_request_header_excluded(&self, name: &str) -> bool {
+        self.exclude_request_headers
+            .iter()
+            .any(|excluded| excluded == name)
+    }
+
+    pub(super) fn is_response_header_excluded(&self, name: &str) -> bool {
+        self.exclude_response_headers
+            .iter()
+            .any(|excluded| excluded == name)
     }
 
     /// Format and write one entry.
@@ -1521,13 +1560,17 @@ impl AccessLogger {
             display_str_field!("upstream", upstream);
         }
         str_field!("protocol", entry.protocol);
-        str_field!("user_agent", entry.user_agent);
-        str_field!("referer", entry.referer);
+        if !self.is_request_header_excluded("user-agent") {
+            str_field!("user_agent", entry.user_agent);
+        }
+        if !self.is_request_header_excluded("referer") {
+            str_field!("referer", entry.referer);
+        }
         if let Some(error) = entry.error {
             str_field!("error", error);
         }
         for (name, value) in entry.extra {
-            if self.included(name) {
+            if !self.is_extra_excluded(name) {
                 if !first {
                     out.push(',');
                 }
@@ -1563,6 +1606,7 @@ impl AccessLogger {
                 "request_headers",
                 headers,
                 &self.request_headers,
+                &self.exclude_request_headers,
                 &mut first,
             );
         }
@@ -1574,6 +1618,7 @@ impl AccessLogger {
                 "response_headers",
                 headers,
                 &self.response_headers,
+                &self.exclude_response_headers,
                 &mut first,
             );
         }
@@ -1629,17 +1674,22 @@ impl AccessLogger {
         if self.included("request_id") {
             let _ = write!(out, " id={}", entry.request_id);
         }
-        if self.included("user_agent") {
+        if self.included("user_agent") && !self.is_request_header_excluded("user-agent") {
             let _ = write!(out, " ua=\"{}\"", entry.user_agent);
         }
-        if self.included("referer") && entry.referer != "-" {
+        if self.included("referer")
+            && !self.is_request_header_excluded("referer")
+            && entry.referer != "-"
+        {
             let _ = write!(out, " referer=\"{}\"", entry.referer);
         }
-        if let Some(error) = entry.error {
+        if let Some(error) = entry.error
+            && self.included("error")
+        {
             let _ = write!(out, " error=\"{error}\"");
         }
         for (name, value) in entry.extra {
-            if self.included(name) {
+            if !self.is_extra_excluded(name) {
                 let _ = write!(out, " {name}=\"{value}\"");
             }
         }
@@ -1664,15 +1714,54 @@ fn write_json_display(out: &mut String, value: impl fmt::Display) {
     let _ = write!(writer, "{value}");
 }
 
+/// ⚡ Precomputes canonical field, extra, and header exclusions once at logger load time.
+type CompiledLogExclusions = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
+fn compile_log_exclusions(raw: &[String]) -> Result<CompiledLogExclusions, String> {
+    let mut fields = Vec::new();
+    let mut extras = Vec::new();
+    let mut request_headers = Vec::new();
+    let mut response_headers = Vec::new();
+
+    for item in raw {
+        match pingclair_core::config::parse_log_filter_field(item)? {
+            pingclair_core::config::LogFilterTarget::Field(name) => {
+                if !fields.iter().any(|existing| existing == name) {
+                    fields.push(name.to_string());
+                }
+            }
+            pingclair_core::config::LogFilterTarget::Extra(key) => {
+                if !extras.contains(&key) {
+                    extras.push(key);
+                }
+            }
+            pingclair_core::config::LogFilterTarget::RequestHeader(name) => {
+                if !request_headers.contains(&name) {
+                    request_headers.push(name);
+                }
+            }
+            pingclair_core::config::LogFilterTarget::ResponseHeader(name) => {
+                if !response_headers.contains(&name) {
+                    response_headers.push(name);
+                }
+            }
+        }
+    }
+
+    Ok((fields, extras, request_headers, response_headers))
+}
+
 /// 🏷️ Serializes a borrowed header map directly into the final JSON buffer.
 ///
 /// An empty configured list means every header. Named lists narrow that set.
+/// Excluded lowercased names are skipped before any key or value is appended.
 /// Sensitive values are replaced before any byte is appended.
 fn write_headers_json(
     out: &mut String,
     label: &str,
     headers: LogHeaders<'_>,
     wanted: &[String],
+    excluded: &[String],
     first_field: &mut bool,
 ) {
     let mut wrote_header = false;
@@ -1714,10 +1803,16 @@ fn write_headers_json(
             // 📌 `HeaderMap` already lowercases names. Recording that canonical
             // spelling avoids allocating a second name per field.
             for (name, value) in headers.0 {
+                if excluded.iter().any(|item| item == name.as_str()) {
+                    continue;
+                }
                 write_header(name.as_str(), value);
             }
         } else {
             for name in wanted {
+                if excluded.iter().any(|item| item == name.as_str()) {
+                    continue;
+                }
                 if let Some(value) = headers.0.get(name.as_str()) {
                     write_header(name, value);
                 }
@@ -1808,7 +1903,10 @@ mod tests {
         AccessLogger {
             format,
             compiled_transform,
-            exclude,
+            exclude_fields: exclude,
+            exclude_extras: Vec::new(),
+            exclude_request_headers: Vec::new(),
+            exclude_response_headers: Vec::new(),
             writer: LogWriter::spawn(LogSink::Stdout, 1024),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
@@ -1984,7 +2082,7 @@ mod tests {
     fn selected(targets: &LogTargets, host: &str) -> Vec<String> {
         targets
             .select(host)
-            .map(|logger| logger.exclude.first().cloned().unwrap_or_default())
+            .map(|logger| logger.exclude_fields.first().cloned().unwrap_or_default())
             .collect()
     }
 
@@ -3138,5 +3236,138 @@ mod channel_sharing_tests {
         assert!(rendered.contains("REDACTED"), "{rendered}");
         assert!(rendered.contains("req-99"), "{rendered}");
         assert!(rendered.contains("page=1"), "{rendered}");
+    }
+
+    #[test]
+    fn json_format_filter_deletes_individual_headers_case_insensitively() {
+        let mut req = http::HeaderMap::new();
+        req.insert("cf-access-jwt-assertion", "dummy-jwt".parse().unwrap());
+        req.insert(
+            "cf-access-authenticated-user-email",
+            "test@example.com".parse().unwrap(),
+        );
+        req.insert("x-keep", "visible".parse().unwrap());
+
+        let mut resp = http::HeaderMap::new();
+        resp.insert("set-cookie", "session=resp-secret".parse().unwrap());
+
+        let mut e = super::tests::entry();
+        e.request_headers = Some(LogHeaders::new(&req));
+        e.response_headers = Some(LogHeaders::new(&resp));
+
+        let (exclude_fields, exclude_extras, exclude_request_headers, exclude_response_headers) =
+            compile_log_exclusions(&[
+                "request>headers>Cf-Access-Jwt-Assertion".to_string(),
+                "request_headers>CF-ACCESS-AUTHENTICATED-USER-EMAIL".to_string(),
+                "request>headers>Referer".to_string(),
+                "request>headers>User-Agent".to_string(),
+                "response_headers>Set-Cookie".to_string(),
+                "extra.status".to_string(),
+                "route".to_string(),
+            ])
+            .expect("valid exclusions");
+
+        let mut logger = super::tests::logger(LogFormat::Json, exclude_fields);
+        logger.exclude_extras = exclude_extras;
+        logger.exclude_request_headers = exclude_request_headers;
+        logger.exclude_response_headers = exclude_response_headers;
+
+        let extras = vec![
+            ("status".to_string(), "extra-secret".to_string()),
+            ("route".to_string(), "kept-extra-route".to_string()),
+        ];
+        e.extra = &extras;
+
+        let line = logger.format_json(&e);
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        let req_headers = value["request_headers"].as_object().expect("req headers");
+        assert!(!req_headers.contains_key("cf-access-jwt-assertion"));
+        assert!(!req_headers.contains_key("cf-access-authenticated-user-email"));
+        assert!(
+            value.get("referer").is_none(),
+            "referer header delete must suppress top-level referer: {value}"
+        );
+        assert!(
+            value.get("user_agent").is_none(),
+            "user-agent header delete must suppress top-level user_agent: {value}"
+        );
+        assert_eq!(
+            value.get("status").and_then(|v| v.as_u64()),
+            Some(200),
+            "extra.status must not delete top-level status"
+        );
+        assert_eq!(
+            value.get("route").and_then(|v| v.as_str()),
+            Some("kept-extra-route"),
+            "top-level route delete must not drop extra route"
+        );
+        assert_eq!(
+            req_headers.get("x-keep").and_then(|v| v.as_str()),
+            Some("visible")
+        );
+        assert!(
+            value.get("response_headers").is_none(),
+            "all response headers deleted must omit the object: {value}"
+        );
+        assert!(!line.contains("dummy-jwt"));
+        assert!(!line.contains("test@example.com"));
+        assert!(!line.contains("resp-secret"));
+        assert!(!line.contains("extra-secret"));
+
+        // 🎯 Explicit `wanted` allowlist must also honor exclusions case-insensitively.
+        logger.request_headers = vec![
+            "cf-access-authenticated-user-email".to_string(),
+            "x-keep".to_string(),
+        ];
+        let line_wanted = logger.format_json(&e);
+        let value_wanted: serde_json::Value =
+            serde_json::from_str(&line_wanted).expect("valid json");
+        let req_wanted = value_wanted["request_headers"]
+            .as_object()
+            .expect("req headers");
+        assert!(!req_wanted.contains_key("cf-access-authenticated-user-email"));
+        assert_eq!(
+            req_wanted.get("x-keep").and_then(|v| v.as_str()),
+            Some("visible")
+        );
+
+        // 🎯 Text format must honor `error delete`.
+        let mut text_logger = super::tests::logger(LogFormat::Text, vec!["error".to_string()]);
+        text_logger.exclude_request_headers = vec!["referer".to_string()];
+        e.error = Some("secret-error");
+        let text_line = text_logger.format_text(&e);
+        assert!(!text_line.contains("error="), "{text_line}");
+        assert!(!text_line.contains("referer="), "{text_line}");
+    }
+
+    #[test]
+    fn from_config_lowercases_allowlists_so_exclusions_cannot_be_bypassed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("access.log");
+        let cfg = pingclair_core::config::LogConfig {
+            output: pingclair_core::config::LogOutput::File(path.to_string_lossy().to_string()),
+            format: LogFormat::Json,
+            level: None,
+            exclude_fields: vec!["request>headers>Cf-Access-Jwt-Assertion".to_string()],
+            rotation: Default::default(),
+            request_headers: vec!["Cf-Access-Jwt-Assertion".to_string(), "X-Keep".to_string()],
+            response_headers: Vec::new(),
+            include_tls: false,
+            hostnames: Vec::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            sampling: None,
+        };
+        let logger = AccessLogger::from_config(Some(&cfg))
+            .expect("valid logger")
+            .expect("logger enabled");
+        let mut req = http::HeaderMap::new();
+        req.insert("cf-access-jwt-assertion", "dummy-jwt".parse().unwrap());
+        req.insert("x-keep", "ok".parse().unwrap());
+        let mut e = super::tests::entry();
+        e.request_headers = Some(LogHeaders::new(&req));
+        let line = logger.format_json(&e);
+        assert!(!line.contains("dummy-jwt"), "{line}");
+        assert!(line.contains("\"x-keep\":\"ok\""), "{line}");
     }
 }

@@ -50,7 +50,7 @@ impl AccessLogger {
         }
         let mut first = true;
         let mut field = |name: &str, value: fmt::Arguments<'_>, quoted: bool| {
-            if !self.included(name) {
+            if !self.included(canonical_stream_field_key(name)) {
                 return;
             }
             if !first {
@@ -127,6 +127,18 @@ impl AccessLogger {
     }
 }
 
+/// 🔎 Maps L4 stream JSON/text field names onto canonical filter keys.
+fn canonical_stream_field_key(name: &str) -> &str {
+    match name {
+        "remote_addr" => "client_ip",
+        "outcome" => "error",
+        "bytes_sent" => "bytes",
+        "session_time" => "duration",
+        "upstream_addr" => "upstream",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,13 +178,39 @@ mod tests {
     #[test]
     fn both_formats_escape_lines_and_honor_field_exclusion() {
         for format in [LogFormat::Json, LogFormat::Text] {
-            let logger = super::super::tests::logger(format, vec!["remote_addr".into()]);
+            let (fields, _, _, _) = super::super::compile_log_exclusions(&[
+                "remote_addr".into(),
+                "outcome".into(),
+                "bytes_sent".into(),
+                "session_time".into(),
+                "upstream_addr".into(),
+            ])
+            .expect("valid stream exclusions");
+            let is_json = matches!(format, LogFormat::Json);
+            let logger = super::super::tests::logger(format, fields);
             let mut entry = entry();
             entry.listener = "untrusted\n\"value\t";
             let record = logger.format_stream(&entry);
             assert_eq!(record.lines().count(), 1);
             assert!(record.contains("untrusted\\n\\\"value\\t"));
-            assert!(!record.contains("remote_addr"));
+            for excluded in [
+                "remote_addr",
+                "outcome",
+                "bytes_sent",
+                "session_time",
+                "upstream_addr",
+            ] {
+                if is_json {
+                    let key = format!("\"{excluded}\":");
+                    assert!(!record.contains(&key), "{excluded} leaked: {record}");
+                } else {
+                    let token = format!(" {excluded}=");
+                    assert!(
+                        !record.contains(&token) && !record.starts_with(&format!("{excluded}=")),
+                        "{excluded} leaked: {record}"
+                    );
+                }
+            }
         }
     }
 }
