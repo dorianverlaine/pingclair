@@ -6954,6 +6954,41 @@ async fn reverse_proxy_upstream(
         (500, "Upstream TLS Configuration Error")
     })?;
 
+    // 🧊 Consult the shared response cache before resolving or dialing an upstream.
+    let mut cache_driver = match crate::h3_cache::prepare_and_lookup(
+        state,
+        route_index,
+        proxy_index,
+        client_header,
+        effective_uri,
+        verified_client_ip,
+        immediate_stream,
+        request_vars,
+    )
+    .await
+    {
+        crate::h3_cache::H3CacheLookup::Hit(driver) => {
+            return Box::pin(serve_h3_cached_response(
+                driver,
+                state,
+                route_index,
+                proxy_config,
+                client_header,
+                effective_uri,
+                verified_client_ip,
+                request_id,
+                response_policy,
+                stream_id,
+                resp_tx,
+                base_request_deadline,
+                request_vars,
+                standalone_response_handlers,
+            ))
+            .await;
+        }
+        crate::h3_cache::H3CacheLookup::ProceedUpstream(driver) => driver,
+    };
+
     // 🧭 Replaceable dial templates get the same per-request treatment as on
     // H1/H2: expand against the request variables, resolve through the shared
     // bounded cache, and reuse that peer for every retry attempt.
@@ -6966,11 +7001,31 @@ async fn reverse_proxy_upstream(
         else {
             return Err((502, "Dynamic Upstream Not Resolved"));
         };
-        dynamic_upstream = Some(
-            crate::upstream::resolve_dynamic_dial(spec)
-                .await
-                .ok_or((502, "Dynamic Upstream Not Resolved"))?,
-        );
+        let Some(resolved_upstream) = crate::upstream::resolve_dynamic_dial(spec).await else {
+            if let Some(mut driver) = cache_driver.take()
+                && driver.on_upstream_error()
+            {
+                return Box::pin(serve_h3_cached_response(
+                    driver,
+                    state,
+                    route_index,
+                    proxy_config,
+                    client_header,
+                    effective_uri,
+                    verified_client_ip,
+                    request_id,
+                    response_policy,
+                    stream_id,
+                    resp_tx,
+                    base_request_deadline,
+                    request_vars,
+                    standalone_response_handlers,
+                ))
+                .await;
+            }
+            return Err((502, "Dynamic Upstream Not Resolved"));
+        };
+        dynamic_upstream = Some(resolved_upstream);
     }
 
     // 🧭 The reverse_proxy `method`/`rewrite` subdirectives change the
@@ -7001,7 +7056,7 @@ async fn reverse_proxy_upstream(
         }
     }
 
-    let (mut session, peer, mut request_deadline, _upstream_admission) = loop {
+    let upstream_exchange = loop {
         if attempts > 0 {
             let delay = crate::retry::backoff(&retry_policy);
             if !delay.is_zero() {
@@ -7015,7 +7070,7 @@ async fn reverse_proxy_upstream(
             }
         }
         if retry_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err((504, "Upstream Retry Timeout"));
+            break Err((504, "Upstream Retry Timeout"));
         }
 
         let (upstream, mut admission) = if let Some(upstream) = &dynamic_upstream {
@@ -7037,34 +7092,38 @@ async fn reverse_proxy_upstream(
                     &excluded,
                 );
             }
-            selected.map_err(|error| match error {
-                // 🏷️ The same `Proxy-Status` H1/H2 sends from `upstream_peer`.
-                crate::server::UpstreamSelectionError::NoUpstream => {
+            match selected {
+                Ok(selected) => selected,
+                Err(crate::server::UpstreamSelectionError::NoUpstream) => {
                     resp_tx.note_no_available_upstream();
-                    (502, "No Upstream Available")
+                    break Err((502, "No Upstream Available"));
                 }
-                crate::server::UpstreamSelectionError::Unavailable => (503, "Upstream Overloaded"),
-            })?
+                Err(crate::server::UpstreamSelectionError::Unavailable) => {
+                    break Err((503, "Upstream Overloaded"));
+                }
+            }
         };
         attempts += 1;
 
         let request_budget = base_request_deadline
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
         if request_timeout_ms.is_some() && request_budget.is_none() {
-            return Err((408, "Request Timeout"));
+            break Err((408, "Request Timeout"));
         }
         // ⌛ `lb_try_duration` only gates the start of an attempt (the check at
         // the top of this loop), exactly as on H1/H2 and in Caddy. Bounding the
         // attempt's own timers by it turned an origin that answered late into
         // a 504 and cut event streams at the budget.
-        let mut peer = PingclairProxy::build_http_peer(
+        let mut peer = match PingclairProxy::build_http_peer(
             &upstream,
             proxy_config,
             request_budget,
             request_budget,
             tls_policy,
-        )
-        .map_err(|_| (500, "Upstream Peer Configuration Error"))?;
+        ) {
+            Ok(peer) => peer,
+            Err(_) => break Err((500, "Upstream Peer Configuration Error")),
+        };
         crate::outbound_proxy_protocol::apply_outbound_proxy_protocol(
             &mut peer,
             proxy_config,
@@ -7124,7 +7183,7 @@ async fn reverse_proxy_upstream(
                 if crate::retry::permits_another_attempt(&retry_policy, attempts, retry_deadline) {
                     continue;
                 }
-                return Err((502, "Upstream Connect Failed"));
+                break Err((502, "Upstream Connect Failed"));
             }
         };
         let upstream_is_h2 = matches!(&session, HttpSession::H2(_));
@@ -7141,13 +7200,15 @@ async fn reverse_proxy_upstream(
             if crate::retry::permits_another_attempt(&retry_policy, attempts, retry_deadline) {
                 continue;
             }
-            return Err((502, "TLS H2 Upstream Negotiation Failed"));
+            break Err((502, "TLS H2 Upstream Negotiation Failed"));
         }
 
         // 📤 Builds the upstream request with every middleware rewrite already applied.
         let mut up_req =
-            RequestHeader::build(upstream_method.clone(), upstream_uri.as_bytes(), None)
-                .map_err(|_| (400, "Bad Request"))?;
+            match RequestHeader::build(upstream_method.clone(), upstream_uri.as_bytes(), None) {
+                Ok(req) => req,
+                Err(_) => break Err((400, "Bad Request")),
+            };
 
         // 🏷️ Forwards the name the client asked for, because that is the name
         // the origin routes by.
@@ -7169,9 +7230,12 @@ async fn reverse_proxy_upstream(
         } else {
             downstream_host
         };
-        up_req
+        if up_req
             .insert_header(http::header::HOST, forwarded_host)
-            .map_err(|_| (502, "Upstream Request Error"))?;
+            .is_err()
+        {
+            break Err((502, "Upstream Request Error"));
+        }
 
         // 🧹 Forward the mutable policy header map so an authorizing
         // subrequest's identity fields reach the backend on H3 too.
@@ -7235,6 +7299,13 @@ async fn reverse_proxy_upstream(
             }
             None => {}
         }
+
+        // 🧊 Prepare conditional/range/HEAD headers for cache fill or revalidation,
+        // right before `header_up` and automatic forwarding headers (matching `proxy_h2.rs`).
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.prepare_upstream_request(&mut up_req);
+        }
+        let wire_method = up_req.method.clone();
 
         // 🧩 Resolves configured upstream header placeholders for each selected peer.
         if let Some(config) = &proxy_config {
@@ -7370,14 +7441,12 @@ async fn reverse_proxy_upstream(
         // the origin, so the three transports hand over the same field (#256).
         crate::http_policy::trim_pingora_request_padding(&mut up_req);
 
-        session
-            .write_request_header(Box::new(up_req))
-            .await
-            .map_err(|error| {
-                tracing::error!("❌ H3 upstream write header failed: {}", error);
-                resp_tx.note_upstream_failure(&error);
-                (502, "Upstream Write Failed")
-            })?;
+        if let Err(error) = session.write_request_header(Box::new(up_req)).await {
+            tracing::error!("❌ H3 upstream write header failed: {}", error);
+            resp_tx.note_upstream_failure(&error);
+            session.shutdown().await;
+            break Err((502, "Upstream Write Failed"));
+        }
 
         // 🌊 Streams request chunks after the upstream has accepted the headers.
         let mut counted = 0u64;
@@ -7467,7 +7536,7 @@ async fn reverse_proxy_upstream(
             tracing::error!("❌ H3 upstream finish body failed: {}", error);
             resp_tx.note_upstream_failure(&error);
             session.shutdown().await;
-            return Err((502, "Upstream Write Failed"));
+            break Err((502, "Upstream Write Failed"));
         }
 
         // 📥 Reads upstream response metadata before committing an H3 response.
@@ -7493,7 +7562,7 @@ async fn reverse_proxy_upstream(
                 tracing::error!("❌ H3 upstream read response header failed: {}", error);
                 resp_tx.note_upstream_failure(&error);
                 session.shutdown().await;
-                return Err((502, "Upstream Read Failed"));
+                break Err((502, "Upstream Read Failed"));
             }
             let status = session
                 .response_header()
@@ -7510,7 +7579,7 @@ async fn reverse_proxy_upstream(
                         admission.report_failure();
                     }
                     session.shutdown().await;
-                    return Err((502, "Unexpected Upstream Upgrade"));
+                    break Err((502, "Unexpected Upstream Upgrade"));
                 }
                 // 🛡️ Each interim read is cheap for the upstream, so an
                 // origin that never stops sending them would hold this
@@ -7558,10 +7627,14 @@ async fn reverse_proxy_upstream(
                         admission.report_failure();
                     }
                     session.shutdown().await;
-                    return Err((502, "Too Many Interim Responses"));
+                    break Err((502, "Too Many Interim Responses"));
                 }
-                _ => break status,
+                _ => break Ok(status),
             }
+        };
+        let upstream_status = match upstream_status {
+            Ok(status) => status,
+            Err(err) => break Err(err),
         };
         if let Some(admission) = &mut admission {
             admission.report_status(upstream_status);
@@ -7584,7 +7657,7 @@ async fn reverse_proxy_upstream(
             None => (upstream_uri.as_str(), None),
         };
         let facts = crate::retry::AttemptFacts {
-            upstream_method: &upstream_method,
+            upstream_method: &wire_method,
             upstream_path,
             upstream_query,
             host: client_header
@@ -7629,7 +7702,35 @@ async fn reverse_proxy_upstream(
             continue;
         }
 
-        break (session, peer, base_request_deadline, admission);
+        break Ok((session, peer, base_request_deadline, admission));
+    };
+
+    let (mut session, peer, mut request_deadline, _upstream_admission) = match upstream_exchange {
+        Ok(exchange) => exchange,
+        Err(err) => {
+            if let Some(mut driver) = cache_driver.take()
+                && driver.on_upstream_error()
+            {
+                return Box::pin(serve_h3_cached_response(
+                    driver,
+                    state,
+                    route_index,
+                    proxy_config,
+                    client_header,
+                    effective_uri,
+                    verified_client_ip,
+                    request_id,
+                    response_policy,
+                    stream_id,
+                    resp_tx,
+                    base_request_deadline,
+                    request_vars,
+                    standalone_response_handlers,
+                ))
+                .await;
+            }
+            return Err(err);
+        }
     };
 
     // 🚨 A 5xx from a site route may hand the same request to a
@@ -7647,6 +7748,9 @@ async fn reverse_proxy_upstream(
         && (500..=599).contains(&status)
         && let Some((_error_route, error_proxy_index)) = state.error_proxy_for_status(status)
     {
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.disable_for_error_route();
+        }
         session.shutdown().await;
         return Box::pin(reverse_proxy_upstream(
             proxy,
@@ -7674,6 +7778,57 @@ async fn reverse_proxy_upstream(
             standalone_response_handlers,
         ))
         .await;
+    }
+
+    // 🧊 Run cache admission, `304` revalidation, and `stale-if-error` before
+    // building downstream headers so `private="..."`/`no-cache="..."` removals
+    // and revalidated hits match H1/H2.
+    let mut sanitized_cache_header: Option<Box<pingora_http::ResponseHeader>> = None;
+    let mut ignore_downstream_range = false;
+    if let Some(driver) = cache_driver.as_mut()
+        && let Some(raw_resp) = session.response_header()
+    {
+        let mut cache_resp = raw_resp.clone();
+        for name in crate::http_policy::connection_named_fields(&cache_resp.headers) {
+            cache_resp.remove_header(name.as_ref());
+        }
+        match driver
+            .on_upstream_response_header(client_header, &cache_resp, false)
+            .await
+        {
+            crate::h3_cache::UpstreamHeaderOutcome::ServeCachedHit => {
+                if status == http::StatusCode::NOT_MODIFIED.as_u16() {
+                    connector.release_http_session(session, &peer, None).await;
+                } else {
+                    session.shutdown().await;
+                }
+                let driver = cache_driver.take().ok_or((500, "Cache State Missing"))?;
+                return Box::pin(serve_h3_cached_response(
+                    driver,
+                    state,
+                    route_index,
+                    proxy_config,
+                    client_header,
+                    effective_uri,
+                    verified_client_ip,
+                    request_id,
+                    response_policy,
+                    stream_id,
+                    resp_tx,
+                    request_deadline,
+                    request_vars,
+                    standalone_response_handlers,
+                ))
+                .await;
+            }
+            crate::h3_cache::UpstreamHeaderOutcome::Continue {
+                sanitized_header,
+                ignore_downstream_range: ignore_range,
+            } => {
+                sanitized_cache_header = sanitized_header;
+                ignore_downstream_range = ignore_range;
+            }
+        }
     }
 
     let response_streaming = session
@@ -7793,6 +7948,9 @@ async fn reverse_proxy_upstream(
                             root,
                             "⚠️ H3 proxy response file server found no file; raising a routable 404"
                         );
+                        if let Some(driver) = cache_driver.as_mut() {
+                            driver.disable_for_error_route();
+                        }
                         session.shutdown().await;
                         return Err((404, "Not Found"));
                     }
@@ -7804,7 +7962,7 @@ async fn reverse_proxy_upstream(
             }
         }
     }
-    let effective_status = if intercept_file.is_some() {
+    let mut effective_status = if intercept_file.is_some() {
         200
     } else {
         intercept_status.unwrap_or(upstream_status)
@@ -7813,8 +7971,39 @@ async fn reverse_proxy_upstream(
         && intercept_file.is_none()
         && state.intercepts_error_status(effective_status)
     {
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.disable_for_error_route();
+        }
         session.shutdown().await;
         return Err((effective_status, error_reason(effective_status)));
+    }
+
+    // 🧊 Apply downstream conditional (`304`) and byte-range (`206`/`416`) filtering
+    // when the cache layer stripped those headers from the upstream request.
+    let upstream_version = session.response_header().map(|resp| resp.version);
+    let mut effective_resp = sanitized_cache_header
+        .map(|header| *header)
+        .or_else(|| session.response_header().cloned());
+    let mut cache_header_only = false;
+    let mut range_plan = crate::h3_cache::RangePlan::new(pingora_proxy::RangeType::None, 0);
+    if intercept_file.is_none()
+        && intercept_replacement.is_none()
+        && cache_driver
+            .as_deref()
+            .is_some_and(crate::h3_cache::H3CacheDriver::upstream_headers_mutated)
+        && let Some(resp) = effective_resp.as_mut()
+    {
+        let _ = resp.set_status(
+            http::StatusCode::from_u16(effective_status).unwrap_or(http::StatusCode::OK),
+        );
+        let (header_only, plan) = crate::h3_cache::apply_conditional_and_range(
+            client_header,
+            resp,
+            !ignore_downstream_range,
+        );
+        effective_status = resp.status.as_u16();
+        cache_header_only = header_only;
+        range_plan = plan;
     }
 
     // 🧾 A `Trailer:` announcement is not an invalid response (RFC 9112
@@ -7826,7 +8015,7 @@ async fn reverse_proxy_upstream(
 
     let intercept_vars = eval_vars.as_ref().unwrap_or(request_vars);
     let mut hdrs = Vec::new();
-    if let Some(resp) = session.response_header() {
+    if let Some(resp) = effective_resp.as_ref() {
         if let Some(stream) = &intercept_file {
             hdrs.push(quiche::h3::Header::new(b":status", b"200"));
             hdrs.push(quiche::h3::Header::new(
@@ -7918,16 +8107,16 @@ async fn reverse_proxy_upstream(
     // the upstream's own value, and describing the version we received the
     // response over rather than the H3 we are about to answer with.
     if !effective_policy.suppresses_via()
-        && let Some(resp) = session.response_header()
+        && let Some(version) = upstream_version
     {
         hdrs.push(quiche::h3::Header::new(
             b"via",
-            crate::http_policy::via_value(resp.version).as_bytes(),
+            crate::http_policy::via_value(version).as_bytes(),
         ));
     }
     apply_h3_response_policy(&mut hdrs, &effective_policy, request_id, Some(state));
     // 🌊 Run `replace_status` prefix scan and `replace` eligibility before header encoding (#360).
-    let bodiless = client_header.method == http::Method::HEAD;
+    let bodiless = client_header.method == http::Method::HEAD || cache_header_only;
     let mut response_buffer = state
         .proxy_buffering_at(proxy_index)
         .unwrap_or_default()
@@ -8103,12 +8292,14 @@ async fn reverse_proxy_upstream(
 
     let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
 
-    send_headers(resp_tx, stream_id, hdrs, false).await;
-
     // 🌊 A response-subroute file is a controlled takeover: stream the
     // bounded local body and tear down the unused upstream response instead
     // of making file progress depend on upstream body callbacks.
     if let Some(mut stream) = intercept_file {
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.disable_for_error_route();
+        }
+        send_headers(resp_tx, stream_id, hdrs, false).await;
         let mut fin_sent = false;
         while let Some(chunk) = stream
             .read_chunk()
@@ -8135,10 +8326,80 @@ async fn reverse_proxy_upstream(
         return Ok(());
     }
 
+    // 🧊 On a bodyless client answer (`HEAD`, conditional `304`, or `416`) whose
+    // upstream request was upgraded to `GET` to fill the cache, send the H3
+    // headers with FIN immediately and still drain the upstream body into storage.
+    if cache_header_only {
+        send_headers(resp_tx, stream_id, hdrs, true).await;
+        let mut clean = pre_clean;
+        let upstream_mutated = cache_driver
+            .as_deref()
+            .is_some_and(crate::h3_cache::H3CacheDriver::upstream_headers_mutated);
+        let drain_for_cache = cache_driver
+            .as_deref()
+            .is_some_and(crate::h3_cache::H3CacheDriver::is_miss_streaming);
+        if drain_for_cache {
+            if clean && !upstream_eof {
+                loop {
+                    if request_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        tracing::warn!(
+                            "⏱️ H3 whole-request timeout reached while draining cache fill body"
+                        );
+                        clean = false;
+                        break;
+                    }
+                    match session.read_response_body().await {
+                        Ok(Some(bytes)) => {
+                            if let Some(driver) = cache_driver.as_mut() {
+                                driver.on_upstream_body_chunk(&bytes).await;
+                                if !driver.is_miss_streaming() {
+                                    // 📏 Caching was disabled mid-stream (for example
+                                    // `max_size` exceeded); stop draining a body the
+                                    // bodyless client will never receive.
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::error!(
+                                "❌ H3 upstream read body failed while filling cache: {error}"
+                            );
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(driver) = cache_driver.as_mut() {
+                driver.on_upstream_eof(clean).await;
+            }
+        }
+        // 🔒 Never return an undrained `GET`-upgraded session to the keepalive pool.
+        if clean
+            && (drain_for_cache
+                || (!upstream_mutated && client_header.method == http::Method::HEAD))
+        {
+            connector.release_http_session(session, &peer, None).await;
+        } else {
+            session.shutdown().await;
+        }
+        return Ok(());
+    }
+
+    send_headers(resp_tx, stream_id, hdrs, false).await;
+
     // 🌊 Streams the upstream response without committing the final H3 frame early.
     let mut clean = pre_clean;
     let mut replacement_sent = false;
     for chunk in prefetched_chunks {
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.on_upstream_body_chunk(&chunk).await;
+        }
+        let Some(chunk) = range_plan.filter_chunk(chunk) else {
+            continue;
+        };
         match transform_h3_chunk(&mut rewriter, &mut encoder, Some(chunk), false) {
             Ok(Some(bytes)) => {
                 pace_h3_body(&mut download_pacer, request_deadline, bytes.len()).await?;
@@ -8157,6 +8418,11 @@ async fn reverse_proxy_upstream(
             match session.read_response_body().await {
                 Ok(Some(bytes)) => {
                     if let Some(replacement) = &intercept_replacement {
+                        // 🧭 Feed raw upstream bytes into the cache before emitting
+                        // the replacement so hits re-evaluate `handle_response` like H1/H2.
+                        if let Some(driver) = cache_driver.as_mut() {
+                            driver.on_upstream_body_chunk(&bytes).await;
+                        }
                         // 🧭 The static replacement is emitted once; upstream
                         // chunks are drained and discarded so memory stays
                         // bounded by the replacement, not the upstream body.
@@ -8184,6 +8450,12 @@ async fn reverse_proxy_upstream(
                         None => Some(bytes),
                     };
                     let Some(bytes) = outgoing else { continue };
+                    if let Some(driver) = cache_driver.as_mut() {
+                        driver.on_upstream_body_chunk(&bytes).await;
+                    }
+                    let Some(bytes) = range_plan.filter_chunk(bytes) else {
+                        continue;
+                    };
                     let bytes =
                         match transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), false) {
                             Ok(Some(out)) => out,
@@ -8240,31 +8512,47 @@ async fn reverse_proxy_upstream(
     // client a body that is short but framed as complete — a worse failure
     // than the truncation the error path already reports.
     if let Some(bytes) = response_buffer.as_mut().and_then(|buffer| buffer.finish()) {
-        match transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), false) {
-            Ok(Some(bytes)) => {
-                let delay = download_pacer
-                    .as_mut()
-                    .and_then(|pacer| pacer.delay_for(bytes.len()));
-                match delay {
-                    Some(delay)
-                        if request_deadline
-                            .is_some_and(|deadline| Instant::now() + delay >= deadline) =>
-                    {
-                        tracing::warn!(
-                            "⏱️ H3 whole-request timeout reached before the buffered response could be sent"
-                        );
-                        clean = false;
+        if let Some(driver) = cache_driver.as_mut() {
+            driver.on_upstream_body_chunk(&bytes).await;
+        }
+        if let Some(bytes) = range_plan.filter_chunk(bytes) {
+            match transform_h3_chunk(&mut rewriter, &mut encoder, Some(bytes), false) {
+                Ok(Some(bytes)) => {
+                    let delay = download_pacer
+                        .as_mut()
+                        .and_then(|pacer| pacer.delay_for(bytes.len()));
+                    match delay {
+                        Some(delay)
+                            if request_deadline
+                                .is_some_and(|deadline| Instant::now() + delay >= deadline) =>
+                        {
+                            tracing::warn!(
+                                "⏱️ H3 whole-request timeout reached before the buffered response could be sent"
+                            );
+                            clean = false;
+                        }
+                        Some(delay) => {
+                            tokio::time::sleep(delay).await;
+                            send_body(resp_tx, stream_id, bytes, false).await;
+                        }
+                        None => send_body(resp_tx, stream_id, bytes, false).await,
                     }
-                    Some(delay) => {
-                        tokio::time::sleep(delay).await;
-                        send_body(resp_tx, stream_id, bytes, false).await;
-                    }
-                    None => send_body(resp_tx, stream_id, bytes, false).await,
+                }
+                Ok(None) => {}
+                Err((_, msg)) => {
+                    tracing::warn!("🚫 H3 buffered compression/rewrite failed: {msg}");
+                    clean = false;
                 }
             }
+        }
+    }
+
+    if clean && let Some(footer) = range_plan.finish() {
+        match transform_h3_chunk(&mut rewriter, &mut encoder, Some(footer), false) {
+            Ok(Some(bytes)) => send_body(resp_tx, stream_id, bytes, false).await,
             Ok(None) => {}
             Err((_, msg)) => {
-                tracing::warn!("🚫 H3 buffered compression/rewrite failed: {msg}");
+                tracing::warn!("🚫 H3 range footer transform failed: {msg}");
                 clean = false;
             }
         }
@@ -8279,6 +8567,11 @@ async fn reverse_proxy_upstream(
                 clean = false;
             }
         }
+    }
+
+    // 🧊 Commit complete misses or discard truncated entries before finishing downstream.
+    if let Some(driver) = cache_driver.as_mut() {
+        driver.on_upstream_eof(clean).await;
     }
 
     let mut response_trailers = None;
@@ -8335,6 +8628,9 @@ async fn reverse_proxy_upstream(
 
     Ok(())
 }
+
+mod cached_response;
+use cached_response::serve_h3_cached_response;
 
 // MARK: - Response channel helpers
 

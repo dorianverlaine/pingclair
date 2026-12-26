@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### 🧊 Response cache on HTTP/3 (#297)
+
+Wired the shared `pingora_cache` response cache into the HTTP/3 reverse-proxy path (`pingclair-proxy/src/h3_cache.rs` and `quic.rs`), sharing the existing in-memory store, LRU budget, single-flight lock, predictor, route scopes, and Admin `/cache/purge` API with HTTP/1.1 and HTTP/2. Extracted transport-neutral cache eligibility, freshness, age accounting, and `Vary` variance logic into `pingclair-proxy/src/cache_policy.rs`, aligned `cache_key_callback` host resolution on `request_authority` across all three transports, and added streaming conditional (`304`), byte-range (`206`/`416`), `HEAD` cold-miss fill, `private="..."`/`no-cache="..."` header stripping, `header_down`, and per-client `encode` support on HTTP/3.
+
 ### 🛡️ Security hardening and breaking fail-closed defaults
 
 Remediated the 2026-12-25 security audit across HTTP/1.1, HTTP/2, HTTP/3, PROXY protocol, static file serving, Admin API, TLS/ACME, FastCGI, L4 DNS policy, and CI supply-chain controls. Several unsafe defaults now fail closed at compile or load time; review the migration notes below before upgrading:

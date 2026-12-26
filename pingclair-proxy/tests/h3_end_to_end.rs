@@ -138,7 +138,7 @@ mod uri_placeholders;
 #[path = "h3_end_to_end/body_length.rs"]
 mod body_length;
 
-// 🧊 HTTP/3 does not use the response cache, which the docs state.
+// 🧊 HTTP/3 shares the response cache with HTTP/1.1 and HTTP/2.
 #[path = "h3_end_to_end/cache_parity.rs"]
 mod cache_parity;
 
