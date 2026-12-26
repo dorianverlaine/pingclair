@@ -1148,9 +1148,9 @@ mod tests {
         std::fs::write(&autosave, "{not valid json").unwrap();
         std::fs::write(&challenges, "{not valid json").unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let sink = captured.clone();
+        let sink = Arc::clone(&captured);
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || Sink(sink.clone()))
+            .with_writer(move || Sink(Arc::clone(&sink)))
             .with_ansi(false)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);

@@ -647,7 +647,7 @@ fn adapt_forward_auth(d: Directive) -> Result<Handler, AdapterError> {
                         });
                     } else {
                         copy_headers.push(pingclair_core::config::ForwardAuthHeaderMap {
-                            from: field.clone(),
+                            from: field,
                             to: None,
                         });
                     }
@@ -1388,7 +1388,7 @@ pub(super) fn adapt_respond(d: Directive) -> Result<Handler, AdapterError> {
         // out at load instead of in production.
         0 => {
             return Err(AdapterError::InvalidArgument(
-                d.name.clone(),
+                d.name,
                 "needs a status code, a body, or both (`respond 200`, \
                  `respond \"ok\"`, `respond \"nope\" 403`)"
                     .into(),

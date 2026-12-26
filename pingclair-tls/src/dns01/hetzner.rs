@@ -240,10 +240,12 @@ impl ZoneBackend for HetznerBackend {
                 let Some(raw_name) = zone.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let id = match zone.get("id") {
-                    Some(v) if v.is_u64() => v.as_u64().unwrap().to_string(),
-                    Some(v) if v.is_string() => v.as_str().unwrap().to_string(),
-                    _ => continue,
+                let Some(id) = zone.get("id").and_then(|v| {
+                    v.as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(str::to_string))
+                }) else {
+                    continue;
                 };
                 if let Ok(canon) = canonical_name(raw_name) {
                     zones.push(ZoneEntry {

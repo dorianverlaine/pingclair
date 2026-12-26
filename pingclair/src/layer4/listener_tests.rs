@@ -42,7 +42,7 @@ async fn process_quota_is_shared_and_released_across_listeners() {
             let mut listener = Listener {
                 name: address.clone(),
                 address,
-                runtime: runtime.clone(),
+                runtime: std::sync::Arc::clone(&runtime),
                 quota: Arc::new(Semaphore::new(2)),
                 socket: Some(socket),
             };

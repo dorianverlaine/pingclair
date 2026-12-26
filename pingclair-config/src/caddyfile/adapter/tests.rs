@@ -2753,7 +2753,7 @@ mod fail_closed_tests {
             );
         }
 
-        let mut sibling = config.clone();
+        let mut sibling = config;
         sibling.global.storage_path = Some("/srv/store".to_string());
         sibling.global.cert_export_dir = Some("/srv/store-export".to_string());
         crate::compiler::validate_config(&sibling)

@@ -20,7 +20,7 @@ pub(crate) fn register(
         server.add_service(Listener {
             name: format!("L4 {address}"),
             address: address.clone(),
-            runtime: runtime.clone(),
+            runtime: Arc::clone(runtime),
             quota: Arc::new(Semaphore::new(prepared.max_connections())),
             socket: Some(socket),
         });
@@ -84,11 +84,11 @@ impl Service for Listener {
             let Some(prepared) = self.runtime.0.load().get(&self.address).cloned() else {
                 continue;
             };
-            let Ok(local) = self.quota.clone().try_acquire_owned() else {
+            let Ok(local) = Arc::clone(&self.quota).try_acquire_owned() else {
                 prepared.record_admission_rejection();
                 continue;
             };
-            let Ok(global) = self.runtime.1.clone().try_acquire_owned() else {
+            let Ok(global) = Arc::clone(&self.runtime.1).try_acquire_owned() else {
                 prepared.record_admission_rejection();
                 continue;
             };

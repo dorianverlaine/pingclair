@@ -546,7 +546,7 @@ impl ConfigPublisher for RuntimeListeners {
                 .insert(listener.address.clone(), listener.proxy.clone());
             self.listener_policies
                 .write()
-                .insert(listener.address.clone(), listener.policy.clone());
+                .insert(listener.address.clone(), Arc::clone(&listener.policy));
             self.bootstrap.start(listener);
         }
         // 🔁 A reload that adds or removes `metrics` takes effect here, not at

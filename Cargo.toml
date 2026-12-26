@@ -37,6 +37,21 @@ rust-version = "1.100"
 rust_2018_idioms = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 
+[workspace.lints.clippy]
+# 🛡️ Opt-in Clippy lints enforced through `-D warnings` in CI. These catch
+# oversized async state machines, avoidable clones, locks held across `.await`,
+# leftover debug/placeholder macros, and ambiguous `.clone()` calls on `Arc`/`Rc`.
+# `unwrap_used` and `expect_used` stay out because `just clippy` checks `--all-targets`,
+# including tests and benchmarks.
+large_futures = "warn"
+redundant_clone = "warn"
+implicit_clone = "warn"
+await_holding_lock = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+clone_on_ref_ptr = "warn"
+
 [workspace.dependencies]
 # Pingora core
 pingora = "0.9"

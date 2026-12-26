@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn uncollapsed_socket_errors_would_also_read_as_local() {
         for etype in [ErrorType::SocketError, ErrorType::BindError] {
-            let error = Error::explain(etype.clone(), "hypothetical future shape");
+            let error = Error::explain(etype, "hypothetical future shape");
             assert_eq!(classify_connect_error(&error), FailureOrigin::Local);
         }
     }

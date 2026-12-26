@@ -2029,7 +2029,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                             });
                         }
                         None => {
-                            seen.insert(key, (server_idx, raw_name.to_string()));
+                            seen.insert(key, (server_idx, raw_name.clone()));
                         }
                     }
                 }
@@ -6527,7 +6527,7 @@ mod fail_closed_handler_tests {
             ),
             (
                 {
-                    let mut config = valid.clone();
+                    let mut config = valid;
                     config.subrequest.as_mut().unwrap().copy_headers.push(
                         pingclair_core::config::ForwardAuthHeaderMap {
                             from: "bad header".to_string(),
@@ -6776,7 +6776,7 @@ mod fail_closed_handler_tests {
                 "listen": ["127.0.0.1:8080"],
                 "routes": [{
                     "path": "/*",
-                    "handler": plugin_json.clone()
+                    "handler": plugin_json
                 }]
             }]
         });

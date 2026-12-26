@@ -620,7 +620,12 @@ impl FileServer {
                 encoding: enc,
                 body_len: length,
             };
-            if let Some(cached) = self.compress_cache.lock().unwrap().get(&key) {
+            if let Some(cached) = self
+                .compress_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
                 let content_length = HeaderValue::from(cached.len() as u64);
                 tracing::debug!(
                     "✅ Serving cached {} compression: {}",
@@ -689,16 +694,22 @@ impl FileServer {
                 body_len: length,
             };
             let lock = {
-                let mut map = self.in_flight.lock().unwrap();
-                map.entry(key.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                    .clone()
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(
+                    map.entry(key.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
             };
-            let guard = lock.clone().lock_owned().await;
+            let guard = Arc::clone(&lock).lock_owned().await;
 
             // Whoever held the lock before us may have populated the cache
             // while we waited — re-check before doing the work ourselves.
-            if let Some(cached) = self.compress_cache.lock().unwrap().get(&key) {
+            if let Some(cached) = self
+                .compress_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
                 let content_length = HeaderValue::from(cached.len() as u64);
                 drop(guard);
                 Self::release_inflight(&self.in_flight, &key, &lock);
@@ -1524,11 +1535,11 @@ mod serve_cache_tests {
         fs.in_flight
             .lock()
             .unwrap()
-            .insert(key.clone(), leader_lock.clone());
-        let leader_guard = leader_lock.clone().lock_owned().await;
+            .insert(key.clone(), Arc::clone(&leader_lock));
+        let leader_guard = Arc::clone(&leader_lock).lock_owned().await;
 
         // A concurrent request must now block on the in-flight lock...
-        let fs2 = fs.clone();
+        let fs2 = Arc::clone(&fs);
         let mut follower = tokio::spawn(async move {
             fs2.serve("/big.txt", None, Some("gzip"))
                 .await

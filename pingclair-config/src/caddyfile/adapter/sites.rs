@@ -625,7 +625,7 @@ pub(super) fn adapt_server(
                     if inline_path_matcher {
                         let path = handler_d.drop_first_arg().unwrap_or_default();
                         let route_matcher = Matcher::Path(PathMatcher {
-                            patterns: vec![path.clone()],
+                            patterns: vec![path],
                         });
                         let handler = adapt_handler(handler_d, &server.matchers, order)?;
                         add_route(&mut server, Some(route_matcher), handler);

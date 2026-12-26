@@ -221,13 +221,13 @@ impl AliDnsProvider {
         // 🔒 The guard is taken after the await and dropped before returning:
         // no parking_lot lock is held across a network call.
         let mut guard = self.zones.write();
-        Ok(guard.get_or_insert(loaded).clone())
+        Ok(Arc::clone(guard.get_or_insert(loaded)))
     }
 
     /// 🔄 Replaces the cached zone list, for a zone added after the first read.
     async fn reload_zones(&self) -> Result<Arc<HashSet<String>>, DnsError> {
         let loaded = self.load_zones().await?;
-        *self.zones.write() = Some(loaded.clone());
+        *self.zones.write() = Some(Arc::clone(&loaded));
         Ok(loaded)
     }
 

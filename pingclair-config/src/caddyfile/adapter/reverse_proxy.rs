@@ -676,7 +676,7 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                                     }
                                 }
                             }
-                            proxy.upstreams.push(address.clone());
+                            proxy.upstreams.push(address);
                             proxy.upstream_options.push(upstream);
                         }
                     } else {
@@ -692,7 +692,7 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                         ) {
                             proxy.upstreams.push(address.clone());
                             proxy.upstream_options.push(ProxyUpstreamConfig {
-                                address: address.clone(),
+                                address,
                                 weight: 1,
                                 backup: false,
                             });

@@ -177,7 +177,7 @@ fn concurrent_admission_cannot_overbook_and_drop_returns_capacity() {
 #[test]
 fn replacement_and_eviction_return_body_capacity() {
     let budget = Budget::new(10);
-    let mut first = BodyCache::new(budget.clone());
+    let mut first = BodyCache::new(std::sync::Arc::clone(&budget));
     let mut second = BodyCache::new(budget);
     first.insert(key("a"), Bytes::from_static(b"12345678"));
     first.insert(key("a"), Bytes::from_static(b"12"));

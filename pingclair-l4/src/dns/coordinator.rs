@@ -119,7 +119,7 @@ pub(super) async fn run(runtime: &DnsRuntime, stop: impl Future<Output = ()> + S
             });
             for pool in next.iter() {
                 if !entries.iter().any(|entry| Arc::ptr_eq(pool, &entry.pool)) {
-                    entries.push(Entry::new(pool.clone()));
+                    entries.push(Entry::new(Arc::clone(pool)));
                 }
             }
             active = next;
@@ -146,7 +146,7 @@ pub(super) async fn run(runtime: &DnsRuntime, stop: impl Future<Output = ()> + S
                 *entry.pool.cancel.lock().expect("DNS job cancellation") = Some(cancel.clone());
                 entry.cancel = Some(cancel);
                 entry.last_start = Some(now);
-                let pool = entry.pool.clone();
+                let pool = Arc::clone(&entry.pool);
                 jobs.spawn(async move {
                     let result = pool.resolver.lookup(receiver).await;
                     (pool, result)

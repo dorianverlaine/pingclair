@@ -175,7 +175,7 @@ impl ResourceGuardedProxy {
                         let _ = poll_fn(|cx| connection.poll_closed(cx)).await;
                         return None;
                     }
-                    stream = server::HttpSession::from_h2_conn(&mut connection, digest.clone()) => stream,
+                    stream = server::HttpSession::from_h2_conn(&mut connection, Arc::clone(&digest)) => stream,
                 };
                 let accepted = stream.ok()??;
                 let stream = match accepted {
@@ -184,7 +184,7 @@ impl ResourceGuardedProxy {
                     server::H2Accept::Session(stream) => stream,
                     server::H2Accept::Rejected => continue,
                 };
-                let proxy = self.proxy.clone();
+                let proxy = Arc::clone(&self.proxy);
                 let shutdown = shutdown.clone();
                 // ⏱️ Pingora cannot time an HTTP/2 request body it proxies, so
                 // each stream runs under a watch that can; see `H2BodyWatch`.
@@ -198,9 +198,7 @@ impl ResourceGuardedProxy {
         }
 
         if custom || matches!(stream.selected_alpn_proto(), Some(ALPN::Custom(_))) {
-            return self
-                .proxy
-                .clone()
+            return Arc::clone(&self.proxy)
                 .process_custom_session(stream, shutdown)
                 .await;
         }

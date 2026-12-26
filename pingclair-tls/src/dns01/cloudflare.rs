@@ -482,7 +482,7 @@ mod tests {
                     return;
                 };
                 let count = match &mode {
-                    Mode::AlwaysFailing(count) => Some(count.clone()),
+                    Mode::AlwaysFailing(count) => Some(Arc::clone(count)),
                     _ => None,
                 };
                 let silent = matches!(mode, Mode::Silent);
@@ -631,7 +631,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_delete_does_not_forget_the_record() {
         let deletes = Arc::new(AtomicUsize::new(0));
-        let base = mock_api(Mode::AlwaysFailing(deletes.clone())).await;
+        let base = mock_api(Mode::AlwaysFailing(Arc::clone(&deletes))).await;
         let provider = CloudflareProvider::with_api_base("test-token".to_string(), base).unwrap();
 
         let handle = "zone123/record456".to_string();

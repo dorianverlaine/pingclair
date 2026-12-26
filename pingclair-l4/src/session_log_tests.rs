@@ -36,9 +36,8 @@ async fn cancellation_logs_once_and_unchanged_destinations_reuse_the_writer() {
     ));
     let (_client, stream) = duplex(1);
     {
-        let connection = first
-            .clone()
-            .serve(stream, "127.0.0.1:1234".parse().unwrap());
+        let connection =
+            std::sync::Arc::clone(&first).serve(stream, "127.0.0.1:1234".parse().unwrap());
         tokio::pin!(connection);
         // ⏳ Poll the future into preread, then drop its owner to cancel it.
         assert!(

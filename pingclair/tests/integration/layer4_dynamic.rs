@@ -166,7 +166,7 @@ async fn retained(stream: &mut TcpStream) {
 async fn dns_updates_reload_and_failures_preserve_existing_streams() {
     timeout(Duration::from_secs(60), async {
         let mode = Arc::new(AtomicU8::new(0));
-        let dns = controlled(mode.clone()).await;
+        let dns = controlled(std::sync::Arc::clone(&mode)).await;
         let (first, second) = origins().await;
         let origin = first.local_addr().unwrap();
         let local = AsyncListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,7 +291,7 @@ async fn dns_updates_reload_and_failures_preserve_existing_streams() {
 async fn dns_transient_failures_cannot_extend_the_stale_deadline() {
     timeout(Duration::from_secs(30), async {
         let mode = Arc::new(AtomicU8::new(1));
-        let dns = controlled(mode.clone()).await;
+        let dns = controlled(std::sync::Arc::clone(&mode)).await;
         let first = AsyncListener::bind("127.0.0.1:0").await.unwrap();
         let origin = first.local_addr().unwrap();
         let _origin = Echo::new(first, b'A');

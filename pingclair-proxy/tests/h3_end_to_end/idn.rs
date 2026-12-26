@@ -48,7 +48,7 @@ async fn verified_h3_request(
         .map_err(|e| format!("connect: {e}"))?;
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut sent = false;
     let mut request_stream: Option<u64> = None;

@@ -281,7 +281,7 @@ where
         .header_read_timeout(header_read_timeout)
         .serve_connection(
             io,
-            service_fn(move |req| handle_request(req, state.clone(), peer_addr)),
+            service_fn(move |req| handle_request(req, Arc::clone(&state), peer_addr)),
         );
     tokio::time::timeout(connection_timeout, serving).await
 }
@@ -334,7 +334,7 @@ pub async fn run_admin_server(
 
         // 🛡️ Acquire before spawning so a flood of connections cannot pile up
         // waiting tasks; when the cap is reached, drop the socket immediately.
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
             tracing::warn!(
                 %peer_addr,
                 max_connections = MAX_ADMIN_CONNECTIONS,
@@ -346,10 +346,10 @@ pub async fn run_admin_server(
 
         let io = TokioIo::new(stream);
         let state = Arc::new(AdminState {
-            shutdown: options.shutdown.clone(),
+            shutdown: Arc::clone(&options.shutdown),
             autosave: options.autosave.clone(),
             publisher: options.publisher.clone(),
-            policy: options.policy.clone(),
+            policy: Arc::clone(&options.policy),
         });
 
         tokio::task::spawn(async move {
@@ -576,11 +576,11 @@ async fn handle_request_inner(
             // (#45). `metrics { disable_openmetrics }` describes the same fact
             // from the configuration side.
             let buffer = pingclair_proxy::metrics::gather();
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "text/plain; version=0.0.4")
-                .body(Full::new(Bytes::from(buffer)))
-                .unwrap())
+            Ok(build_response(
+                StatusCode::OK,
+                "text/plain; version=0.0.4",
+                buffer,
+            ))
         }
         (&Method::GET, path) if path == "/config" || path == "/config/" => {
             // 🧭 Exports the active document for reading or traversal.
@@ -632,11 +632,7 @@ async fn handle_request_inner(
                 .map(|address| serde_json::json!({ "address": address }))
                 .collect();
             let json = serde_json::to_string(&upstreams).unwrap_or_else(|_| "[]".to_string());
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from(json)))
-                .unwrap())
+            Ok(build_response(StatusCode::OK, "application/json", json))
         }
         // 🗄️ Read-only view of the shared response store. Answers the two
         // questions an operator has when caching misbehaves: how full is it,
@@ -644,11 +640,7 @@ async fn handle_request_inner(
         (&Method::GET, path) if path == "/cache" || path == "/cache/" => {
             let json = serde_json::to_string_pretty(&pingclair_proxy::server::cache_status())
                 .unwrap_or_default();
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(Full::new(Bytes::from(json)))
-                .unwrap())
+            Ok(build_response(StatusCode::OK, "application/json", json))
         }
         // 🧹 Drops one stored response, addressed by the same host and target
         // the request path uses. Deliberately not a "purge everything" button:
@@ -869,11 +861,7 @@ async fn handle_request_inner(
                 }
             };
             match serde_json::to_string_pretty(&config) {
-                Ok(json) => Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(Full::new(Bytes::from(json)))
-                    .unwrap()),
+                Ok(json) => Ok(build_response(StatusCode::OK, "application/json", json)),
                 Err(error) => Ok(response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("Serialization error: {error}"),
@@ -885,7 +873,7 @@ async fn handle_request_inner(
             // 🛑 Answer the request first, then ask the process supervisor to
             // run the same graceful path as SIGTERM. A hard exit here cut the
             // connection before the client ever saw the response.
-            let shutdown = shutdown.clone();
+            let shutdown = Arc::clone(shutdown);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 shutdown.notify_one();
@@ -1632,11 +1620,24 @@ async fn read_bounded_body(req: Request<hyper::body::Incoming>) -> Result<Bytes,
     Ok(Bytes::from(collected))
 }
 
+fn build_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: impl Into<Bytes>,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(content_type),
+    );
+    resp
+}
+
 fn response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap()
+    let mut resp = Response::new(Full::new(Bytes::from(body.to_string())));
+    *resp.status_mut() = status;
+    resp
 }
 
 #[cfg(test)]
@@ -1923,10 +1924,10 @@ mod admin_limits_tests {
         let server_task = tokio::spawn(run_admin_server(
             listener,
             AdminServerOptions {
-                shutdown: state.shutdown.clone(),
+                shutdown: Arc::clone(&state.shutdown),
                 autosave: None,
                 publisher: None,
-                policy: state.policy.clone(),
+                policy: Arc::clone(&state.policy),
             },
         ));
 

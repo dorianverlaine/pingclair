@@ -549,7 +549,7 @@ async fn h3_attempt(
         .map_err(|e| format!("connect: {e}"))?;
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut sent = false;
     let mut request_stream: Option<u64> = None;
@@ -1668,7 +1668,7 @@ async fn h3_raw_stream(server: SocketAddr, frame: &[u8]) -> Result<Option<u64>, 
         .map_err(|e| format!("connect: {e}"))?;
 
     let mut out = [0u8; 1350];
-    let mut buf = [0u8; 65535];
+    let mut buf = vec![0u8; 65535];
     let mut sent = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
 
@@ -2465,7 +2465,7 @@ async fn h3_session_resumes(server: SocketAddr, sni: &str) -> bool {
         }
 
         let mut out = [0u8; 1350];
-        let mut buf = [0u8; 65535];
+        let mut buf = vec![0u8; 65535];
         // ⏳ Long enough for the server's NewSessionTicket, which arrives after
         // the handshake completes rather than as part of it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

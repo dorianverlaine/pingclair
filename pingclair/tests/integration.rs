@@ -1724,15 +1724,15 @@ async fn test_a_response_phase_failure_never_replays_a_request_body() {
     let get_hits = Arc::new(AtomicUsize::new(0));
     let post_bytes = Arc::new(AtomicUsize::new(0));
 
-    let origin_post = post_hits.clone();
-    let origin_get = get_hits.clone();
-    let origin_bytes = post_bytes.clone();
+    let origin_post = Arc::clone(&post_hits);
+    let origin_get = Arc::clone(&get_hits);
+    let origin_bytes = Arc::clone(&post_bytes);
     let upstream_task = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let origin_post = origin_post.clone();
-            let origin_get = origin_get.clone();
-            let origin_bytes = origin_bytes.clone();
+            let origin_post = Arc::clone(&origin_post);
+            let origin_get = Arc::clone(&origin_get);
+            let origin_bytes = Arc::clone(&origin_bytes);
             tokio::spawn(async move {
                 // 🔁 One connection serves several requests, because the whole
                 // failure depends on the proxy having a *reused* upstream
@@ -1906,20 +1906,20 @@ async fn test_bounded_upstream_status_retry_preserves_request_body_safety() {
     let connect_hits = Arc::new(AtomicUsize::new(0));
     let slow_deadline_hits = Arc::new(AtomicUsize::new(0));
     let counters = [
-        success_hits.clone(),
-        capped_hits.clone(),
-        deadline_hits.clone(),
-        post_hits.clone(),
-        put_hits.clone(),
-        connect_hits.clone(),
-        slow_deadline_hits.clone(),
+        Arc::clone(&success_hits),
+        Arc::clone(&capped_hits),
+        Arc::clone(&deadline_hits),
+        Arc::clone(&post_hits),
+        Arc::clone(&put_hits),
+        Arc::clone(&connect_hits),
+        Arc::clone(&slow_deadline_hits),
     ];
-    let observed_put_bytes = put_bytes.clone();
+    let observed_put_bytes = Arc::clone(&put_bytes);
     let upstream_task = tokio::spawn(async move {
         loop {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let counters = counters.clone();
-            let observed_put_bytes = observed_put_bytes.clone();
+            let observed_put_bytes = Arc::clone(&observed_put_bytes);
             tokio::spawn(async move {
                 let mut request =
                     read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(2)).await;
@@ -2150,9 +2150,9 @@ async fn test_overload_and_circuit_breaker_fail_fast_and_survive_reload() {
     let capacity_hits = Arc::new(AtomicUsize::new(0));
     let circuit_hits = Arc::new(AtomicUsize::new(0));
     let counters = (
-        queue_hits.clone(),
-        capacity_hits.clone(),
-        circuit_hits.clone(),
+        Arc::clone(&queue_hits),
+        Arc::clone(&capacity_hits),
+        Arc::clone(&circuit_hits),
     );
     let upstream_task = tokio::spawn(async move {
         loop {
@@ -12730,9 +12730,9 @@ impl MockFastCgi {
         ));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread_response = response.clone();
-        let thread_requests = requests.clone();
-        let thread_stop = stop.clone();
+        let thread_response = Arc::clone(&response);
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
         let accept_thread = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             while !thread_stop.load(Ordering::Relaxed) {
@@ -12754,8 +12754,8 @@ impl MockFastCgi {
                 stream
                     .set_nonblocking(false)
                     .expect("the accepted responder socket must block");
-                let response = thread_response.clone();
-                let requests = thread_requests.clone();
+                let response = Arc::clone(&thread_response);
+                let requests = Arc::clone(&thread_requests);
                 thread::spawn(move || {
                     let _ = MockFastCgi::serve_one(stream, response, requests);
                 });
@@ -13047,7 +13047,7 @@ async fn test_php_fastcgi_proxies_to_a_unix_socket() {
     let socket_path = socket_dir.path().join("php-fpm.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let responder_requests = requests.clone();
+    let responder_requests = Arc::clone(&requests);
     let responder = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         MockFastCgi::serve_one(

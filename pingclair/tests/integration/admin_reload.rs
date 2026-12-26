@@ -29,8 +29,8 @@ async fn admin_readers_are_not_refused_during_publication() {
     let served = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..32 {
-        let stop = stop.clone();
-        let served = served.clone();
+        let stop = std::sync::Arc::clone(&stop);
+        let served = std::sync::Arc::clone(&served);
         let url = server.admin_url("/config/debug");
         workers.push(tokio::spawn(async move {
             let client = no_proxy_client();

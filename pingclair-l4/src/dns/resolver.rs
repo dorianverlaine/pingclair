@@ -125,8 +125,11 @@ impl Resolver {
         let tasks = provider.tasks.clone();
         let _guard = tasks.guard();
         let result = {
-            let pool =
-                NameServerPool::from_config(self.servers.clone(), self.context.clone(), provider);
+            let pool = NameServerPool::from_config(
+                self.servers.clone(),
+                Arc::clone(&self.context),
+                provider,
+            );
             tokio::select! {
                 biased;
                 _ = cancelled.wait_for(|stop| *stop) => Err(Failure::Cancelled),

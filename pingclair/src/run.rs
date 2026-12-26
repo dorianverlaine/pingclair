@@ -264,7 +264,7 @@ pub(crate) fn run_server_with_adapter(
     let eager_domains = eager_issuance_domains(&config);
     // 🚀 The background tasks need a Tokio reactor; the dedicated background
     // runtime already exists for H3 and SIGHUP work.
-    let tls_manager_for_tasks = tls_manager.clone();
+    let tls_manager_for_tasks = Arc::clone(&tls_manager);
     bg_handle.spawn(async move {
         tls_manager_for_tasks.start_background_issuance(eager_domains);
     });
@@ -405,7 +405,7 @@ pub(crate) fn run_server_with_adapter(
         admin_listener_available,
         active_document,
     ));
-    let dns_runtime = layer4.clone();
+    let dns_runtime = Arc::clone(&layer4);
     let l4_dns = bg_handle.spawn(async move { dns_runtime.run_dns().await });
     let config_publisher: Arc<dyn pingclair_proxy::server::ConfigPublisher> =
         Arc::new(RuntimeListeners::new(
@@ -414,17 +414,17 @@ pub(crate) fn run_server_with_adapter(
                 #[cfg(unix)]
                 bootstrap: crate::runtime_listeners::BootstrapRuntime {
                     handle: bg_handle.clone(),
-                    configuration: server.configuration.clone(),
+                    configuration: Arc::clone(&server.configuration),
                     shutdown: stop_watch.clone(),
-                    trusted_proxy_manager: trusted_proxy_manager.clone(),
+                    trusted_proxy_manager,
                 },
-                port_proxies: port_proxies.clone(),
-                tls_manager: tls_manager.clone(),
+                port_proxies: Arc::clone(&port_proxies),
+                tls_manager: Arc::clone(&tls_manager),
                 h3_cert_table,
-                admin_policy: admin_policy.clone(),
+                admin_policy: Arc::clone(&admin_policy),
                 listener_policies: listener_security_by_address,
                 automatic_http_available,
-                api_changed: api_changed.clone(),
+                api_changed: Arc::clone(&api_changed),
             },
             config.clone(),
             prepared_listener_policies,
@@ -434,9 +434,9 @@ pub(crate) fn run_server_with_adapter(
     admin::start(
         &config,
         admin::AdminShared {
-            shutdown: admin_shutdown.clone(),
-            publisher: config_publisher.clone(),
-            policy: admin_policy.clone(),
+            shutdown: Arc::clone(&admin_shutdown),
+            publisher: Arc::clone(&config_publisher),
+            policy: admin_policy,
         },
     )?;
 
@@ -467,10 +467,10 @@ pub(crate) fn run_server_with_adapter(
     #[cfg(unix)]
     {
         let reload_executor = Arc::new(reload::ReloadExecutor::new(
-            config_path.clone(),
+            config_path,
             adapter,
-            config_publisher.clone(),
-            api_changed.clone(),
+            Arc::clone(&config_publisher),
+            api_changed,
         ));
         match reload_signals {
             Ok(signals) => {
@@ -516,7 +516,7 @@ pub(crate) fn run_server_with_adapter(
     #[cfg(unix)]
     bg_handle.spawn(crate::shutdown::listen_for_stop(
         stop_signals,
-        admin_shutdown.clone(),
+        admin_shutdown,
         stop_requested,
     ));
     bg_handle.spawn(crate::shutdown::drain_then_exit(

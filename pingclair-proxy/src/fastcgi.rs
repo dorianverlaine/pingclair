@@ -438,7 +438,7 @@ pub(crate) fn build_environment(
         "SCRIPT_FILENAME".to_string(),
         path_value(&join_root(&root, &script_name)),
     );
-    environment.insert("SCRIPT_NAME".to_string(), script_name.to_string().into());
+    environment.insert("SCRIPT_NAME".to_string(), script_name.into());
     if !path_info.is_empty() {
         environment.insert(
             "PATH_TRANSLATED".to_string(),

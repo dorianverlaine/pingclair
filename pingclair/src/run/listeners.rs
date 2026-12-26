@@ -120,8 +120,10 @@ pub(super) fn register(
             // 🧱 Captured before the guard consumes the limits, so the public
             // PROXY ingress can carry the same ceiling as the private hop.
             let ingress_max_connections = listener_limits.max_connections;
-            let proxy =
-                pingora_proxy::HttpProxy::new(proxy_logic.clone(), server.configuration.clone());
+            let proxy = pingora_proxy::HttpProxy::new(
+                proxy_logic.clone(),
+                Arc::clone(&server.configuration),
+            );
             let app = crate::resource_guard::ResourceGuardedProxy::new(
                 proxy,
                 listener_limits,
@@ -138,7 +140,9 @@ pub(super) fn register(
             if let Some(filter) = connection_filter.as_ref()
                 && !requires_proxy_protocol
             {
-                service.set_connection_filter(filter.clone());
+                service.set_connection_filter(
+                    Arc::clone(filter) as Arc<dyn pingora_core::listeners::ConnectionFilter>
+                );
             }
 
             // 🛡️ The address is bound here first, and the probe listener is
@@ -175,7 +179,7 @@ pub(super) fn register(
                 // answer 421 to every request.
                 let listener_policy = proxy_logic.listener_policy();
                 let requires_client_auth = listener_policy.client_auth_reload_capable();
-                let acceptor = DynamicCertResolver::new(tls_manager.clone())
+                let acceptor = DynamicCertResolver::new(Arc::clone(tls_manager))
                     .with_default_sni(
                         prepared_listener_policies
                             .get(addr)

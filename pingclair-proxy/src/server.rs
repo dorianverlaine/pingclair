@@ -1854,7 +1854,7 @@ impl ProxyState {
             match pingclair_runtime::access_log::AccessLogger::from_config(Some(&named.config)) {
                 Ok(Some(logger)) => {
                     let logger = Arc::new(logger);
-                    named_targets.push((named.config.hostnames.clone(), logger.clone()));
+                    named_targets.push((named.config.hostnames.clone(), Arc::clone(&logger)));
                     named_loggers.push((named.name.clone(), logger));
                 }
                 Ok(None) => {}
@@ -1888,10 +1888,10 @@ impl ProxyState {
             Arc<pingclair_runtime::access_log::AccessLogger>,
         )> = Vec::new();
         if let Some(logger) = &access_logger {
-            target_entries.push((Vec::new(), logger.clone()));
+            target_entries.push((Vec::new(), Arc::clone(logger)));
         }
         for channel in &log_channels {
-            target_entries.push((Vec::new(), channel.clone()));
+            target_entries.push((Vec::new(), Arc::clone(channel)));
         }
         target_entries.extend(named_targets);
         let log_targets = pingclair_runtime::access_log::LogTargets::new(target_entries)
@@ -2517,7 +2517,7 @@ impl PingclairProxy {
 
     /// 🧭 Exposes the per-listener tunnel registry to the startup ingress.
     pub fn proxy_protocol_registry(&self) -> Arc<crate::proxy_protocol::ProxyProtocolRegistry> {
-        self.proxy_protocol_registry.clone()
+        Arc::clone(&self.proxy_protocol_registry)
     }
 
     /// 🔒 Reports whether the immediate peer may assert proxy headers.
@@ -3666,7 +3666,7 @@ impl PingclairProxy {
                 &ctx.request_vars,
             )
             .into_owned();
-            upstream_response.insert_header(name.clone(), resolved)?;
+            upstream_response.insert_header(name, resolved)?;
         }
         Ok(true)
     }
@@ -4097,7 +4097,7 @@ impl PingclairProxy {
                 http::header::HeaderName::from_bytes(name.as_bytes()),
                 http::header::HeaderValue::from_str(value),
             ) {
-                response.append_header(name, value).unwrap();
+                response.append_header(name, value)?;
             }
         }
         ctx.response_status = header.status;
@@ -4618,13 +4618,9 @@ impl PingclairProxy {
         status: u16,
         body: &str,
     ) -> PingoraResult<()> {
-        let mut response = Self::build_downstream_header(session, status, Some(3)).unwrap();
-        response
-            .insert_header("Content-Type", "text/plain")
-            .unwrap();
-        response
-            .insert_header("Content-Length", body.len().to_string())
-            .unwrap();
+        let mut response = Self::build_downstream_header(session, status, Some(3))?;
+        response.insert_header("Content-Type", "text/plain")?;
+        response.insert_header("Content-Length", body.len().to_string())?;
         Self::apply_local_response_headers(&mut response, ctx)?;
         Self::insert_proxy_status(&mut response, ctx);
         session
@@ -4672,13 +4668,9 @@ impl PingclairProxy {
         www_authenticate: &str,
     ) -> PingoraResult<bool> {
         let body = "Unauthorized";
-        let mut response = ResponseHeader::build(401, Some(3)).unwrap();
-        response
-            .insert_header("WWW-Authenticate", www_authenticate)
-            .unwrap();
-        response
-            .insert_header("Content-Length", body.len().to_string())
-            .unwrap();
+        let mut response = ResponseHeader::build(401, Some(3))?;
+        response.insert_header("WWW-Authenticate", www_authenticate)?;
+        response.insert_header("Content-Length", body.len().to_string())?;
         Self::apply_local_response_headers(&mut response, ctx)?;
         session
             .write_response_header(Box::new(response), false)
@@ -5025,13 +5017,9 @@ impl PingclairProxy {
             .as_ref()
             .and_then(|state| state.read_error_page(status))
         {
-            let mut response = ResponseHeader::build(status, Some(4)).unwrap();
-            response
-                .insert_header("Content-Type", content_type)
-                .unwrap();
-            response
-                .insert_header("Content-Length", content.len().to_string())
-                .unwrap();
+            let mut response = ResponseHeader::build(status, Some(4))?;
+            response.insert_header("Content-Type", content_type)?;
+            response.insert_header("Content-Length", content.len().to_string())?;
             Self::apply_local_response_headers(&mut response, ctx)?;
             Self::insert_proxy_status(&mut response, ctx);
             session
@@ -5077,13 +5065,9 @@ impl PingclairProxy {
             );
             Bytes::copy_from_slice(resolved.as_bytes())
         };
-        let mut response = ResponseHeader::build(status, Some(3)).unwrap();
-        response
-            .insert_header("Content-Type", "text/plain; charset=utf-8")
-            .unwrap();
-        response
-            .insert_header("Content-Length", body_bytes.len().to_string())
-            .unwrap();
+        let mut response = ResponseHeader::build(status, Some(3))?;
+        response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+        response.insert_header("Content-Length", body_bytes.len().to_string())?;
         Self::apply_local_response_headers(&mut response, ctx)?;
         session
             .write_response_header(Box::new(response), false)
@@ -5324,13 +5308,13 @@ impl PingclairProxy {
                     *status,
                     ctx.error_scope.map(|scope| scope.status),
                 );
-                let mut response = ResponseHeader::build(status, Some(3)).unwrap();
+                let mut response = ResponseHeader::build(status, Some(3))?;
                 for (k, v) in headers {
                     if let (Ok(name), Ok(value)) = (
                         http::header::HeaderName::from_bytes(k.as_bytes()),
                         http::header::HeaderValue::from_str(v.as_str()),
                     ) {
-                        response.insert_header(name, value).unwrap();
+                        response.insert_header(name, value)?;
                     }
                 }
                 // 🧭 Caddy's `respond` defaults to `text/plain; charset=utf-8`
@@ -5339,9 +5323,7 @@ impl PingclairProxy {
                     .keys()
                     .any(|name| name.eq_ignore_ascii_case("content-type"))
                 {
-                    response
-                        .insert_header("Content-Type", "text/plain; charset=utf-8")
-                        .unwrap();
+                    response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
                 }
                 // 🏷️ The body is a template, exactly like a redirect target:
                 // `respond "hello {host}"` is ordinary syntax. It used to be
@@ -5368,9 +5350,7 @@ impl PingclairProxy {
                     );
                     Bytes::copy_from_slice(resolved.as_bytes())
                 };
-                response
-                    .insert_header("Content-Length", body_bytes.len().to_string())
-                    .unwrap();
+                response.insert_header("Content-Length", body_bytes.len().to_string())?;
                 self.write_local_response(
                     session,
                     ctx,
@@ -5390,13 +5370,9 @@ impl PingclairProxy {
             // the work per request is the point rather than a defect.
             HandlerConfig::Metrics { .. } => {
                 let body_bytes = Bytes::from(crate::metrics::gather());
-                let mut response = ResponseHeader::build(200, Some(2)).unwrap();
-                response
-                    .insert_header("Content-Type", crate::metrics::SCRAPE_CONTENT_TYPE)
-                    .unwrap();
-                response
-                    .insert_header("Content-Length", body_bytes.len().to_string())
-                    .unwrap();
+                let mut response = ResponseHeader::build(200, Some(2))?;
+                response.insert_header("Content-Type", crate::metrics::SCRAPE_CONTENT_TYPE)?;
+                response.insert_header("Content-Length", body_bytes.len().to_string())?;
                 self.write_local_response(
                     session,
                     ctx,
@@ -5507,13 +5483,9 @@ impl PingclairProxy {
                     }
                 };
                 let body = rendered.into_bytes();
-                let mut response = ResponseHeader::build(200, Some(3)).unwrap();
-                response
-                    .insert_header("Content-Type", "text/html; charset=utf-8")
-                    .unwrap();
-                response
-                    .insert_header("Content-Length", body.len().to_string())
-                    .unwrap();
+                let mut response = ResponseHeader::build(200, Some(3))?;
+                response.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                response.insert_header("Content-Length", body.len().to_string())?;
                 self.write_local_response(
                     session,
                     ctx,
@@ -5606,14 +5578,13 @@ impl PingclairProxy {
                         // would have, and no `Content-Length`: there is no
                         // content, and the header write strips nothing here.
                         Ok(Some(pingclair_static::ServedResponse::NotModified(not_modified))) => {
-                            let mut header =
-                                Self::build_downstream_header(session, 304, Some(3)).unwrap();
-                            header.insert_header("ETag", not_modified.etag).unwrap();
+                            let mut header = Self::build_downstream_header(session, 304, Some(3))?;
+                            header.insert_header("ETag", not_modified.etag)?;
                             if let Some(lm) = not_modified.last_modified {
-                                header.insert_header("Last-Modified", lm).unwrap();
+                                header.insert_header("Last-Modified", lm)?;
                             }
                             if not_modified.vary_accept_encoding {
-                                header.insert_header("Vary", "Accept-Encoding").unwrap();
+                                header.insert_header("Vary", "Accept-Encoding")?;
                             }
                             if not_modified.vary_accept {
                                 crate::response_encoding::vary_on_accept(&mut header)?;
@@ -5630,9 +5601,8 @@ impl PingclairProxy {
                         }
                         // 🚫 `Allow` is required on a 405 (RFC 9110 §15.5.6).
                         Ok(Some(pingclair_static::ServedResponse::MethodNotAllowed)) => {
-                            let mut header =
-                                Self::build_downstream_header(session, 405, Some(2)).unwrap();
-                            header.insert_header("Allow", "GET, HEAD").unwrap();
+                            let mut header = Self::build_downstream_header(session, 405, Some(2))?;
+                            header.insert_header("Allow", "GET, HEAD")?;
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5644,8 +5614,7 @@ impl PingclairProxy {
                             return Ok(true);
                         }
                         Ok(Some(pingclair_static::ServedResponse::PreconditionFailed)) => {
-                            let header =
-                                Self::build_downstream_header(session, 412, Some(1)).unwrap();
+                            let header = Self::build_downstream_header(session, 412, Some(1))?;
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5659,17 +5628,12 @@ impl PingclairProxy {
                         // 🚫 Same answer as the file server decided: the page
                         // exists, and no representation of it matches `Accept`.
                         Ok(Some(pingclair_static::ServedResponse::NotAcceptable)) => {
-                            let mut header =
-                                Self::build_downstream_header(session, 406, Some(3)).unwrap();
-                            header
-                                .insert_header("Content-Type", "text/plain; charset=utf-8")
-                                .unwrap();
-                            header
-                                .insert_header(
-                                    "Content-Length",
-                                    pingclair_static::NOT_ACCEPTABLE_BODY.len().to_string(),
-                                )
-                                .unwrap();
+                            let mut header = Self::build_downstream_header(session, 406, Some(3))?;
+                            header.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+                            header.insert_header(
+                                "Content-Length",
+                                pingclair_static::NOT_ACCEPTABLE_BODY.len().to_string(),
+                            )?;
                             crate::response_encoding::vary_on_accept(&mut header)?;
                             self.write_local_response(
                                 session,
@@ -5684,9 +5648,8 @@ impl PingclairProxy {
                             return Ok(true);
                         }
                         Ok(Some(pingclair_static::ServedResponse::Redirect(location))) => {
-                            let mut header =
-                                Self::build_downstream_header(session, 308, Some(2)).unwrap();
-                            header.insert_header("Location", location.as_str()).unwrap();
+                            let mut header = Self::build_downstream_header(session, 308, Some(2))?;
+                            header.insert_header("Location", location.as_str())?;
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5706,43 +5669,35 @@ impl PingclairProxy {
                                 session,
                                 status_for(stream.status),
                                 Some(7),
-                            )
-                            .unwrap();
+                            )?;
+                            header.insert_header("Content-Type", stream.content_type.clone())?;
                             header
-                                .insert_header("Content-Type", stream.content_type.clone())
-                                .unwrap();
-                            header
-                                .insert_header("Content-Length", stream.content_length.clone())
-                                .unwrap();
+                                .insert_header("Content-Length", stream.content_length.clone())?;
                             if let Some(range) = &stream.content_range {
-                                header
-                                    .insert_header("Content-Range", range.clone())
-                                    .unwrap();
+                                header.insert_header("Content-Range", range.clone())?;
                             }
                             // 🗜️ Set when the bytes on disk are already compressed —
                             // a streamed `.br`/`.gz`/`.zst` sidecar.
                             if let Some(encoding) = &stream.content_encoding {
-                                header
-                                    .insert_header("Content-Encoding", encoding.clone())
-                                    .unwrap();
+                                header.insert_header("Content-Encoding", encoding.clone())?;
                             }
                             if let Some(lm) = &stream.last_modified {
-                                header.insert_header("Last-Modified", lm.clone()).unwrap();
+                                header.insert_header("Last-Modified", lm.clone())?;
                             }
                             if let Some(etag) = &stream.etag {
-                                header.insert_header("ETag", etag.clone()).unwrap();
+                                header.insert_header("ETag", etag.clone())?;
                             }
                             // 🧊 A streamed response is the uncompressed variant of a
                             // resource that compression could have encoded. Without this a
                             // shared cache stores it as if it were the only variant and
                             // then serves it to a client that asked for gzip.
                             if stream.vary_accept_encoding {
-                                header.insert_header("Vary", "Accept-Encoding").unwrap();
+                                header.insert_header("Vary", "Accept-Encoding")?;
                             }
                             if stream.vary_accept {
                                 crate::response_encoding::vary_on_accept(&mut header)?;
                             }
-                            header.insert_header("Accept-Ranges", "bytes").unwrap();
+                            header.insert_header("Accept-Ranges", "bytes")?;
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5758,42 +5713,33 @@ impl PingclairProxy {
                                 session,
                                 status_for(file.status),
                                 Some(6),
-                            )
-                            .unwrap();
-                            header
-                                .insert_header("Content-Type", file.content_type.clone())
-                                .unwrap();
-                            header
-                                .insert_header("Content-Length", file.content_length.clone())
-                                .unwrap();
+                            )?;
+                            header.insert_header("Content-Type", file.content_type.clone())?;
+                            header.insert_header("Content-Length", file.content_length.clone())?;
 
                             if let Some(range) = file.content_range {
-                                header
-                                    .insert_header("Content-Range", range.as_str())
-                                    .unwrap();
+                                header.insert_header("Content-Range", range.as_str())?;
                             }
                             if let Some(lm) = file.last_modified {
-                                header.insert_header("Last-Modified", lm).unwrap();
+                                header.insert_header("Last-Modified", lm)?;
                             }
                             if let Some(etag) = file.etag {
-                                header.insert_header("ETag", etag).unwrap();
+                                header.insert_header("ETag", etag)?;
                             }
                             if let Some(encoding) = file.content_encoding {
-                                header
-                                    .insert_header("Content-Encoding", encoding.as_str())
-                                    .unwrap();
+                                header.insert_header("Content-Encoding", encoding.as_str())?;
                             }
                             // 🧊 Announced whenever compression is enabled, not only when
                             // this response was compressed. The header describes the
                             // *resource*, so omitting it on the identity copy is what lets
                             // a cache hand that copy to a client expecting gzip.
                             if file.vary_accept_encoding {
-                                header.insert_header("Vary", "Accept-Encoding").unwrap();
+                                header.insert_header("Vary", "Accept-Encoding")?;
                             }
                             if file.vary_accept {
                                 crate::response_encoding::vary_on_accept(&mut header)?;
                             }
-                            header.insert_header("Accept-Ranges", "bytes").unwrap();
+                            header.insert_header("Accept-Ranges", "bytes")?;
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5817,8 +5763,7 @@ impl PingclairProxy {
                         // instead of falling through to upstream_peer, which
                         // would surface a 500 (ConnectNoRoute).
                         _ => {
-                            let header =
-                                Self::build_downstream_header(session, 404, Some(2)).unwrap();
+                            let header = Self::build_downstream_header(session, 404, Some(2))?;
                             if self
                                 .write_local_response(
                                     session,
@@ -6423,15 +6368,11 @@ impl PingclairProxy {
                         headers,
                     } => {
                         ctx.response_headers.merge(headers);
-                        let mut response = ResponseHeader::build(status, Some(8)).unwrap();
+                        let mut response = ResponseHeader::build(status, Some(8))?;
                         if !body.is_empty() {
-                            response
-                                .insert_header("content-type", "text/plain")
-                                .unwrap();
+                            response.insert_header("content-type", "text/plain")?;
                         }
-                        response
-                            .insert_header("content-length", body.len().to_string())
-                            .unwrap();
+                        response.insert_header("content-length", body.len().to_string())?;
                         Self::apply_local_response_headers(&mut response, ctx)?;
                         session
                             .write_response_header(Box::new(response), body.is_empty())
@@ -6880,7 +6821,9 @@ pub(crate) fn resolve_caddy_placeholders<'a, T: crate::config_text::TextInput + 
                     chars.next(); // consume '}'
                     break;
                 }
-                placeholder.push(chars.next().unwrap());
+                if let Some(ch) = chars.next() {
+                    placeholder.push(ch);
+                }
             }
 
             // Resolve the placeholder
@@ -7647,7 +7590,7 @@ impl ProxyHttp for PingclairProxy {
     /// which is exactly the property Alt-Svc advertisement needs.
     fn init_downstream_modules(&self, modules: &mut pingora_core::modules::http::HttpModules) {
         modules.add_module(Box::new(crate::alt_svc::AltSvcModuleBuilder::new(
-            self.alt_svc.clone(),
+            Arc::clone(&self.alt_svc),
         )));
         // 🗜️ Compression runs as a downstream module so it applies after the
         // cache has stored the origin's bytes, and so it sees the `Done` that
@@ -8309,9 +8252,8 @@ impl ProxyHttp for PingclairProxy {
                     // by hand worked. Caddy answers the same request with the
                     // redirect.
                     if let Some(redirect) = self.automatic_https_redirect(session, &ctx.orig_uri) {
-                        let mut header =
-                            Self::build_downstream_header(session, 308, Some(1)).unwrap();
-                        header.insert_header("Location", redirect.as_str()).unwrap();
+                        let mut header = Self::build_downstream_header(session, 308, Some(1))?;
+                        header.insert_header("Location", redirect.as_str())?;
                         self.write_local_response(
                             session,
                             ctx,
@@ -8335,7 +8277,7 @@ impl ProxyHttp for PingclairProxy {
                     } else {
                         404
                     };
-                    let header = Self::build_downstream_header(session, status, Some(1)).unwrap();
+                    let header = Self::build_downstream_header(session, status, Some(1))?;
                     self.write_local_response(
                         session,
                         ctx,
@@ -8347,7 +8289,7 @@ impl ProxyHttp for PingclairProxy {
                     return Ok(true);
                 }
             };
-            ctx.state = Some(state.clone());
+            ctx.state = Some(Arc::clone(&state));
 
             if state.needs_original_uri_vars {
                 let path_and_query = ctx
@@ -9463,7 +9405,7 @@ impl ProxyHttp for PingclairProxy {
         // from choosing the address the origin trusts. A configured
         // `header_up CF-Connecting-IP` still wins.
         if !has_header_up("CF-Connecting-IP") {
-            upstream_request.insert_header("CF-Connecting-IP", client_ip_value.clone())?;
+            upstream_request.insert_header("CF-Connecting-IP", client_ip_value)?;
         }
         if !has_header_up("Forwarded") {
             upstream_request.insert_header("Forwarded", forwarded_header_value(client_ip))?;

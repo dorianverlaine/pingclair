@@ -90,7 +90,7 @@ fn policy() -> PropagationPolicy {
 #[tokio::test]
 async fn deploy_publishes_and_cleanup_removes() {
     let provider = Arc::new(RecordingProvider::new());
-    let handler = Dns01Handler::new(provider.clone(), policy());
+    let handler = Dns01Handler::new(Arc::clone(&provider) as Arc<dyn DnsProvider>, policy());
     let challenge = challenge("example.com", "value-a");
 
     handler.deploy(&challenge).await.expect("deploy");
@@ -113,7 +113,7 @@ async fn deploy_publishes_and_cleanup_removes() {
 #[tokio::test]
 async fn a_wildcard_and_its_parent_clean_up_independently() {
     let provider = Arc::new(RecordingProvider::new());
-    let handler = Dns01Handler::new(provider.clone(), policy());
+    let handler = Dns01Handler::new(Arc::clone(&provider) as Arc<dyn DnsProvider>, policy());
     let parent = challenge("example.com", "value-parent");
     let wildcard = challenge("*.example.com", "value-wildcard");
 
@@ -137,7 +137,10 @@ async fn a_wildcard_and_its_parent_clean_up_independently() {
 #[tokio::test]
 async fn concurrent_challenges_do_not_erase_each_other() {
     let provider = Arc::new(RecordingProvider::new());
-    let handler = Arc::new(Dns01Handler::new(provider.clone(), policy()));
+    let handler = Arc::new(Dns01Handler::new(
+        Arc::clone(&provider) as Arc<dyn DnsProvider>,
+        policy(),
+    ));
     let first = challenge("example.com", "value-a");
     let second = challenge("example.com", "value-b");
 
@@ -212,7 +215,7 @@ async fn propagation_times_out_when_the_value_never_appears() {
 #[tokio::test]
 async fn an_http01_challenge_is_refused() {
     let provider = Arc::new(RecordingProvider::new());
-    let handler = Dns01Handler::new(provider.clone(), policy());
+    let handler = Dns01Handler::new(Arc::clone(&provider) as Arc<dyn DnsProvider>, policy());
     let mut wrong = challenge("example.com", "value-a");
     wrong.challenge_type = ChallengeType::Http01;
 
@@ -297,7 +300,7 @@ fn txt_response(query: &[u8], values: &[String]) -> Option<Vec<u8>> {
 #[tokio::test]
 async fn a_redeployed_challenge_returns_the_record_it_already_had() {
     let provider = Arc::new(RecordingProvider::new());
-    let handler = Dns01Handler::new(provider.clone(), policy());
+    let handler = Dns01Handler::new(Arc::clone(&provider) as Arc<dyn DnsProvider>, policy());
     let challenge = challenge("example.com", "value-a");
 
     handler.deploy(&challenge).await.expect("first deploy");

@@ -152,8 +152,7 @@ async fn blocked_peers_are_refused_before_any_preread_or_dial() {
     for peer in ["127.0.0.1:1234", "[::ffff:127.0.0.1]:1234"] {
         let (_client, stream) = duplex(8);
         assert_eq!(
-            prepared
-                .clone()
+            Arc::clone(&prepared)
                 .serve(stream, peer.parse().unwrap())
                 .await
                 .unwrap_err()
@@ -342,8 +341,7 @@ async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
         let logger = prepared.policy.logger.clone().unwrap();
 
         let (_client, stream) = duplex(16);
-        let err = prepared
-            .clone()
+        let err = Arc::clone(&prepared)
             .serve_with_local_addr(stream, peer, Some(dest))
             .await
             .expect_err("refused upstream must fail connect phase");

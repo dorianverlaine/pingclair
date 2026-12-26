@@ -240,7 +240,7 @@ fn open_shared_file(path: &str, rotation: &LogRotation) -> std::io::Result<Arc<M
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if let Some(existing) = registry.get(&key) {
-        return Ok(existing.clone());
+        return Ok(Arc::clone(existing));
     }
 
     if let Some(parent) = raw.parent()
@@ -264,7 +264,7 @@ fn open_shared_file(path: &str, rotation: &LogRotation) -> std::io::Result<Arc<M
     // whatever permissions it already had.
     apply_mode(raw, rotation.mode.as_ref());
     let handle = Arc::new(Mutex::new(file));
-    registry.insert(key, handle.clone());
+    registry.insert(key, Arc::clone(&handle));
     Ok(handle)
 }
 
@@ -780,7 +780,7 @@ impl LogTargets {
             }
             for hostname in &hostnames {
                 match HostPattern::compile(hostname) {
-                    Some(pattern) => targets.restricted.push((pattern, logger.clone())),
+                    Some(pattern) => targets.restricted.push((pattern, Arc::clone(&logger))),
                     None => tracing::warn!(
                         hostname = %hostname,
                         "🚫 Ignoring a log hostname no request can match"
@@ -1247,7 +1247,7 @@ impl LogWriter {
         let (queue, receiver) = std::sync::mpsc::sync_channel::<WriterMessage>(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         let buffers = Arc::new(ArrayQueue::new(capacity));
-        let writer_buffers = buffers.clone();
+        let writer_buffers = Arc::clone(&buffers);
 
         // 🧵 A plain OS thread rather than a Tokio task: the work is blocking
         // file I/O, and putting it on the runtime would occupy a worker that
@@ -2442,7 +2442,7 @@ mod tests {
         let path_str = path.to_str().unwrap().to_string();
 
         let cfg = LogConfig {
-            output: LogOutput::File(path_str.clone()),
+            output: LogOutput::File(path_str),
             format: LogFormat::Json,
             level: None,
             exclude_fields: vec![],

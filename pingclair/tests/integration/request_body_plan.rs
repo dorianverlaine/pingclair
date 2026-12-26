@@ -36,13 +36,13 @@ async fn spawn_recording_origin() -> (
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let log = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let recorder = log.clone();
+    let recorder = std::sync::Arc::clone(&log);
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let recorder = recorder.clone();
+            let recorder = std::sync::Arc::clone(&recorder);
             tokio::spawn(async move {
                 // 🧾 Read the head, then exactly the length it declares. A
                 // replacement is written as the request's final chunk and can

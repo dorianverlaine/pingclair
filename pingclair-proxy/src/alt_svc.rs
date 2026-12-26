@@ -90,7 +90,7 @@ impl AltSvcModuleBuilder {
 impl HttpModuleBuilder for AltSvcModuleBuilder {
     fn init(&self) -> Module {
         Box::new(AltSvcModule {
-            value: self.value.clone(),
+            value: Arc::clone(&self.value),
             decision: Decision::Undecided,
         })
     }
@@ -173,7 +173,7 @@ mod tests {
     /// 🧪 Runs one request for `host` through a fresh module and returns the
     /// `Alt-Svc` it wrote, if any.
     async fn alt_svc_for(slot: &Arc<ArcSwap<Option<Advertisement>>>, host: &str) -> Option<String> {
-        let mut module = AltSvcModuleBuilder::new(slot.clone()).init();
+        let mut module = AltSvcModuleBuilder::new(Arc::clone(slot)).init();
         let mut req = RequestHeader::build("GET", b"/", None).unwrap();
         req.insert_header("Host", host).unwrap();
         module.request_header_filter(&mut req).await.unwrap();

@@ -116,7 +116,7 @@ impl TlsManager {
 
         Ok(Self {
             auto_https,
-            challenge_handler: challenge_handler.clone() as Arc<dyn ChallengeHandler>,
+            challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
             manual_pem_certs: RwLock::new(HashMap::new()),
             internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
@@ -146,7 +146,7 @@ impl TlsManager {
 
         Self {
             auto_https,
-            challenge_handler: challenge_handler.clone() as Arc<dyn ChallengeHandler>,
+            challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
             manual_pem_certs: RwLock::new(HashMap::new()),
             internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
@@ -540,7 +540,7 @@ impl TlsManager {
             if let Some(cached) = cache_guard.get(domain) {
                 if current_time < cached.expires_at {
                     tracing::debug!("🔐 Using cached CertifiedKey for {}", domain);
-                    return Some(cached.certified_key.clone());
+                    return Some(Arc::clone(&cached.certified_key));
                 } else {
                     tracing::debug!(
                         "⏰ Cached certificate expired for {}, removing from cache",
@@ -603,7 +603,7 @@ impl TlsManager {
             cache.insert(
                 domain.to_string(),
                 CachedCert {
-                    certified_key: key.clone(),
+                    certified_key: Arc::clone(&key),
                     expires_at: current_time + self.cache_ttl.as_secs(),
                 },
             );
@@ -695,7 +695,7 @@ impl TlsManager {
 
     /// 🚦 Returns the configured HTTP-01 challenge handler.
     pub fn challenge_handler(&self) -> Arc<dyn ChallengeHandler> {
-        self.challenge_handler.clone()
+        Arc::clone(&self.challenge_handler)
     }
 
     /// 🗺️ Publishes which challenge proves which name.
@@ -721,10 +721,10 @@ impl TlsManager {
         };
         let policy = self.challenge_policy.load_full();
         if RENEWAL_STARTED.set(()).is_ok() {
-            let renewal = auto.clone();
-            renewal.start_renewal_task(policy.clone());
+            let renewal = Arc::clone(auto);
+            renewal.start_renewal_task(Arc::clone(&policy));
         }
-        auto.clone().start_eager_issuance(domains, policy);
+        Arc::clone(auto).start_eager_issuance(domains, policy);
     }
 
     /// 🛑 Clears in-flight ACME markers so a reloaded configuration can begin
@@ -844,7 +844,7 @@ mod tests {
         let manager = TlsManager::new_with_issuer(
             AutoHttpsConfig::default(),
             directory,
-            issuer.clone() as Arc<dyn CertificateIssuer>,
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
         );
         (manager, issuer)
     }

@@ -857,8 +857,12 @@ pub fn gather() -> String {
     let mut buffer = Vec::new();
     let encoder = TextEncoder::new();
     let metric_families = REGISTRY.gather();
-    encoder.encode(&metric_families, &mut buffer).unwrap();
-    String::from_utf8(buffer).unwrap()
+    if let Err(error) = encoder.encode(&metric_families, &mut buffer) {
+        tracing::warn!(error = %error, "⚠️ Failed to encode Prometheus metrics");
+        return String::new();
+    }
+    String::from_utf8(buffer)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
