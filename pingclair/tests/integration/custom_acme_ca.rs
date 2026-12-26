@@ -487,7 +487,7 @@ async fn handle_acme_request(
         };
         // Wait briefly for the test harness to record Pingclair's assigned HTTP port.
         let mut port = 0u16;
-        for _ in 0..40 {
+        for _ in 0..200 {
             port = challenge_http_port.load(Ordering::SeqCst);
             if port != 0 {
                 break;
@@ -497,7 +497,7 @@ async fn handle_acme_request(
         assert_ne!(port, 0, "Pingclair HTTP companion port was never set");
         let probe_url = format!("http://127.0.0.1:{port}/.well-known/acme-challenge/{token}");
         let mut resp = None;
-        for _ in 0..60 {
+        for _ in 0..200 {
             match no_proxy_client()
                 .get(&probe_url)
                 .header("Host", &domain)
@@ -644,15 +644,69 @@ fn presented_chain_issuer_cns(addr: SocketAddr, sni: &str) -> Result<Vec<String>
     Ok(cns)
 }
 
-async fn wait_for_chain(addr: SocketAddr, sni: &str, timeout: Duration) -> Vec<String> {
+/// 🚀 Starts a test server, respawning on port-bind races and updating every
+/// mock ACME server's HTTP-01 target port until the HTTP listener accepts.
+async fn start_server_with_acme(config: &str, acmes: &[&TestAcmeServer]) -> TestServer {
+    let mut server = TestServer::new_pingclairfile(config);
+    let publish_http_port = |http_port: u16| {
+        for acme in acmes {
+            acme.challenge_http_port.store(http_port, Ordering::SeqCst);
+        }
+    };
+    publish_http_port(server.server_addresses[0][1].port());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = server.exit_status() {
+            if server.respawn_after_bind_race() {
+                publish_http_port(server.server_addresses[0][1].port());
+                continue;
+            }
+            server.stop();
+            server.print_diagnostics();
+            panic!("test server exited before listeners became ready: {status}");
+        }
+        if server.announced_its_listeners() {
+            let http_addr = server.server_addresses[0][1];
+            let connected = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::net::TcpStream::connect(http_addr),
+            )
+            .await;
+            if matches!(connected, Ok(Ok(_))) {
+                return server;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            server.stop();
+            server.print_diagnostics();
+            panic!("timed out waiting for test server HTTP listener to accept connections");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_chain(server: &mut TestServer, sni: &str, timeout: Duration) -> Vec<String> {
+    let addr = server.server_addresses[0][0];
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(cns) = presented_chain_issuer_cns(addr, sni)
+        if let Some(status) = server.exit_status() {
+            server.stop();
+            server.print_diagnostics();
+            panic!(
+                "test server exited while waiting for TLS certificate for {sni} on {addr}: {status}"
+            );
+        }
+        let sni_owned = sni.to_string();
+        let result =
+            tokio::task::spawn_blocking(move || presented_chain_issuer_cns(addr, &sni_owned)).await;
+        if let Ok(Ok(cns)) = result
             && !cns.is_empty()
         {
             return cns;
         }
         if tokio::time::Instant::now() >= deadline {
+            server.stop();
+            server.print_diagnostics();
             panic!("timed out waiting for TLS certificate for {sni} on {addr}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -667,7 +721,7 @@ fn issuer_key_from_url(url: &str) -> String {
 /// `root_common_name` and `smallest`), per-site `tls { ca … ca_root …
 /// preferred_chains … }` overrides, unmatched fallback to default chain,
 /// per-directory `0600` account isolation, and three-file cert storage layout.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_acme_ca_and_site_overrides_issue_select_preferred_chains_and_isolate_accounts() {
     let workspace = tempfile::tempdir().expect("workspace");
     let store = workspace.path().join("store");
@@ -744,17 +798,10 @@ async fn custom_acme_ca_and_site_overrides_issue_select_preferred_chains_and_iso
         root_b = root_b_path.display(),
     );
 
-    let server = TestServer::new_pingclairfile(&config);
-    let https_addr = server.server_addresses[0][0];
-    let http_port = server.server_addresses[0][1].port();
-    acme_a
-        .challenge_http_port
-        .store(http_port, Ordering::SeqCst);
-    acme_b
-        .challenge_http_port
-        .store(http_port, Ordering::SeqCst);
+    let mut server = start_server_with_acme(&config, &[&acme_a, &acme_b]).await;
 
-    let alpha_cns = wait_for_chain(https_addr, "alpha.sandbox.test", Duration::from_secs(20)).await;
+    let alpha_cns =
+        wait_for_chain(&mut server, "alpha.sandbox.test", Duration::from_secs(20)).await;
     assert_eq!(
         alpha_cns,
         vec![
@@ -764,13 +811,14 @@ async fn custom_acme_ca_and_site_overrides_issue_select_preferred_chains_and_iso
         "alpha must select Server A's preferred alternate chain"
     );
 
-    let beta_cns = wait_for_chain(https_addr, "beta.sandbox.test", Duration::from_secs(20)).await;
+    let beta_cns = wait_for_chain(&mut server, "beta.sandbox.test", Duration::from_secs(20)).await;
     assert!(
         beta_cns.iter().any(|cn| cn == "ServerB Default Root"),
         "beta must override to Server B and fall back to default chain when preference matches nothing; got {beta_cns:?}"
     );
 
-    let gamma_cns = wait_for_chain(https_addr, "gamma.sandbox.test", Duration::from_secs(20)).await;
+    let gamma_cns =
+        wait_for_chain(&mut server, "gamma.sandbox.test", Duration::from_secs(20)).await;
     assert_eq!(
         gamma_cns,
         vec![
@@ -780,7 +828,8 @@ async fn custom_acme_ca_and_site_overrides_issue_select_preferred_chains_and_iso
         "gamma must select Server A's smaller alternate chain"
     );
 
-    let delta_cns = wait_for_chain(https_addr, "delta.sandbox.test", Duration::from_secs(20)).await;
+    let delta_cns =
+        wait_for_chain(&mut server, "delta.sandbox.test", Duration::from_secs(20)).await;
     assert!(
         delta_cns.iter().any(|cn| cn == "ServerA Default Root"),
         "delta must select Server A's default chain matching any_common_name; got {delta_cns:?}"
@@ -888,7 +937,7 @@ async fn custom_acme_ca_and_site_overrides_issue_select_preferred_chains_and_iso
 
 /// 🔄 Restarting against the same store with a tighter renewal policy renews
 /// the certificate while reusing the persisted per-directory ACME account.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_acme_ca_renews_certificate_reusing_persisted_directory_account() {
     let workspace = tempfile::tempdir().expect("workspace");
     let store = workspace.path().join("store");
@@ -926,11 +975,8 @@ async fn custom_acme_ca_renews_certificate_reusing_persisted_directory_account()
     };
 
     // Run 1: issue a leaf with 20 of 90 days remaining under `renewal_window_ratio 0.1`.
-    let run1 = TestServer::new_pingclairfile(&config_for("renewal_window_ratio 0.1"));
-    let addr1 = run1.server_addresses[0][0];
-    let http1 = run1.server_addresses[0][1].port();
-    acme.challenge_http_port.store(http1, Ordering::SeqCst);
-    let _ = wait_for_chain(addr1, "renew.sandbox.test", Duration::from_secs(20)).await;
+    let mut run1 = start_server_with_acme(&config_for("renewal_window_ratio 0.1"), &[&acme]).await;
+    let _ = wait_for_chain(&mut run1, "renew.sandbox.test", Duration::from_secs(20)).await;
     let key = issuer_key_from_url(&acme.directory_url());
     let crt_path = store
         .join("certificates")
@@ -945,13 +991,15 @@ async fn custom_acme_ca_renews_certificate_reusing_persisted_directory_account()
     // startup issuance renews using the persisted account without re-registering.
     acme.issue_near_expiry.store(false, Ordering::SeqCst);
     acme.challenge_http_port.store(0, Ordering::SeqCst);
-    let run2 = TestServer::new_pingclairfile(&config_for(""));
-    let addr2 = run2.server_addresses[0][0];
-    let http2 = run2.server_addresses[0][1].port();
-    acme.challenge_http_port.store(http2, Ordering::SeqCst);
+    let mut run2 = start_server_with_acme(&config_for(""), &[&acme]).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
+        if let Some(status) = run2.exit_status() {
+            run2.stop();
+            run2.print_diagnostics();
+            panic!("test server exited while waiting for renewal: {status}");
+        }
         if acme.new_order_calls.load(Ordering::SeqCst) >= 2 {
             let updated_crt = std::fs::read_to_string(&crt_path).unwrap_or_default();
             if updated_crt != first_crt && !updated_crt.is_empty() {
@@ -959,11 +1007,13 @@ async fn custom_acme_ca_renews_certificate_reusing_persisted_directory_account()
             }
         }
         if tokio::time::Instant::now() >= deadline {
+            run2.stop();
+            run2.print_diagnostics();
             panic!("timed out waiting for certificate renewal on second startup");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = wait_for_chain(addr2, "renew.sandbox.test", Duration::from_secs(10)).await;
+    let _ = wait_for_chain(&mut run2, "renew.sandbox.test", Duration::from_secs(10)).await;
     assert_eq!(
         acme.new_account_calls.load(Ordering::SeqCst),
         1,
@@ -975,7 +1025,7 @@ async fn custom_acme_ca_renews_certificate_reusing_persisted_directory_account()
 
 /// 🚫 Pointing `acme_ca_root` at an unrelated root CA fails TLS verification
 /// against the ACME server and issues no certificate.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_acme_ca_refuses_untrusted_acme_server_without_matching_ca_root() {
     let workspace = tempfile::tempdir().expect("workspace");
     let store = workspace.path().join("store");
@@ -1012,14 +1062,17 @@ async fn custom_acme_ca_refuses_untrusted_acme_server_without_matching_ca_root()
         root = wrong_root_path.display(),
     );
 
-    let server = TestServer::new_pingclairfile(&config);
+    let mut server = start_server_with_acme(&config, &[&acme]).await;
     let https_addr = server.server_addresses[0][0];
-    let http_port = server.server_addresses[0][1].port();
-    acme.challenge_http_port.store(http_port, Ordering::SeqCst);
 
     // Wait until Pingclair's eager issuance attempt logs failure (stdout or stderr).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
+        if let Some(status) = server.exit_status() {
+            server.stop();
+            server.print_diagnostics();
+            panic!("test server exited while waiting for ACME failure log: {status}");
+        }
         let stdout = std::fs::read_to_string(&server.stdout_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&server.stderr_path).unwrap_or_default();
         let combined = format!("{stdout}\n{stderr}");
@@ -1027,13 +1080,20 @@ async fn custom_acme_ca_refuses_untrusted_acme_server_without_matching_ca_root()
             break;
         }
         if tokio::time::Instant::now() >= deadline {
+            server.stop();
+            server.print_diagnostics();
             panic!("expected ACME TLS verification failure in logs, got:\n{combined}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    let check_result = tokio::task::spawn_blocking(move || {
+        presented_chain_issuer_cns(https_addr, "blocked.sandbox.test")
+    })
+    .await
+    .expect("spawn_blocking join");
     assert!(
-        presented_chain_issuer_cns(https_addr, "blocked.sandbox.test").is_err(),
+        check_result.is_err(),
         "no certificate must be served when ACME server trust verification fails"
     );
     assert_eq!(acme.new_account_calls.load(Ordering::SeqCst), 0);
