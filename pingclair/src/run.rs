@@ -257,17 +257,10 @@ pub(crate) fn run_server_with_adapter(
         }
     }
 
-    // 🚀 Kick off the background certificate machinery: renewals plus eager
-    // issuance for every `tls auto` hostname. Domains already covered by
-    // internal or manual certificates are excluded — those paths are eager
-    // already, and ACME must never race a local authority.
+    // 🚀 Collect domains eligible for eager `tls auto` issuance; the task
+    // itself waits until Pingora enters `Running` and plaintext HTTP
+    // listeners accept connections before contacting any ACME CA.
     let eager_domains = eager_issuance_domains(&config);
-    // 🚀 The background tasks need a Tokio reactor; the dedicated background
-    // runtime already exists for H3 and SIGHUP work.
-    let tls_manager_for_tasks = Arc::clone(&tls_manager);
-    bg_handle.spawn(async move {
-        tls_manager_for_tasks.start_background_issuance(eager_domains);
-    });
 
     // 🚫 Sites that asked to stay off HTTP/3; see `h3_excluded_domains`.
     let h3_excluded_domains = h3_excluded_domains(&config);
@@ -331,6 +324,22 @@ pub(crate) fn run_server_with_adapter(
     bg_handle.block_on(pingclair_proxy::warm_initial_jwks_feeds(
         port_proxies.values(),
     ));
+    // 🌐 Plaintext HTTP-01 listeners to probe before starting eager ACME
+    // issuance, mapping unspecified bind addresses onto loopback.
+    let http_probe_addrs: Vec<std::net::SocketAddr> = port_proxies
+        .keys()
+        .filter(|addr| !tls_listeners.contains(*addr) && !proxy_protocol_addresses.contains(*addr))
+        .filter_map(|addr| addr.parse::<std::net::SocketAddr>().ok())
+        .map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+                std::net::SocketAddr::from(([127, 0, 0, 1], addr.port()))
+            }
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+            }
+            _ => addr,
+        })
+        .collect();
     let port_proxies = Arc::new(RwLock::new(port_proxies));
 
     // 🛡️ Bind-probe and register every listener; see `listeners`.
@@ -543,6 +552,45 @@ pub(crate) fn run_server_with_adapter(
     // half-open one.
     pingclair_proxy::readiness::mark_ready();
     notify_systemd_ready();
+
+    // 🚀 Start renewals and eager ACME issuance only after Pingora reaches
+    // `Running` and plaintext HTTP listeners accept connections, avoiding
+    // premature HTTP-01 probes or wasted CA calls on failed startups.
+    let mut startup_phases = server.watch_execution_phase();
+    let tls_manager_for_tasks = Arc::clone(&tls_manager);
+    bg_handle.spawn(async move {
+        loop {
+            match startup_phases.recv().await {
+                Ok(pingora_core::server::ExecutionPhase::Running)
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                Ok(pingora_core::server::ExecutionPhase::GracefulTerminate)
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Ok(_) => continue,
+            }
+        }
+        if !eager_domains.is_empty() && !http_probe_addrs.is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut all_accepting = true;
+                for addr in &http_probe_addrs {
+                    let connected = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await;
+                    if !matches!(connected, Ok(Ok(_))) {
+                        all_accepting = false;
+                        break;
+                    }
+                }
+                if all_accepting || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        tls_manager_for_tasks.start_background_issuance(eager_domains);
+    });
 
     #[cfg(unix)]
     server.run(pingora::server::RunArgs {
