@@ -383,6 +383,9 @@ struct TestServer {
     /// configured one. Without it a key-protected `/health` answers 401 and the
     /// probe would wait out its budget on a listener that is already up.
     admin_key: Option<String>,
+    /// 🌐 The `(Host, Origin)` pair the readiness probe must present when the
+    /// fixture enables `admin { enforce_origin }`.
+    admin_origin: Option<(String, String)>,
     readiness_path: String,
     readiness_token: String,
     stdout_path: PathBuf,
@@ -677,6 +680,7 @@ impl TestServer {
             server_addresses,
             admin_address,
             admin_key: None,
+            admin_origin: None,
             readiness_path,
             readiness_token,
             stdout_path,
@@ -709,6 +713,7 @@ impl TestServer {
         );
         let mut fresh = Self::launch(self.recipe.clone());
         fresh.admin_key = self.admin_key.take();
+        fresh.admin_origin = self.admin_origin.take();
         fresh.bind_race_respawns = attempt;
         *self = fresh;
         true
@@ -718,6 +723,13 @@ impl TestServer {
     /// can authenticate. Call it before [`Self::wait_until_ready`].
     fn with_admin_key(mut self, key: &str) -> Self {
         self.admin_key = Some(key.to_string());
+        self
+    }
+
+    /// 🌐 Declares the `(Host, Origin)` headers the admin readiness probe must
+    /// send when the fixture enables `enforce_origin`.
+    fn with_admin_origin(mut self, host: &str, origin: &str) -> Self {
+        self.admin_origin = Some((host.to_string(), origin.to_string()));
         self
     }
 
@@ -782,13 +794,59 @@ impl TestServer {
         self.stopped = true;
     }
 
-    /// 🔐 A probe request carrying the fixture's `api_key`, if it declared one.
+    /// 🔐 A probe request carrying the fixture's `api_key` and `Origin`, if declared.
     fn admin_probe(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-        let request = client.get(url);
-        match &self.admin_key {
-            Some(key) => request.header("Authorization", format!("Bearer {key}")),
-            None => request,
+        let mut request = client.get(url);
+        if let Some(key) = &self.admin_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
         }
+        if let Some((host, origin)) = &self.admin_origin {
+            request = request.header("Host", host).header("Origin", origin);
+        }
+        request
+    }
+
+    /// 🔧 Waits for the Admin listener alone on admin-only fixtures with no initial HTTP site.
+    async fn wait_until_admin_ready(&mut self) -> bool {
+        loop {
+            match self.wait_until_admin_ready_once().await {
+                Readiness::Ready => return true,
+                Readiness::Exited if self.respawn_after_bind_race() => continue,
+                Readiness::Exited | Readiness::TimedOut => return false,
+            }
+        }
+    }
+
+    async fn wait_until_admin_ready_once(&mut self) -> Readiness {
+        let admin_url = self
+            .admin_address
+            .map(|address| format!("http://{address}/health"))
+            .expect("admin listener is not configured");
+        let client = no_proxy_client();
+        for _ in 0..READINESS_ATTEMPTS {
+            if let Some(status) = self.exit_status() {
+                eprintln!("❌ Server exited unexpectedly with status: {status}");
+                self.stop();
+                self.print_diagnostics();
+                return Readiness::Exited;
+            }
+            if !self.announced_its_listeners() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            if let Ok(response) = self.admin_probe(&client, &admin_url).send().await
+                && response.status() == reqwest::StatusCode::OK
+                && let Ok(body) = response.text().await
+                && body == ADMIN_HEALTH_BODY
+            {
+                return Readiness::Ready;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!("⏳ Timed out waiting for admin test readiness.");
+        self.stop();
+        self.print_diagnostics();
+        Readiness::TimedOut
     }
 
     /// 🚦 Whether the child has printed its startup banner, which it does only

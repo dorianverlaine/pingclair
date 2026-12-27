@@ -345,7 +345,7 @@ pub(crate) fn run_server_with_adapter(
     // 🛡️ Bind-probe and register every listener; see `listeners`.
     let listeners::BoundListeners {
         https_ports,
-        private_listener_reservations,
+        listener_reservations,
     } = listeners::register(
         &mut server,
         listeners::ListenerInputs {
@@ -535,8 +535,26 @@ pub(crate) fn run_server_with_adapter(
     ));
 
     println!("🚀 Pingclair running...");
-    // 🔓 Releases every unique private address immediately before Pingora binds it.
-    drop(private_listener_reservations);
+    // 🔓 Releases held site probes and private loopback reservations
+    // immediately before Pingora binds them.
+    drop(listener_reservations);
+
+    // 🛑 Pingora panics on its service worker thread when a listener bind fails
+    // inside `server.run`, leaving the process alive while listening on
+    // nothing. Print the full panic diagnostic first, then exit non-zero so
+    // supervisors and callers observe the failed startup immediately.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_panic_hook(info);
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str));
+        if message.is_some_and(|text| text.starts_with("Failed to build listeners")) {
+            std::process::exit(1);
+        }
+    }));
 
     // 🚦 Ready only now. Every listener has been added to the server and the
     // reservations are released, so the next thing that happens is Pingora

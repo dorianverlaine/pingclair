@@ -40,9 +40,10 @@ pub(super) struct ListenerInputs<'a> {
 pub(super) struct BoundListeners {
     /// 🌐 The UDP sockets bound for HTTP/3, one per HTTPS address.
     pub(super) https_ports: Vec<BoundH3Port>,
-    /// 🔓 Private loopback addresses held for PROXY-protocol listeners until
-    /// immediately before Pingora binds them.
-    pub(super) private_listener_reservations: Vec<std::net::TcpListener>,
+    /// 🔓 Bound probe sockets for non-PROXY site listeners and private loopback
+    /// sockets for PROXY-protocol services, held until immediately before
+    /// `server.run(...)` so nothing steals a port during remaining startup.
+    pub(super) listener_reservations: Vec<std::net::TcpListener>,
 }
 
 /// 🧭 Resolves whether an HTTPS listener binds HTTP/3 and advertises `Alt-Svc`.
@@ -81,7 +82,7 @@ pub(super) fn register(
         ))
     });
     let mut https_ports: Vec<BoundH3Port> = Vec::new();
-    let mut private_listener_reservations = Vec::new();
+    let mut listener_reservations = Vec::new();
     {
         let proxies_guard = port_proxies.read();
         for (addr, proxy_logic) in proxies_guard.iter() {
@@ -145,25 +146,23 @@ pub(super) fn register(
                 );
             }
 
-            // 🛡️ The address is bound here first, and the probe listener is
-            // dropped immediately so Pingora can bind it for real.
+            // 🛡️ Bind each address here before remaining startup steps run.
             //
-            // 🤡 Without this, a second instance on an address the first one
-            // holds panicked inside Pingora's service runtime — `Failed to
-            // build listeners: … Address already in use` — and the process then
-            // stayed up, listening on nothing. Under systemd that is the worst
-            // of both: a liveness check can pass while no traffic is served,
-            // and the supervisor never learns the port was the problem. The
-            // PROXY-protocol ingress a few lines below already binds directly
-            // and reports the failure; this gives the ordinary listener the
-            // same answer, naming the address.
-            //
-            // 📌 The window between dropping the probe and Pingora's own bind is
-            // the one thing this cannot close, and it is the same window the
-            // kernel would have had anyway.
+            // 🤡 Without this probe, a taken port panics inside Pingora's
+            // service runtime (`Failed to build listeners: … Address already in
+            // use`). For non-PROXY listeners the probe stays open in
+            // `listener_reservations` until immediately before `server.run(...)`
+            // so another process cannot steal the port during Layer 4, HTTP/3,
+            // admin, or control-socket initialization. PROXY-protocol listeners
+            // drop the probe right here because their ingress binds `addr`
+            // directly a few lines below.
             let probe = std::net::TcpListener::bind(addr)
                 .map_err(|error| anyhow::anyhow!("failed to bind {addr}: {error}"))?;
-            drop(probe);
+            if internal_address.is_some() {
+                drop(probe);
+            } else {
+                listener_reservations.push(probe);
+            }
 
             // 🔐 Explicit TLS configuration supports HTTPS and H3 on non-standard ports.
             let mut tls_enabled = false;
@@ -319,7 +318,7 @@ pub(super) fn register(
                 });
             }
             if let Some((reservation, _)) = internal_reservation {
-                private_listener_reservations.push(reservation);
+                listener_reservations.push(reservation);
             }
 
             // Enhanced diagnostic logging for each binding
@@ -336,7 +335,7 @@ pub(super) fn register(
 
     Ok(BoundListeners {
         https_ports,
-        private_listener_reservations,
+        listener_reservations,
     })
 }
 
