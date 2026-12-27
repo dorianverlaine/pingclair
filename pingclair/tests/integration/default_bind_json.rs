@@ -18,60 +18,32 @@
 //! plaintext load, which the Admin API accepts without a restart. That is what
 //! lets the test watch where the new listener lands.
 
-use std::process::{Command, Stdio};
-
-/// 🧹 Ends the child however the test ends.
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// 🛡️ A JSON site with only a port lands on the `default_bind` interface.
 #[tokio::test]
 async fn test_admin_json_site_inherits_default_bind() {
-    let admin_port = super::free_port();
-    let site_port = super::free_port();
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("Pingclairfile");
-    std::fs::write(
-        &config_path,
-        format!("{{\n    admin 127.0.0.1:{admin_port}\n    default_bind 127.0.0.1\n}}\n"),
-    )
-    .unwrap();
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_pingclair"))
-            .arg("run")
-            .arg(&config_path)
-            .env("PINGCLAIR_TLS_STORE", dir.path().join("tls"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
+    let mut server = super::TestServer::new_pingclairfile(
+        "{\n    admin __PINGCLAIR_TEST_ADMIN_LISTEN__\n    default_bind 127.0.0.1\n}\n",
+    );
+    assert!(
+        server.wait_until_admin_ready().await,
+        "the Admin API never answered"
     );
 
     let client = super::no_proxy_client();
-    let config_url = format!("http://127.0.0.1:{admin_port}/config/");
-    let mut document = None;
-    for _ in 0..200 {
-        assert!(child.0.try_wait().unwrap().is_none(), "pingclair exited");
-        if let Ok(response) = client.get(&config_url).send().await
-            && response.status().is_success()
-        {
-            document = Some(response.json::<serde_json::Value>().await.unwrap());
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let mut document = document.expect("the Admin API never answered");
+    let mut document: serde_json::Value = client
+        .get(server.admin_url("/config/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(
         document["global"]["default_bind"],
         serde_json::json!(["127.0.0.1"])
     );
 
+    let site_port = super::free_port();
     document["servers"] = serde_json::json!([{
         "listen": [format!(":{site_port}")],
         "routes": [{
@@ -80,7 +52,7 @@ async fn test_admin_json_site_inherits_default_bind() {
         }]
     }]);
     let loaded = client
-        .post(format!("http://127.0.0.1:{admin_port}/load"))
+        .post(server.admin_url("/load"))
         .header("Content-Type", "application/json")
         .body(document.to_string())
         .send()

@@ -343,45 +343,25 @@ fn cli_validate_and_run_refuse_tls_listener_without_certificate_source() {
 /// automatic issuance, and invalid public issuance hostnames.
 #[tokio::test]
 async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
-    let admin_port = super::free_port();
-    let https_port = super::free_port();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let config_path = dir.path().join("Pingclairfile");
-    std::fs::write(
-        &config_path,
-        format!(
-            "{{\n    admin 127.0.0.1:{admin_port}\n    http_port {}\n    https_port {https_port}\n}}\n",
-            super::free_port()
-        ),
-    )
-    .expect("write bootstrap Pingclairfile");
-
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_pingclair"))
-            .args(["run", "-c"])
-            .arg(&config_path)
-            .env("PINGCLAIR_TLS_STORE", dir.path().join("tls"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn pingclair admin"),
+    let mut server = super::TestServer::new_pingclairfile(
+        "{\n    admin __PINGCLAIR_TEST_ADMIN_LISTEN__\n    http_port __PINGCLAIR_TEST_HTTP_PORT__\n    https_port __PINGCLAIR_TEST_PORT__\n}\n",
+    );
+    assert!(
+        server.wait_until_admin_ready().await,
+        "the Admin API never answered"
     );
 
     let client = super::no_proxy_client();
-    let config_url = format!("http://127.0.0.1:{admin_port}/config/");
-    let mut base_doc = None;
-    for _ in 0..200 {
-        assert!(child.0.try_wait().unwrap().is_none(), "pingclair exited");
-        if let Ok(response) = client.get(&config_url).send().await
-            && response.status().is_success()
-        {
-            base_doc = Some(response.json::<serde_json::Value>().await.unwrap());
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let base_doc = base_doc.expect("the Admin API never answered");
-    let listen_addr = format!("127.0.0.1:{https_port}");
+    let base_doc: serde_json::Value = client
+        .get(server.admin_url("/config/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let https_port = server.address(0).port();
+    let listen_addr = server.address(0).to_string();
 
     let proposals = [
         (
@@ -471,7 +451,7 @@ async fn admin_load_refuses_certless_and_invalid_public_tls_listeners() {
         }]);
 
         let response = client
-            .post(format!("http://127.0.0.1:{admin_port}/load"))
+            .post(server.admin_url("/load"))
             .header("Content-Type", "application/json")
             .body(document.to_string())
             .send()
