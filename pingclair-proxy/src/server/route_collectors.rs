@@ -906,15 +906,49 @@ pub(super) fn go_layout_to_chrono(layout: &str) -> String {
         .replace('2', "%-d")
 }
 
-/// 📂 Builds the file server for the first `file_server` in a handler tree.
-///
-/// Off the request path: it runs once per route, and once per error route,
-/// when a configuration is loaded.
-pub(crate) fn build_file_server(
+/// 🗂️ Precompiled `file_server` node bound to either one static backend or
+/// dynamic per-request `{http.vars.fs}` selection.
+pub(crate) enum CompiledFileServer {
+    Static(Arc<pingclair_static::FileServer>),
+    Dynamic {
+        local: Arc<pingclair_static::FileServer>,
+        by_name: HashMap<String, Arc<pingclair_static::FileServer>>,
+    },
+}
+
+impl CompiledFileServer {
+    /// 🔎 Selects the compiled backend for this request.
+    ///
+    /// Returns `None` when a dynamic `{http.vars.fs}` names an unregistered
+    /// backend (fail closed, never falling back to local disk).
+    pub(crate) fn select(
+        &self,
+        fs_var: Option<&str>,
+    ) -> Option<&Arc<pingclair_static::FileServer>> {
+        match self {
+            Self::Static(server) => Some(server),
+            Self::Dynamic { local, by_name } => match fs_var {
+                None | Some("") => Some(local),
+                Some(name) => by_name.get(name),
+            },
+        }
+    }
+
+    /// 💾 Default server handle kept for `ProxyState::file_servers`.
+    pub(crate) fn default_server(&self) -> &Arc<pingclair_static::FileServer> {
+        match self {
+            Self::Static(server) => server,
+            Self::Dynamic { local, .. } => local,
+        }
+    }
+}
+
+fn build_compiled_file_server_for_node(
     handler: &HandlerConfig,
     site: &ServerConfig,
-) -> Option<Arc<pingclair_static::FileServer>> {
-    let Some(HandlerConfig::FileServer {
+    filesystems: &pingclair_static::FilesystemRegistry,
+) -> Option<CompiledFileServer> {
+    let HandlerConfig::FileServer {
         root,
         index,
         browse,
@@ -927,26 +961,93 @@ pub(crate) fn build_file_server(
         canonical_uris,
         etag_file_extensions,
         negotiate,
-    }) = find_file_server_config(handler)
+        fs,
+    } = handler
     else {
         return None;
     };
-    Some(Arc::new(pingclair_static::FileServer::new(
-        pingclair_static::FileServerConfig::from_handler(
-            root,
-            index,
-            *browse,
-            *browse_limit,
-            *compress,
-            precompressed,
-            hide,
-            *status,
-            *canonical_uris,
-            etag_file_extensions,
-            negotiate,
-        )
-        .with_site_encode(site),
-    )))
+    let build = |backend: Arc<dyn pingclair_static::Filesystem>| {
+        Arc::new(pingclair_static::FileServer::new(
+            pingclair_static::FileServerConfig::from_handler(
+                root,
+                index,
+                *browse,
+                *browse_limit,
+                *compress,
+                precompressed,
+                hide,
+                *status,
+                *canonical_uris,
+                etag_file_extensions,
+                negotiate,
+            )
+            .with_site_encode(site)
+            .with_filesystem(backend),
+        ))
+    };
+    match fs.as_deref() {
+        None | Some("") | Some("{http.vars.fs}") | Some("{vars.fs}") => {
+            let local = build(filesystems.local());
+            let mut by_name = HashMap::new();
+            for (name, backend) in filesystems.iter() {
+                by_name.insert(name.to_string(), build(Arc::clone(backend)));
+            }
+            // 🛡️ Always stay Dynamic so an unknown runtime `{http.vars.fs}`
+            // fails closed even when `global.filesystems` declares no entries.
+            Some(CompiledFileServer::Dynamic { local, by_name })
+        }
+        Some(name) => {
+            let Some(backend) = filesystems.get(name) else {
+                tracing::error!(
+                    fs = name,
+                    "🚫 FileServer references unregistered filesystem backend; failing closed"
+                );
+                return None;
+            };
+            Some(CompiledFileServer::Static(build(backend)))
+        }
+    }
+}
+
+/// 📂 Builds a compiled file server for the first `file_server` in a handler tree.
+pub(crate) fn build_compiled_file_server(
+    handler: &HandlerConfig,
+    site: &ServerConfig,
+    filesystems: &pingclair_static::FilesystemRegistry,
+) -> Option<CompiledFileServer> {
+    let target = find_file_server_config(handler)?;
+    build_compiled_file_server_for_node(target, site, filesystems)
+}
+
+/// 📂 Collects a [`CompiledFileServer`] for every `FileServer` node in a
+/// handler tree, keyed by `handler as *const HandlerConfig as usize`.
+pub(crate) fn collect_file_servers(
+    handler: &HandlerConfig,
+    site: &ServerConfig,
+    filesystems: &pingclair_static::FilesystemRegistry,
+    into: &mut HashMap<usize, Option<Arc<CompiledFileServer>>>,
+) {
+    match handler {
+        HandlerConfig::FileServer { .. } => {
+            let compiled =
+                build_compiled_file_server_for_node(handler, site, filesystems).map(Arc::new);
+            into.insert(handler as *const HandlerConfig as usize, compiled);
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                collect_file_servers(&element.handler, site, filesystems, into);
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => {
+            collect_file_servers(fallback, site, filesystems, into);
+        }
+        _ => {}
+    }
 }
 
 /// Find the first `FileServer` config in a handler tree, recursing through

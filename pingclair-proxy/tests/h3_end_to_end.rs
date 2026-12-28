@@ -149,6 +149,10 @@ mod server_header;
 #[path = "h3_end_to_end/idn.rs"]
 mod idn;
 
+// 🗂️ Named read-only `filesystem` backends and `{http.vars.fs}` over HTTP/3.
+#[path = "h3_end_to_end/named_filesystem.rs"]
+mod named_filesystem;
+
 const ALPN: &[u8] = b"h3";
 
 fn self_signed_pem(names: &[&str]) -> (String, String) {

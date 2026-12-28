@@ -101,6 +101,8 @@ pub struct FileServerConfig {
     /// 🧭 Representations this server may negotiate for a page from the file
     /// tree itself, in preference order. Empty means never negotiate.
     pub negotiate: Vec<pingclair_core::config::Negotiation>,
+    /// 🗂️ Read-only filesystem backend serving files for this handler.
+    pub backend: Arc<dyn crate::filesystem::Filesystem>,
 }
 
 /// 🗜️ One sidecar encoding, with the suffix and token resolved at load time so
@@ -316,6 +318,12 @@ impl FileServerConfig {
         self
     }
 
+    /// 🗂️ Replaces the filesystem backend for this configuration.
+    pub fn with_filesystem(mut self, backend: Arc<dyn crate::filesystem::Filesystem>) -> Self {
+        self.backend = backend;
+        self
+    }
+
     /// 🧊 Static responses reserve an encoding cache key even before variants exist.
     pub fn varies_by_accept_encoding(&self) -> bool {
         true
@@ -372,6 +380,7 @@ impl FileServerConfig {
             canonical_uris,
             etag_file_extensions: etag_file_extensions.to_vec(),
             negotiate: negotiate.to_vec(),
+            backend: Arc::new(crate::filesystem::LocalFilesystem::new()),
         }
     }
 
@@ -409,6 +418,7 @@ impl Default for FileServerConfig {
             canonical_uris: true,
             etag_file_extensions: Vec::new(),
             negotiate: Vec::new(),
+            backend: Arc::new(crate::filesystem::LocalFilesystem::new()),
         }
     }
 }
@@ -485,6 +495,8 @@ pub struct ServedFile {
     /// because the answer for one path depends on the header, and which
     /// representations exist can change on deploy.
     pub vary_accept: bool,
+    /// 🪟 Whether the backend accepts byte-range requests (`Accept-Ranges: bytes`).
+    pub accept_ranges: bool,
 }
 
 /// Result of [`FileServer::serve_auto`]: either a fully buffered body
@@ -551,7 +563,7 @@ pub const NOT_ACCEPTABLE_BODY: &str = "not acceptable: no representation matches
 /// connections get desynchronised.
 pub struct NotModified {
     /// 🏷️ The tag of the representation the client would have received.
-    pub etag: HeaderValue,
+    pub etag: Option<HeaderValue>,
     pub last_modified: Option<HeaderValue>,
     /// 🧊 Same meaning as [`ServedFile::vary_accept_encoding`]; a cache keys
     /// the refreshed entry on it.

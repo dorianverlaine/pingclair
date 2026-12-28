@@ -11,7 +11,6 @@
 
 use bytes::Bytes;
 use pingclair_core::error::Result;
-use std::io::{Read as _, Seek as _, SeekFrom};
 
 use super::FileServer;
 use super::cache::FileKey;
@@ -27,8 +26,12 @@ impl FileServer {
         let mut headers = http::HeaderMap::with_capacity(6);
         headers.insert("content-type", meta.content_type.clone());
         headers.insert("content-length", meta.content_length.clone());
-        headers.insert("accept-ranges", http::HeaderValue::from_static("bytes"));
-        headers.insert("etag", meta.etags.for_coding(None).clone());
+        if meta.accept_ranges {
+            headers.insert("accept-ranges", http::HeaderValue::from_static("bytes"));
+        }
+        if let Some(etags) = &meta.etags {
+            headers.insert("etag", etags.for_coding(None).clone());
+        }
         if let Some(value) = &meta.last_modified {
             headers.insert("last-modified", value.clone());
         }
@@ -110,6 +113,7 @@ impl FileServer {
         length: u64,
         encoding: Option<&'static str>,
         mtime_ns: Option<u128>,
+        backend_etag: Option<&str>,
     ) -> Result<(Bytes, Option<String>)> {
         // 🗂️ A file at or below the streaming threshold enters user space
         // once. The cache returns shared `Bytes` after that first read, removing
@@ -122,6 +126,7 @@ impl FileServer {
             (None, Some(mtime_ns), 0) => Some(FileKey {
                 path: file_path.to_path_buf(),
                 mtime_ns,
+                etag: backend_etag.map(str::to_string),
                 encoding: "",
                 body_len: length,
             }),
@@ -137,18 +142,14 @@ impl FileServer {
             return Ok((cached, None));
         }
 
-        // 🗂️ Synchronous by design: a local regular-file read served from the
-        // page cache finishes immediately in the measured workload. Paying a
-        // blocking-pool round trip per request only adds cross-thread wakeups.
-        let mut file = std::fs::File::open(file_path)?;
-
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))?;
-        }
-
-        let mut content = vec![0u8; length as usize];
-        file.read_exact(&mut content)?;
-        let content = Bytes::from(content);
+        // 🗂️ Local reads stay synchronous via `FsFuture::Ready`, while async
+        // backends stream through the same interface without branching here.
+        let opened = self
+            .config
+            .backend
+            .open(file_path, start, Some(length))
+            .await?;
+        let content = opened.read_exact_bytes(length as usize).await?;
 
         match encoding {
             Some(enc) => {
@@ -157,6 +158,7 @@ impl FileServer {
                     let key = FileKey {
                         path: file_path.to_path_buf(),
                         mtime_ns,
+                        etag: backend_etag.map(str::to_string),
                         encoding: enc,
                         body_len: length,
                     };
@@ -198,7 +200,11 @@ impl FileServer {
         &self,
         original_path: &std::path::Path,
         accept_encoding: Option<&str>,
-    ) -> Option<(std::path::PathBuf, std::fs::Metadata, &'static str)> {
+    ) -> Option<(
+        std::path::PathBuf,
+        crate::filesystem::FsMetadata,
+        &'static str,
+    )> {
         let accept = accept_encoding?;
 
         for format in
@@ -222,7 +228,7 @@ impl FileServer {
             // do — made a 500 MB `.br` a 500 MB allocation, and a sidecar is
             // exactly the case where the bytes on disk are already the response
             // body and never needed to be in memory at all.
-            if let Ok(metadata) = std::fs::metadata(&sidecar)
+            if let Ok(metadata) = self.config.backend.stat(&sidecar).await
                 && metadata.is_file()
             {
                 return Some((sidecar, metadata, format.encoding));
@@ -236,9 +242,13 @@ impl FileServer {
     ///
     /// Only reached for a sidecar small enough that buffering is the cheaper
     /// answer; the streaming threshold decides which.
-    pub(super) fn read_precompressed(sidecar: &std::path::Path) -> Option<Vec<u8>> {
-        // (synchronous read — same rationale as read_and_maybe_compress)
-        std::fs::read(sidecar).ok()
+    pub(super) async fn read_precompressed(
+        backend: &dyn crate::filesystem::Filesystem,
+        sidecar: &std::path::Path,
+        len: u64,
+    ) -> Option<Bytes> {
+        let opened = backend.open(sidecar, 0, Some(len)).await.ok()?;
+        opened.read_exact_bytes(len as usize).await.ok()
     }
 
     // MARK: - Negotiation

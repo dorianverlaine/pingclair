@@ -320,6 +320,8 @@ pub struct ResponseFileServer {
     pub browse_limit: Option<usize>,
     /// Whether compression metadata should be announced.
     pub compress: bool,
+    /// 🗂️ Named filesystem backend selected for this file server.
+    pub fs: Option<String>,
 }
 
 /// 🧭 Evaluates the ordered `handle_response` entries against one upstream
@@ -517,6 +519,7 @@ pub fn evaluate_response_handlers(
                 canonical_uris: _,
                 etag_file_extensions: _,
                 negotiate: _,
+                fs,
             } => {
                 outcome.file_server = Some(ResponseFileServer {
                     root: root.clone(),
@@ -524,6 +527,7 @@ pub fn evaluate_response_handlers(
                     browse: *browse,
                     browse_limit: *browse_limit,
                     compress: *compress,
+                    fs: fs.clone(),
                 });
             }
             // 🧭 Response-context handlers that do not make sense nested

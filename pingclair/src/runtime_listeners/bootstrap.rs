@@ -51,7 +51,8 @@ impl BootstrapRuntime {
                 &self.trusted_proxy_manager,
                 false,
                 Arc::clone(&policy),
-            );
+            )
+            .map_err(ConfigApplyError::invalid)?;
             for server in &prepared.servers {
                 proxy.add_server(server.clone());
             }

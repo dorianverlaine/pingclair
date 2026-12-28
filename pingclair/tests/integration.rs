@@ -98,6 +98,10 @@ mod cert_export_dir;
 #[path = "integration/custom_acme_ca.rs"]
 mod custom_acme_ca;
 
+// 🗂️ Named read-only `filesystem` backends and `fs` selection.
+#[path = "integration/named_filesystem.rs"]
+mod named_filesystem;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

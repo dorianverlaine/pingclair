@@ -481,6 +481,10 @@ impl ConfigPublisher for RuntimeListeners {
             Vec::new()
         };
 
+        let next_filesystems = Arc::new(
+            pingclair_static::FilesystemRegistry::from_config(&config.global.filesystems)
+                .map_err(ConfigApplyError::invalid)?,
+        );
         let mut live_upstreams: HashSet<String> = HashSet::new();
         let targets = {
             let proxies = self.port_proxies.read();
@@ -501,7 +505,10 @@ impl ConfigPublisher for RuntimeListeners {
                 // 🏗️ Every site compiles its routes here, before anything is
                 // published, so the slow part of a reload runs while traffic
                 // keeps using the current generation.
-                let routes = Arc::new(proxy.prepare_routes(policy.servers.clone()));
+                let routes = Arc::new(proxy.prepare_routes_with_filesystems(
+                    policy.servers.clone(),
+                    Arc::clone(&next_filesystems),
+                ));
                 // 🩺 The addresses the new generation can actually dial. A
                 // resolved hostname's metric label is its address, not the
                 // name the operator wrote, so this has to come from the built
@@ -516,7 +523,12 @@ impl ConfigPublisher for RuntimeListeners {
                         );
                     }
                 }
-                targets.push((address.clone(), Arc::clone(&policy.client_auth), routes));
+                targets.push((
+                    address.clone(),
+                    proxy,
+                    Arc::clone(&policy.client_auth),
+                    routes,
+                ));
             }
             targets
         };
@@ -535,7 +547,8 @@ impl ConfigPublisher for RuntimeListeners {
         // certificate, and nothing would say why.
         self.tls_manager
             .set_public_issuance_domains(crate::certs::public_issuance_domains(config));
-        for (address, client_auth, routes) in targets {
+        for (address, proxy, client_auth, routes) in targets {
+            proxy.set_filesystems(Arc::clone(&next_filesystems));
             self.listener_policies.read()[&address].publish(client_auth, routes);
             tracing::info!(listener = %address, "♻️ Published listener configuration");
         }

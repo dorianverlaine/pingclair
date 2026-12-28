@@ -393,6 +393,23 @@ pub struct GlobalConfig {
     /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geoip2: Option<Geoip2Config>,
+    /// 🗂️ Named filesystem backends declared by global `filesystem <name> <module> ...` options.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filesystems: BTreeMap<String, FilesystemBackendConfig>,
+}
+
+/// 🗂️ Configuration for one named filesystem backend declared in the global block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemBackendConfig {
+    /// Built-in backend module name (for example `local`).
+    pub module: String,
+    /// Optional positional arguments supplied after the module name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    /// Flat key-to-arguments map from the backend's configuration block.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, Vec<String>>,
 }
 
 /// 🌐 Global `geoip2` MMDB database settings shared across sites.
@@ -644,6 +661,7 @@ impl Default for GlobalConfig {
             acme_ca_root: None,
             preferred_chains: None,
             geoip2: None,
+            filesystems: BTreeMap::new(),
         }
     }
 }
@@ -2188,6 +2206,11 @@ pub enum HandlerConfig {
         /// shape every existing configuration has.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         negotiate: Vec<Negotiation>,
+
+        /// 🗂️ Named filesystem backend selected by `file_server { fs <name> }`.
+        /// `None` defaults to `{http.vars.fs}` (falling back to local disk when unset).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fs: Option<String>,
     },
 
     /// 🏛️ A site that acts as an ACME server for other clients.

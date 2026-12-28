@@ -10,6 +10,7 @@ fn key(name: &str) -> FileKey {
     FileKey {
         path: PathBuf::from(name),
         mtime_ns: 1,
+        etag: None,
         encoding: "",
         body_len: 1,
     }
@@ -73,36 +74,37 @@ fn compressed_budget_is_shared_across_servers() {
     assert_body_budget(true);
 }
 
-#[test]
-fn metadata_budget_is_shared_and_readers_keep_their_slots() {
+#[tokio::test]
+async fn metadata_budget_is_shared_and_readers_keep_their_slots() {
     let first = FileServer::new(FileServerConfig::default());
     let second = FileServer::new(FileServerConfig::default());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.txt");
     std::fs::write(&path, b"test").unwrap();
-    let metadata = std::fs::metadata(&path).unwrap();
+    let metadata = crate::filesystem::FsMetadata::from_std(&std::fs::metadata(&path).unwrap());
     let mut readers = Vec::new();
     for i in 0..super::budget::cache_budgets().metadata_entries {
         readers.push(
             first
                 .file_meta(&dir.path().join(format!("{i}.txt")), &metadata)
+                .await
                 .unwrap(),
         );
     }
-    let uncached = second.file_meta(&path, &metadata).unwrap();
+    let uncached = second.file_meta(&path, &metadata).await.unwrap();
     assert!(second.meta_cache.read().unwrap().is_empty());
     drop(first);
-    second.file_meta(&path, &metadata).unwrap();
+    second.file_meta(&path, &metadata).await.unwrap();
     assert!(
         second.meta_cache.read().unwrap().is_empty(),
         "readers still own all slots"
     );
     drop(readers);
-    let cached = second.file_meta(&path, &metadata).unwrap();
+    let cached = second.file_meta(&path, &metadata).await.unwrap();
     assert!(!Arc::ptr_eq(&uncached, &cached));
     assert!(Arc::ptr_eq(
         &cached,
-        &second.file_meta(&path, &metadata).unwrap()
+        &second.file_meta(&path, &metadata).await.unwrap()
     ));
 }
 

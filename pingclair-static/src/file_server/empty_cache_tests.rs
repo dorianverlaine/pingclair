@@ -16,6 +16,7 @@ fn empty_bodies_share_a_process_wide_entry_ceiling() {
         let key = FileKey {
             path: PathBuf::from(format!("/empty-{index}")),
             mtime_ns: index,
+            etag: None,
             encoding: "",
             body_len: 0,
         };
@@ -40,6 +41,7 @@ fn empty_bodies_share_a_process_wide_entry_ceiling() {
             FileKey {
                 path: PathBuf::from(format!("/empty-{index}")),
                 mtime_ns: index,
+                etag: None,
                 encoding: "",
                 body_len: 0,
             },

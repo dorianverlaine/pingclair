@@ -34,7 +34,10 @@ pub(crate) fn build_listener_proxy(
     trusted_proxy_manager: &pingclair_proxy::TrustedProxyManager,
     proxy_protocol_required: bool,
     listener_policy: Arc<PublishedListenerPolicy>,
-) -> PingclairProxy {
+) -> Result<PingclairProxy, String> {
+    let filesystems = Arc::new(pingclair_static::FilesystemRegistry::from_config(
+        &config.global.filesystems,
+    )?);
     // 🛡️ An addressed `servers <address> { trusted_proxies … }` block
     // replaces the global rules and dynamic sources for that listener.
     let addressed =
@@ -49,15 +52,16 @@ pub(crate) fn build_listener_proxy(
         .and_then(|options| options.expected_underscore_headers.as_deref())
         .unwrap_or(&config.global.expected_underscore_headers);
 
-    PingclairProxy::with_listener_policy(
+    Ok(PingclairProxy::with_listener_policy(
         Arc::clone(tls_manager),
         &[],
         proxy_protocol_required,
         listener_policy,
     )
+    .with_filesystems(filesystems)
     .with_trusted_proxy_networks(trusted_networks)
     .reading_client_ip_from(client_ip_headers)
-    .expecting_underscore_headers(expected_underscore_headers)
+    .expecting_underscore_headers(expected_underscore_headers))
 }
 
 /// 📍 Places every configured site on its addresses and logs the result.
@@ -125,26 +129,28 @@ pub(super) fn group_by_address(
                 .get(&addr)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no prepared listener policy for {addr}"))?;
-            let proxy = port_proxies.entry(addr.clone()).or_insert_with(|| {
-                build_listener_proxy(
-                    config,
-                    &addr,
-                    tls_manager,
-                    trusted_proxy_manager,
-                    proxy_protocol_addresses.contains(&addr),
-                    listener_policy,
-                )
-            });
+            let proxy = match port_proxies.entry(addr.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let built = build_listener_proxy(
+                        config,
+                        &addr,
+                        tls_manager,
+                        trusted_proxy_manager,
+                        proxy_protocol_addresses.contains(&addr),
+                        listener_policy,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                    entry.insert(built)
+                }
+            };
 
             // Track what sites are bound to what addresses
             let site_name = server_config
                 .name
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
-            binding_info
-                .entry(addr.clone())
-                .or_default()
-                .push(site_name);
+            binding_info.entry(addr).or_default().push(site_name);
 
             proxy.add_server(server_config.clone());
         }
@@ -165,16 +171,21 @@ pub(super) fn group_by_address(
                 .get(&addr)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no prepared listener policy for {addr}"))?;
-            let proxy = port_proxies.entry(addr.clone()).or_insert_with(|| {
-                build_listener_proxy(
-                    config,
-                    &addr,
-                    tls_manager,
-                    trusted_proxy_manager,
-                    proxy_protocol_addresses.contains(&addr),
-                    listener_policy,
-                )
-            });
+            let proxy = match port_proxies.entry(addr.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let built = build_listener_proxy(
+                        config,
+                        &addr,
+                        tls_manager,
+                        trusted_proxy_manager,
+                        proxy_protocol_addresses.contains(&addr),
+                        listener_policy,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                    entry.insert(built)
+                }
+            };
             binding_info.entry(addr).or_default().push(format!(
                 "{} (automatic HTTP)",
                 companion.name.as_deref().unwrap_or("default")

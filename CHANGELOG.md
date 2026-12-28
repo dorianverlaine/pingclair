@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### 🗂️ Named read-only filesystem backends and `fs` selection (Part of #367)
+
+Introduced the `Filesystem` trait and `FilesystemRegistry` in `pingclair-static` and routed all `file_server` I/O through `Arc<dyn Filesystem>` with capability-based degradation (`supports_ranges`, optional `modified` and `etag`). Added the global `filesystem <name> <module> [<args...>] [{ ... }]` option (Stage 1 built-in module: `local`), the site/route `fs [<matcher>] <name>` shorthand, and `file_server { fs <name> }` (defaulting to `{http.vars.fs}` with fallback to the local disk when unset or empty). Static backend references, duplicate names, and unknown modules fail closed during `validate_config` (both Pingclairfile compilation and Admin `/load`), while unknown runtime `{http.vars.fs}` values fail closed with `404` (or honor `pass_thru` on H1/H2) across HTTP/1.1, HTTP/2, and HTTP/3 without falling back to the local disk. Moved `fs` and `filesystem` from recognised-unimplemented to implemented in the Caddyfile registry; S3-compatible remote storage arrives in Stage 2.
+
 ### 🧊 Response cache on HTTP/3 (#297)
 
 Wired the shared `pingora_cache` response cache into the HTTP/3 reverse-proxy path (`pingclair-proxy/src/h3_cache.rs` and `quic.rs`), sharing the existing in-memory store, LRU budget, single-flight lock, predictor, route scopes, and Admin `/cache/purge` API with HTTP/1.1 and HTTP/2. Extracted transport-neutral cache eligibility, freshness, age accounting, and `Vary` variance logic into `pingclair-proxy/src/cache_policy.rs`, aligned `cache_key_callback` host resolution on `request_authority` across all three transports, and added streaming conditional (`304`), byte-range (`206`/`416`), `HEAD` cold-miss fill, `private="..."`/`no-cache="..."` header stripping, `header_down`, and per-client `encode` support on HTTP/3.

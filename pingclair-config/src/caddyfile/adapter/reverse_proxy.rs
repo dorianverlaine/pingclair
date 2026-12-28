@@ -2092,6 +2092,7 @@ fn adapt_response_handler(
                 canonical_uris: true,
                 etag_file_extensions: Vec::new(),
                 negotiate: Vec::new(),
+                fs: None,
             })
         }
         other => {

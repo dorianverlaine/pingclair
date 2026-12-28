@@ -142,12 +142,14 @@ impl FileServer {
                 .await?;
             self.declared_etag(request, meta, internal)
         } else {
-            meta.etags.for_coding(None).clone()
+            meta.etags
+                .as_ref()
+                .map(|tags| tags.for_coding(None).clone())
         };
-        Ok(match evaluate(request, &etag, meta.modified) {
+        Ok(match evaluate(request, etag.as_ref(), meta.modified) {
             Precondition::Proceed => None,
             Precondition::NotModified => Some(ServedResponse::NotModified(NotModified {
-                etag: etag.clone(),
+                etag,
                 last_modified: meta.last_modified.clone(),
                 vary_accept_encoding: self.config.varies_by_accept_encoding(),
                 vary_accept: false,
@@ -170,23 +172,27 @@ impl FileServer {
         &self,
         request: &FileRequest<'_>,
         meta: &FileMeta,
-        internal: HeaderValue,
-    ) -> HeaderValue {
+        internal: Option<HeaderValue>,
+    ) -> Option<HeaderValue> {
         let Some(policy) = request.response_policy else {
             return internal;
         };
         let mut headers = HeaderMap::with_capacity(5);
-        headers.insert("etag", internal.clone());
+        if let Some(tag) = &internal {
+            headers.insert("etag", tag.clone());
+        }
         headers.insert("content-type", meta.content_type.clone());
         headers.insert("content-length", meta.content_length.clone());
-        headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
+        if meta.accept_ranges {
+            headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
+        }
         if let Some(value) = &meta.last_modified {
             headers.insert("last-modified", value.clone());
         }
         if !policy(self.config.status.unwrap_or(200), &mut headers) {
             return internal;
         }
-        headers.get("etag").cloned().unwrap_or(internal)
+        headers.get("etag").cloned().or(internal)
     }
 
     /// 🏷️ Conditions compare against the selected body's validator, including
@@ -207,7 +213,7 @@ impl FileServer {
         file_size: u64,
         meta: &FileMeta,
         accept_encoding: Option<&str>,
-    ) -> pingclair_core::error::Result<HeaderValue> {
+    ) -> pingclair_core::error::Result<Option<HeaderValue>> {
         // 🗜️ An accepted sidecar is the representation, with or without a
         // range: its bytes on disk are what the client negotiated, so its tag
         // is what a conditional request compares against.
@@ -215,11 +221,14 @@ impl FileServer {
             && let Some((sidecar, metadata, encoding)) =
                 self.try_precompressed(file_path, accept_encoding).await
         {
-            let sidecar_meta = self.file_meta(&sidecar, &metadata)?;
+            let sidecar_meta = self.file_meta(&sidecar, &metadata).await?;
             return Ok(self.declared_etag(
                 request,
                 meta,
-                sidecar_meta.etags.for_sidecar(encoding).clone(),
+                sidecar_meta
+                    .etags
+                    .as_ref()
+                    .map(|tags| tags.for_sidecar(encoding).clone()),
             ));
         }
         // 🏷️ A range is judged against the identity representation's tag, and
@@ -227,11 +236,18 @@ impl FileServer {
         // one when the site set `ETag` (#265). A range whose `If-Range` does not
         // hold is ignored, so the full representation below may still be
         // compressed on the fly.
-        let identity_etag = self.declared_etag(request, meta, meta.etags.for_coding(None).clone());
-        if let Some(range) = request.range()
+        let identity_etag = self.declared_etag(
+            request,
+            meta,
+            meta.etags
+                .as_ref()
+                .map(|tags| tags.for_coding(None).clone()),
+        );
+        if meta.accept_ranges
+            && let Some(range) = request.range()
             && validators::if_range_holds(
                 request.if_range(),
-                &identity_etag,
+                identity_etag.as_ref(),
                 meta.last_modified.as_ref(),
                 meta.modified,
                 SystemTime::now(),
@@ -250,7 +266,13 @@ impl FileServer {
         } else {
             None
         };
-        Ok(self.declared_etag(request, meta, meta.etags.for_coding(coding).clone()))
+        Ok(self.declared_etag(
+            request,
+            meta,
+            meta.etags
+                .as_ref()
+                .map(|tags| tags.for_coding(coding).clone()),
+        ))
     }
 }
 
@@ -283,7 +305,7 @@ pub(super) enum Precondition {
 /// the resolution `Last-Modified` was sent with.
 pub(super) fn evaluate(
     request: &FileRequest<'_>,
-    etag: &HeaderValue,
+    etag: Option<&HeaderValue>,
     modified: Option<SystemTime>,
 ) -> Precondition {
     let headers = request.headers;
@@ -347,15 +369,18 @@ enum Comparison {
 fn any_tag_matches(
     headers: &HeaderMap,
     name: HeaderName,
-    etag: &HeaderValue,
+    etag: Option<&HeaderValue>,
     comparison: Comparison,
 ) -> bool {
-    let (current_weak, current) = split_weak(etag.as_bytes());
     headers.get_all(name).iter().any(|line| {
         let mut rest = line.as_bytes();
         if rest.trim_ascii() == b"*" {
             return true;
         }
+        let Some(etag) = etag else {
+            return false;
+        };
+        let (current_weak, current) = split_weak(etag.as_bytes());
         loop {
             rest = rest.trim_ascii_start();
             rest = rest.strip_prefix(b",").unwrap_or(rest).trim_ascii_start();
@@ -413,7 +438,7 @@ mod tests {
         let modified = httpdate::parse_http_date(MODIFIED).unwrap() + Duration::from_millis(700);
         evaluate(
             &FileRequest::new(&method, &headers),
-            &HeaderValue::from_static("\"v1\""),
+            Some(&HeaderValue::from_static("\"v1\"")),
             Some(modified),
         )
     }
@@ -487,14 +512,14 @@ mod tests {
         assert!(any_tag_matches(
             &headers,
             header::IF_NONE_MATCH,
-            &tag,
+            Some(&tag),
             Comparison::Weak
         ));
         let other = HeaderValue::from_static("\"a\"");
         assert!(!any_tag_matches(
             &headers,
             header::IF_NONE_MATCH,
-            &other,
+            Some(&other),
             Comparison::Weak
         ));
     }
