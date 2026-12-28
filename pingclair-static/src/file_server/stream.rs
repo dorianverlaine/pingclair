@@ -39,14 +39,26 @@ use super::{FileServerConfig, ServedResponse};
 /// It also carries the response metadata a partial or pre-compressed body needs
 /// (`status`, `content_range`, `content_encoding`), because otherwise every
 /// transport would have to reconstruct it and the two transports would drift.
+enum StreamSource {
+    Local(std::fs::File),
+    Bytes(bytes::Bytes),
+    Reader(Box<dyn crate::filesystem::AsyncFileReader>),
+}
+
+impl From<crate::filesystem::OpenedFile> for StreamSource {
+    fn from(opened: crate::filesystem::OpenedFile) -> Self {
+        match opened {
+            crate::filesystem::OpenedFile::Local(file) => Self::Local(file),
+            crate::filesystem::OpenedFile::Bytes(bytes) => Self::Bytes(bytes),
+            crate::filesystem::OpenedFile::Reader(reader) => Self::Reader(reader),
+        }
+    }
+}
+
 pub struct StreamingFile {
-    /// Synchronous file handle. Synchronous I/O is intentional: reads of
-    /// local regular files effectively never block (a page-cache hit is
-    /// microseconds), which is why nginx reads/sends files directly on its
-    /// event-loop threads. Routing every read through `tokio::fs` costs a
-    /// `spawn_blocking` cross-thread round trip per chunk — several per
-    /// request on this hot path.
-    pub file: std::fs::File,
+    /// 🗂️ Opened source handle: local reads run synchronously without a
+    /// blocking-pool hop, while remote/virtual backends stream asynchronously.
+    source: StreamSource,
     /// 🪟 Bytes this response body carries — the window, not the file.
     pub body_len: u64,
     /// Chunk size for streaming (default 64KB)
@@ -76,15 +88,17 @@ pub struct StreamingFile {
     /// 🧭 See [`ServedFile::vary_accept`]: true when this stream is the answer
     /// to a negotiated page.
     pub vary_accept: bool,
+    /// 🪟 Whether the backend accepts byte-range requests (`Accept-Ranges: bytes`).
+    pub accept_ranges: bool,
     /// Bytes read so far
     bytes_read: u64,
 }
 
 impl StreamingFile {
-    /// Read the next chunk of data (synchronous — see the `file` field for
-    /// why blocking I/O is deliberate here).
-    /// Returns None when the window has been sent.
-    pub fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    /// Read the next chunk of data, staying synchronous in place for local
+    /// files and awaiting async readers for remote/virtual backends.
+    /// Returns `None` when the window has been sent.
+    pub async fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         if self.bytes_read >= self.body_len {
             return Ok(None);
         }
@@ -94,17 +108,43 @@ impl StreamingFile {
         let remaining = (self.body_len - self.bytes_read) as usize;
         let to_read = remaining.min(self.chunk_size);
 
-        let mut buf = vec![0u8; to_read];
-        let n = self.file.read(&mut buf)?;
-
-        if n == 0 {
-            return Ok(None);
+        match &mut self.source {
+            StreamSource::Local(file) => {
+                let mut buf = vec![0u8; to_read];
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                buf.truncate(n);
+                self.bytes_read += n as u64;
+                Ok(Some(buf))
+            }
+            StreamSource::Bytes(bytes) => {
+                let offset = self.bytes_read as usize;
+                if offset >= bytes.len() {
+                    return Ok(None);
+                }
+                let end = offset.saturating_add(to_read).min(bytes.len());
+                self.bytes_read += (end - offset) as u64;
+                Ok(Some(bytes[offset..end].to_vec()))
+            }
+            StreamSource::Reader(reader) => match reader.read_chunk(to_read).await? {
+                Some(chunk) => {
+                    if chunk.is_empty() {
+                        return Ok(None);
+                    }
+                    if chunk.len() > to_read {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "AsyncFileReader returned more than max_bytes",
+                        ));
+                    }
+                    self.bytes_read += chunk.len() as u64;
+                    Ok(Some(chunk.to_vec()))
+                }
+                None => Ok(None),
+            },
         }
-
-        buf.truncate(n);
-        self.bytes_read += n as u64;
-
-        Ok(Some(buf))
     }
 
     /// Get progress as a fraction (0.0 - 1.0)
@@ -236,25 +276,22 @@ impl FileServer {
             None => return Ok(None),
         };
 
-        // Check if file exists. `std::fs` on purpose: stat of a local file
-        // is a cheap syscall, while `tokio::fs::metadata` would dispatch a
-        // `spawn_blocking` cross-thread round trip per request.
-        let metadata = match std::fs::metadata(&file_path) {
+        let metadata = match self.config.backend.stat(&file_path).await {
             Ok(m) if m.is_file() => m,
             _ => return Ok(None),
         };
 
-        Ok(Some(Self::open_stream(self, file_path, &metadata)?))
+        Ok(Some(Self::open_stream(self, file_path, &metadata).await?))
     }
 
     /// Open `file_path` for chunked streaming, computing the response
     /// metadata (MIME, Last-Modified, ETag) from the already-fetched stat.
-    pub(super) fn open_stream(
+    pub(super) async fn open_stream(
         server: &FileServer,
         file_path: PathBuf,
-        metadata: &std::fs::Metadata,
+        metadata: &crate::filesystem::FsMetadata,
     ) -> Result<StreamingFile> {
-        Self::open_stream_window(server, file_path, metadata, StreamWindow::whole_file())
+        Self::open_stream_window(server, file_path, metadata, StreamWindow::whole_file()).await
     }
 
     /// 🪟 Opens a stream over part of a file, with the response metadata that
@@ -266,24 +303,23 @@ impl FileServer {
     /// most was the one guaranteed to be buffered. Seeking once and bounding
     /// the reads costs one `lseek` and makes per-request memory the chunk size
     /// again, whatever the client asked for.
-    pub(super) fn open_stream_window(
+    pub(super) async fn open_stream_window(
         server: &FileServer,
         file_path: PathBuf,
-        metadata: &std::fs::Metadata,
+        metadata: &crate::filesystem::FsMetadata,
         window: StreamWindow,
     ) -> Result<StreamingFile> {
         let body_len = window.length.unwrap_or(metadata.len());
 
-        // Open file handle (no reading yet - zero-copy preparation)
-        let mut file = std::fs::File::open(&file_path)?;
-        if window.start > 0 {
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(window.start))?;
-        }
-        let meta = server.file_meta(&file_path, metadata)?;
+        let opened = server
+            .config
+            .backend
+            .open(&file_path, window.start, window.length)
+            .await?;
+        let meta = server.file_meta(&file_path, metadata).await?;
 
         Ok(StreamingFile {
-            file,
+            source: opened.into(),
             body_len,
             chunk_size: 64 * 1024, // 64KB chunks
             content_type: meta.content_type.clone(),
@@ -297,21 +333,21 @@ impl FileServer {
             path: file_path,
             last_modified: meta.last_modified.clone(),
             // 🏷️ A sidecar window carries its coding, and its tag must say so.
-            etag: Some(
-                meta.etags
-                    .for_coding(
-                        window
-                            .content_encoding
-                            .as_ref()
-                            .and_then(|v| v.to_str().ok()),
-                    )
-                    .clone(),
-            ),
+            etag: meta.etags.as_ref().map(|tags| {
+                tags.for_coding(
+                    window
+                        .content_encoding
+                        .as_ref()
+                        .and_then(|v| v.to_str().ok()),
+                )
+                .clone()
+            }),
             status: window.status,
             content_range: window.content_range,
             content_encoding: window.content_encoding,
             vary_accept_encoding: server.config.varies_by_accept_encoding(),
             vary_accept: false,
+            accept_ranges: meta.accept_ranges,
             bytes_read: 0,
         })
     }
@@ -329,7 +365,7 @@ impl FileServer {
         let Some(file_path) = self.resolve_path(path) else {
             return Ok(false);
         };
-        match std::fs::metadata(&file_path) {
+        match self.config.backend.stat(&file_path).await {
             Ok(m) => Ok(m.len() > Self::STREAMING_THRESHOLD),
             Err(_) => Ok(false),
         }
@@ -371,7 +407,7 @@ mod serve_auto_tests {
             ServedResponse::Stream(mut stream) => {
                 assert_eq!(stream.body_len, body.len() as u64);
                 let mut got = Vec::new();
-                while let Some(chunk) = stream.read_chunk().unwrap() {
+                while let Some(chunk) = stream.read_chunk().await.unwrap() {
                     got.extend_from_slice(&chunk);
                 }
                 assert_eq!(got, body, "streamed bytes must equal the file");
@@ -402,7 +438,7 @@ mod serve_auto_tests {
             ServedResponse::Stream(mut stream) => {
                 assert_eq!(stream.body_len, body.len() as u64);
                 let mut got = Vec::new();
-                while let Some(chunk) = stream.read_chunk().unwrap() {
+                while let Some(chunk) = stream.read_chunk().await.unwrap() {
                     got.extend_from_slice(&chunk);
                 }
                 assert_eq!(got, body, "streamed bytes must equal the file");
@@ -646,7 +682,7 @@ mod bounded_memory_tests {
         match response {
             ServedResponse::Stream(mut stream) => {
                 let mut largest = 0;
-                while let Some(chunk) = stream.read_chunk().unwrap() {
+                while let Some(chunk) = stream.read_chunk().await.unwrap() {
                     largest = largest.max(chunk.len());
                 }
                 largest
@@ -781,7 +817,7 @@ mod bounded_memory_tests {
         );
 
         let mut received = Vec::new();
-        while let Some(chunk) = stream.read_chunk().unwrap() {
+        while let Some(chunk) = stream.read_chunk().await.unwrap() {
             received.extend_from_slice(&chunk);
         }
         assert_eq!(received.len(), end - start + 1);

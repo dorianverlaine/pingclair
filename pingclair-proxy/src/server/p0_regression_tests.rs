@@ -251,10 +251,15 @@ fn a_response_file_server_is_built_once_per_configuration() {
         browse: false,
         browse_limit: None,
         compress: true,
+        fs: None,
     };
 
-    let first = state.response_file_server(&wanted, "/srv/errors");
-    let second = state.response_file_server(&wanted, "/srv/errors");
+    let first = state
+        .response_file_server(&wanted, "/srv/errors", None)
+        .unwrap();
+    let second = state
+        .response_file_server(&wanted, "/srv/errors", None)
+        .unwrap();
     assert!(
         Arc::ptr_eq(&first, &second),
         "the same configuration must yield the same file server, caches and all"
@@ -268,7 +273,9 @@ fn a_response_file_server_is_built_once_per_configuration() {
     };
     assert!(!Arc::ptr_eq(
         &first,
-        &state.response_file_server(&elsewhere, "/srv/other")
+        &state
+            .response_file_server(&elsewhere, "/srv/other", None)
+            .unwrap()
     ));
 }
 
@@ -286,10 +293,15 @@ fn a_request_derived_root_is_not_cached() {
         browse: false,
         browse_limit: None,
         compress: false,
+        fs: None,
     };
 
-    let first = state.response_file_server(&wanted, "/srv/from-vars");
-    let second = state.response_file_server(&wanted, "/srv/from-vars");
+    let first = state
+        .response_file_server(&wanted, "/srv/from-vars", None)
+        .unwrap();
+    let second = state
+        .response_file_server(&wanted, "/srv/from-vars", None)
+        .unwrap();
     assert!(
         !Arc::ptr_eq(&first, &second),
         "a `.` root resolves per request and must not be keyed on"

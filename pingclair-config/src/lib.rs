@@ -382,6 +382,7 @@ fn merge_globals(
         acme_ca_root,
         preferred_chains,
         geoip2,
+        filesystems,
     } = from;
 
     // 📝 Scalars: a file that said something overrides one that did not. The
@@ -545,6 +546,18 @@ fn merge_globals(
             )));
         }
         into.listener_options.insert(address, options);
+    }
+
+    for (name, backend) in filesystems {
+        if into.filesystems.contains_key(&name) {
+            return Err(FullCompileError::Compile(pingclair_config_compile_error(
+                format!(
+                    "filesystem `{name}` is declared in more than one file (seen again in {})",
+                    path.display()
+                ),
+            )));
+        }
+        into.filesystems.insert(name, backend);
     }
 
     // 🧩 Lists accumulate rather than replace. Two files each adding blocked

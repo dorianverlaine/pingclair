@@ -29,9 +29,9 @@ pub(crate) struct PreparedErrorRoute {
     pub(crate) pipeline: HandlerConfig,
     /// 🎯 Matchers for `pipeline`, compiled once.
     pub(crate) precompile: MatcherPrecompile,
-    /// 📂 The file server a `file_server` inside the route serves from, built
-    /// from that handler's own configuration — root included.
-    pub(crate) file_server: Option<Arc<pingclair_static::FileServer>>,
+    /// 🗂️ Backend-aware compiled file server supporting static `fs` and
+    /// per-request `{http.vars.fs}` selection.
+    pub(crate) compiled_file_server: Option<Arc<crate::server::CompiledFileServer>>,
     /// ⚡ This route's own compiled regular expressions, looked up by pattern.
     ///
     /// 🚨 A `rewrite` inside `handle_errors` used to look its pattern up in
@@ -44,7 +44,10 @@ pub(crate) struct PreparedErrorRoute {
 /// 🚨 Prepares every error route of one server, index-aligned with
 /// `ServerConfig::error_routes`. The site's `encode` settings reach the
 /// error routes' file servers as they reach every other.
-pub(crate) fn prepare(site: &ServerConfig) -> Arc<[PreparedErrorRoute]> {
+pub(crate) fn prepare(
+    site: &ServerConfig,
+    filesystems: &pingclair_static::FilesystemRegistry,
+) -> Arc<[PreparedErrorRoute]> {
     site.error_routes
         .iter()
         .map(|route| {
@@ -53,8 +56,11 @@ pub(crate) fn prepare(site: &ServerConfig) -> Arc<[PreparedErrorRoute]> {
             };
             let mut regexes = HashMap::new();
             crate::server::collect_route_regexes(&pipeline, &mut regexes);
+            let compiled_file_server =
+                crate::server::build_compiled_file_server(&pipeline, site, filesystems)
+                    .map(Arc::new);
             PreparedErrorRoute {
-                file_server: crate::server::build_file_server(&pipeline, site),
+                compiled_file_server,
                 precompile: pingclair_core::server::precompile_handler_list(&route.handlers),
                 regexes,
                 pipeline,

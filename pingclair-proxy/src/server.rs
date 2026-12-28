@@ -668,6 +668,14 @@ pub struct ProxyState {
     pub health_checkers: Vec<Option<Arc<HealthChecker>>>,
     /// File servers per route
     pub file_servers: Vec<Option<Arc<pingclair_static::FileServer>>>,
+    /// 🗂️ Compiled named-backend registry shared by this site generation.
+    pub(crate) filesystems: Arc<pingclair_static::FilesystemRegistry>,
+    /// 🗂️ Backend-aware compiled file servers per route, parallel to `file_servers`.
+    pub(crate) compiled_file_servers: Vec<Option<Arc<CompiledFileServer>>>,
+    /// 🗂️ Per-node compiled file servers keyed by `HandlerConfig` address.
+    /// `Some(None)` records a node rejected at build time so it never falls
+    /// back to a sibling `file_server` in the same route.
+    pub(crate) file_server_nodes: HashMap<usize, Option<Arc<CompiledFileServer>>>,
     /// 📂 File servers for `handle_response { file_server }`, built once per
     /// distinct configuration rather than once per response.
     ///
@@ -1334,6 +1342,19 @@ impl ProxyState {
 
     /// ♻️ Rebuilds configuration while retaining compatible breaker state.
     fn new_with_previous(config: ServerConfig, previous: Option<&ProxyState>) -> Self {
+        Self::new_with_previous_and_filesystems(
+            config,
+            previous,
+            Arc::new(pingclair_static::FilesystemRegistry::default()),
+        )
+    }
+
+    /// ♻️ Rebuilds configuration with an explicit named-filesystem registry.
+    fn new_with_previous_and_filesystems(
+        config: ServerConfig,
+        previous: Option<&ProxyState>,
+        filesystems: Arc<pingclair_static::FilesystemRegistry>,
+    ) -> Self {
         // ⚡ Configuration decides whether these request variables can ever be
         // observed. Serialising once at load is deliberately conservative: a
         // literal mention may produce a false positive, while a false negative
@@ -1343,7 +1364,24 @@ impl ProxyState {
             encoded.windows(PREFIX.len()).any(|window| window == PREFIX)
         });
         let router = Router::new(config.routes.clone());
-        let error_routes = crate::error_routes::prepare(&config);
+        let error_routes = crate::error_routes::prepare(&config, &filesystems);
+        let mut file_server_nodes = HashMap::new();
+        for route in &config.routes {
+            collect_file_servers(
+                &route.handler,
+                &config,
+                &filesystems,
+                &mut file_server_nodes,
+            );
+        }
+        for prepared in error_routes.iter() {
+            collect_file_servers(
+                &prepared.pipeline,
+                &config,
+                &filesystems,
+                &mut file_server_nodes,
+            );
+        }
         let mut map_plans = HashMap::new();
         for route in &config.routes {
             collect_map_plans(&route.handler, &mut map_plans);
@@ -1412,6 +1450,7 @@ impl ProxyState {
         let mut subrequests = Vec::new();
         let mut health_checkers = Vec::new();
         let mut file_servers = Vec::new();
+        let mut compiled_file_servers = Vec::new();
         let mut rate_limiters = Vec::new();
         let mut route_protections = Vec::new();
         let mut hash_key_sources = Vec::new();
@@ -1735,10 +1774,15 @@ impl ProxyState {
             health_checkers.push(None);
 
             // File server (possibly nested inside a handle/route block)
-            let file_server = build_file_server(&route.handler, &config);
+            let compiled_fs =
+                build_compiled_file_server(&route.handler, &config, &filesystems).map(Arc::new);
+            let file_server = compiled_fs
+                .as_ref()
+                .map(|compiled| Arc::clone(compiled.default_server()));
             if file_server.is_some() {
                 tracing::info!("📁 Initialized file server for route {}", route.path);
             }
+            compiled_file_servers.push(compiled_fs);
             file_servers.push(file_server);
 
             // 🚦 Every hoisted guard keeps its element matcher: a scoped line
@@ -1934,6 +1978,9 @@ impl ProxyState {
             subrequests,
             health_checkers,
             file_servers,
+            filesystems,
+            compiled_file_servers,
+            file_server_nodes,
             response_file_servers: Arc::new(
                 std::sync::Mutex::new(std::collections::HashMap::new()),
             ),
@@ -2282,6 +2329,8 @@ pub struct PingclairProxy {
     /// A reload publishes routes and client-auth rotation as one generation,
     /// so a request never runs against a half-published security policy.
     listener_policy: Arc<crate::client_auth::PublishedListenerPolicy>,
+    /// 🗂️ Named filesystem registry compiled from `global.filesystems`.
+    filesystems: Arc<ArcSwap<pingclair_static::FilesystemRegistry>>,
     /// 🔌 Shared upstream connector for inline sub-requests (`forward_auth`),
     /// with the same keepalive pool the H3 path uses.
     pub connector: Arc<pingora_core::connectors::http::Connector>,
@@ -2305,6 +2354,9 @@ impl Default for PingclairProxy {
             listener_policy: Arc::new(crate::client_auth::PublishedListenerPolicy::new(Arc::new(
                 crate::client_auth::ClientAuthTable::default(),
             ))),
+            filesystems: Arc::new(ArcSwap::from_pointee(
+                pingclair_static::FilesystemRegistry::default(),
+            )),
             connector: Arc::new(pingora_core::connectors::http::Connector::new(Some(
                 pingora_core::connectors::ConnectorOptions::new(512),
             ))),
@@ -2312,24 +2364,68 @@ impl Default for PingclairProxy {
     }
 }
 
+/// 🗂️ Result of resolving a `file_server` node and backend for one request.
+pub(crate) enum ResolvedFileServer<'a> {
+    Ready(&'a Arc<pingclair_static::FileServer>),
+    UnknownBackend,
+    Unconfigured,
+}
+
 impl ProxyState {
+    /// 🗂️ Resolves the exact compiled `file_server` node and backend for a request.
+    pub(crate) fn resolve_file_server(
+        &self,
+        node_key: usize,
+        route_index: usize,
+        error_scope: Option<crate::error_routes::ErrorScope>,
+        fs_var: Option<&str>,
+    ) -> ResolvedFileServer<'_> {
+        let compiled = match self.file_server_nodes.get(&node_key) {
+            Some(entry) => entry.as_ref(),
+            None => match error_scope {
+                Some(scope) => self
+                    .error_routes
+                    .get(scope.route)
+                    .and_then(|route| route.compiled_file_server.as_ref()),
+                None => self
+                    .compiled_file_servers
+                    .get(route_index)
+                    .and_then(Option::as_ref),
+            },
+        };
+        let Some(compiled) = compiled else {
+            return ResolvedFileServer::Unconfigured;
+        };
+        match compiled.select(fs_var) {
+            Some(server) => ResolvedFileServer::Ready(server),
+            None => ResolvedFileServer::UnknownBackend,
+        }
+    }
+
     /// 📂 The file server a `handle_response { file_server }` asked for, built
     /// once and shared.
     ///
     /// `root` is passed in already resolved, because the configured `"."` means
     /// "read `{http.vars.root}` at request time" and only the caller knows what
-    /// that came out as.
+    /// that came out as. Returns `None` when a static or dynamic `fs` names an
+    /// unregistered backend (fail closed).
     ///
-    /// 🚫 A resolved root that did not come from the configuration is built
-    /// fresh and not remembered. `{http.vars.root}` can be assembled from the
-    /// request, and a map keyed on something a client can vary is a way to grow
-    /// this process without bound — the same shape as the metrics label this
-    /// repository already had to cap.
+    /// 🚫 A resolved root or dynamic `{http.vars.fs}` that did not come from the
+    /// configuration is built fresh and not remembered, preventing cache
+    /// aliasing and unbounded growth from request-derived values.
     pub(crate) fn response_file_server(
         &self,
         wanted: &crate::http_policy::ResponseFileServer,
         root: &str,
-    ) -> Arc<pingclair_static::FileServer> {
+        fs_var: Option<&str>,
+    ) -> Option<Arc<pingclair_static::FileServer>> {
+        let (backend, is_dynamic_fs) = match wanted.fs.as_deref() {
+            None | Some("") | Some("{http.vars.fs}") | Some("{vars.fs}") => match fs_var {
+                None | Some("") => (self.filesystems.local(), false),
+                Some(name) => (self.filesystems.get(name)?, true),
+            },
+            Some(static_name) => (self.filesystems.get(static_name)?, false),
+        };
         let build = || {
             Arc::new(pingclair_static::FileServer::new(
                 pingclair_static::FileServerConfig {
@@ -2341,6 +2437,7 @@ impl ProxyState {
                     encode: self.config.encode.clone(),
                     encodings: self.config.encodings.clone(),
                     gzip_types: self.config.gzip_types.clone(),
+                    backend: Arc::clone(&backend),
                     // 📄 A response subroute supports only a bare `file_server`,
                     // so everything else keeps its default — sidecar lookup
                     // included, which stays off.
@@ -2348,22 +2445,22 @@ impl ProxyState {
                 },
             ))
         };
-        if wanted.root == "." {
-            return build();
+        if wanted.root == "." || is_dynamic_fs {
+            return Some(build());
         }
         let mut cache = match self.response_file_servers.lock() {
             Ok(cache) => cache,
             // 🧯 A poisoned lock means another thread panicked holding it. The
             // cache is only an optimisation, so answer without it rather than
             // turning someone else's panic into this request's.
-            Err(_) => return build(),
+            Err(_) => return Some(build()),
         };
         if let Some(existing) = cache.get(wanted) {
-            return Arc::clone(existing);
+            return Some(Arc::clone(existing));
         }
         let built = build();
         cache.insert(wanted.clone(), Arc::clone(&built));
-        built
+        Some(built)
     }
 }
 
@@ -2404,10 +2501,24 @@ impl PingclairProxy {
             ),
             proxy_protocol_required,
             listener_policy,
+            filesystems: Arc::new(ArcSwap::from_pointee(
+                pingclair_static::FilesystemRegistry::default(),
+            )),
             connector: Arc::new(pingora_core::connectors::http::Connector::new(Some(
                 pingora_core::connectors::ConnectorOptions::new(512),
             ))),
         }
+    }
+
+    /// 🗂️ Attaches the compiled named-filesystem registry at startup.
+    pub fn with_filesystems(self, filesystems: Arc<pingclair_static::FilesystemRegistry>) -> Self {
+        self.filesystems.store(filesystems);
+        self
+    }
+
+    /// 🗂️ Replaces the published named-filesystem registry during reload.
+    pub fn set_filesystems(&self, filesystems: Arc<pingclair_static::FilesystemRegistry>) {
+        self.filesystems.store(filesystems);
     }
 
     /// 🧪 Creates a non-TLS proxy with a trusted-proxy policy.
@@ -2629,13 +2740,14 @@ impl PingclairProxy {
     /// 📌 Startup only, off the request path: each call copies the route
     /// table, which is the price of lock-free reads for every request.
     pub fn add_server(&self, config: ServerConfig) {
+        let filesystems = self.filesystems.load_full();
         self.listener_policy.replace_routes(|current| {
             let mut next = RouteTable {
                 hosts: current.hosts.clone(),
                 default: current.default.clone(),
                 access_logging: current.access_logging,
             };
-            Self::register_site(&mut next, current, config.clone());
+            Self::register_site(&mut next, current, config.clone(), &filesystems);
             next.refresh_access_logging();
             next
         });
@@ -2648,24 +2760,31 @@ impl PingclairProxy {
     /// each one is a virtual host for the same configuration. The legacy
     /// single-name field is the fallback so JSON documents written before
     /// `names` existed still register exactly as before.
-    fn register_site(next: &mut RouteTable, previous: &RouteTable, config: ServerConfig) {
+    fn register_site(
+        next: &mut RouteTable,
+        previous: &RouteTable,
+        config: ServerConfig,
+        filesystems: &Arc<pingclair_static::FilesystemRegistry>,
+    ) {
         let domains: Vec<&str> = if config.names.is_empty() {
             config.name.iter().map(String::as_str).collect()
         } else {
             config.names.iter().map(String::as_str).collect()
         };
         if domains.is_empty() {
-            next.default = Some(Arc::new(ProxyState::new_with_previous(
+            next.default = Some(Arc::new(ProxyState::new_with_previous_and_filesystems(
                 config.clone(),
                 previous.default.as_deref(),
+                Arc::clone(filesystems),
             )));
             return;
         }
         for domain in domains {
             if domain == "_" || domain == "*" || domain.starts_with(':') {
-                next.default = Some(Arc::new(ProxyState::new_with_previous(
+                next.default = Some(Arc::new(ProxyState::new_with_previous_and_filesystems(
                     config.clone(),
                     previous.default.as_deref(),
+                    Arc::clone(filesystems),
                 )));
             } else {
                 // 🔤 Canonical at publication, so a lookup never has to guess
@@ -2677,9 +2796,10 @@ impl PingclairProxy {
                 // `[::1]` must drop them too; kept, it was a key no request
                 // could ever produce.
                 let domain = crate::http_policy::request_host(domain).into_owned();
-                let state = Arc::new(ProxyState::new_with_previous(
+                let state = Arc::new(ProxyState::new_with_previous_and_filesystems(
                     config.clone(),
                     previous.hosts.get(&domain).map(Arc::as_ref),
+                    Arc::clone(filesystems),
                 ));
                 next.hosts.insert(domain, state);
             }
@@ -2708,11 +2828,20 @@ impl PingclairProxy {
     /// router and handler state — and it runs before anything is swapped, so
     /// traffic keeps using the current generation the whole time.
     pub fn prepare_routes(&self, servers: Vec<ServerConfig>) -> RouteTable {
+        self.prepare_routes_with_filesystems(servers, self.filesystems.load_full())
+    }
+
+    /// 🏗️ Builds the next route table against an explicit filesystem registry.
+    pub fn prepare_routes_with_filesystems(
+        &self,
+        servers: Vec<ServerConfig>,
+        filesystems: Arc<pingclair_static::FilesystemRegistry>,
+    ) -> RouteTable {
         let generation = self.listener_policy.generation();
         let previous = generation.routes();
         let mut next = RouteTable::default();
         for config in servers {
-            Self::register_site(&mut next, previous, config);
+            Self::register_site(&mut next, previous, config, &filesystems);
         }
         next.refresh_access_logging();
         next
@@ -3534,7 +3663,19 @@ impl PingclairProxy {
             let Some(state) = ctx.state.as_ref() else {
                 return Ok(false);
             };
-            let server = state.response_file_server(&file_server, &root);
+            let Some(server) =
+                state.response_file_server(&file_server, &root, ctx.request_vars.get("fs"))
+            else {
+                // 🚨 Fail closed like the missing-file branch below rather than
+                // resurrecting the upstream response.
+                ctx.response_decision_error = Some(404);
+                tracing::warn!(
+                    path = session.req_header().uri.path(),
+                    root = %root,
+                    "⚠️ handle_response file_server referenced an unknown filesystem backend; raising a routable 404"
+                );
+                return Ok(true);
+            };
             let request_path = session.req_header().uri.path();
             if let Ok(Some(stream)) = server.serve_streaming(request_path).await {
                 let existing: Vec<String> = upstream_response
@@ -4173,7 +4314,7 @@ impl PingclairProxy {
             session
                 .write_response_header(Box::new(response), false)
                 .await?;
-            while let Ok(Some(chunk)) = stream.read_chunk() {
+            while let Ok(Some(chunk)) = stream.read_chunk().await {
                 Self::write_local_body(session, ctx, Bytes::from(chunk), false).await?;
             }
             Self::write_local_body(session, ctx, Bytes::new(), true).await?;
@@ -4494,7 +4635,9 @@ impl PingclairProxy {
                     &mut response,
                     &ctx.active_status_replace,
                     stream,
-                )? {
+                )
+                .await?
+                {
                     Ok((buffered, eof)) => {
                         prefetched_file_chunks = buffered;
                         file_eof = eof;
@@ -4574,7 +4717,7 @@ impl PingclairProxy {
                     Self::write_local_body(session, ctx, chunk, last).await?;
                 }
                 if !file_eof {
-                    while let Some(chunk) = stream.read_chunk().map_err(|error| {
+                    while let Some(chunk) = stream.read_chunk().await.map_err(|error| {
                         pingora_core::Error::because(
                             pingora_core::ErrorType::ReadError,
                             "streaming intercepted file body",
@@ -5485,14 +5628,38 @@ impl PingclairProxy {
                 // 🚨 Inside an error route the file server is that route's
                 // own, and the page goes out with the error's status.
                 let error_scope = ctx.error_scope;
-                let maybe_file_server = ctx.state.as_ref().and_then(|state| match error_scope {
-                    Some(scope) => state
-                        .error_routes
-                        .get(scope.route)
-                        .and_then(|route| route.file_server.clone()),
-                    None => state.file_servers.get(route_index).and_then(|f| f.clone()),
-                });
+                let resolved = match ctx.state.as_ref() {
+                    Some(state) => state.resolve_file_server(
+                        handler as *const HandlerConfig as usize,
+                        route_index,
+                        error_scope,
+                        ctx.request_vars.get("fs"),
+                    ),
+                    None => ResolvedFileServer::Unconfigured,
+                };
                 let status_for = |own: u16| error_scope.map_or(own, |scope| scope.status);
+
+                let maybe_file_server = match resolved {
+                    ResolvedFileServer::Ready(fs) => Some(Arc::clone(fs)),
+                    ResolvedFileServer::Unconfigured => None,
+                    ResolvedFileServer::UnknownBackend if *pass_thru => return Ok(false),
+                    ResolvedFileServer::UnknownBackend => {
+                        let header = Self::build_downstream_header(session, 404, Some(2))?;
+                        if !self
+                            .write_local_response(
+                                session,
+                                ctx,
+                                header,
+                                LocalResponseBody::Empty,
+                                true,
+                            )
+                            .await?
+                        {
+                            ctx.error_status = Some(404);
+                        }
+                        return Ok(true);
+                    }
+                };
 
                 if let Some(file_server) = maybe_file_server {
                     // 🏷️ The method and header fields go over whole:
@@ -5564,7 +5731,9 @@ impl PingclairProxy {
                         // content, and the header write strips nothing here.
                         Ok(Some(pingclair_static::ServedResponse::NotModified(not_modified))) => {
                             let mut header = Self::build_downstream_header(session, 304, Some(3))?;
-                            header.insert_header("ETag", not_modified.etag)?;
+                            if let Some(etag) = not_modified.etag {
+                                header.insert_header("ETag", etag)?;
+                            }
                             if let Some(lm) = not_modified.last_modified {
                                 header.insert_header("Last-Modified", lm)?;
                             }
@@ -5682,7 +5851,9 @@ impl PingclairProxy {
                             if stream.vary_accept {
                                 crate::response_encoding::vary_on_accept(&mut header)?;
                             }
-                            header.insert_header("Accept-Ranges", "bytes")?;
+                            if stream.accept_ranges {
+                                header.insert_header("Accept-Ranges", "bytes")?;
+                            }
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -5724,7 +5895,9 @@ impl PingclairProxy {
                             if file.vary_accept {
                                 crate::response_encoding::vary_on_accept(&mut header)?;
                             }
-                            header.insert_header("Accept-Ranges", "bytes")?;
+                            if file.accept_ranges {
+                                header.insert_header("Accept-Ranges", "bytes")?;
+                            }
                             self.write_local_response(
                                 session,
                                 ctx,
@@ -9677,7 +9850,9 @@ impl ProxyHttp for PingclairProxy {
                 ctx,
                 &mut response,
                 &mut stream,
-            )? {
+            )
+            .await?
+            {
                 Ok(res) => res,
                 Err(status) => {
                     return pingora_core::Error::e_explain(
@@ -9692,6 +9867,10 @@ impl ProxyHttp for PingclairProxy {
                 // after this hook returns.
                 response.set_version(http::Version::HTTP_11);
             }
+            // 🔌 Returning `Err(InternalError)` below exits `process_request`
+            // with `server_reuse = false`, so HTTP/1.1 must advertise
+            // `Connection: close` before writing headers.
+            session.as_mut().set_keepalive(None);
             session
                 .write_response_header(Box::new(response), false)
                 .await?;
@@ -9707,7 +9886,7 @@ impl ProxyHttp for PingclairProxy {
                     Self::write_local_body(session, ctx, chunk, last).await?;
                 }
                 while !file_eof
-                    && let Some(chunk) = stream.read_chunk().map_err(|error| {
+                    && let Some(chunk) = stream.read_chunk().await.map_err(|error| {
                         pingora_core::Error::because(
                             pingora_core::ErrorType::ReadError,
                             "streaming intercepted proxy response file",
@@ -10152,7 +10331,7 @@ impl ProxyHttp for PingclairProxy {
         if ctx.response_takeover_complete {
             return pingora_proxy::FailToProxy {
                 error_code: ctx.response_status,
-                can_reuse_downstream: true,
+                can_reuse_downstream: false,
             };
         }
 
@@ -10738,14 +10917,15 @@ impl ProxyHttp for PingclairProxy {
 mod replace;
 mod route_collectors;
 pub(crate) use route_collectors::{
-    RouteBodyTimeouts, build_file_server, collect_route_regexes, compiled_header_replacement,
-    contains_reverse_proxy, find_reverse_proxy_config, render_template,
+    CompiledFileServer, RouteBodyTimeouts, build_compiled_file_server, collect_route_regexes,
+    compiled_header_replacement, contains_reverse_proxy, find_reverse_proxy_config,
+    render_template,
 };
 use route_collectors::{
     build_extra_proxy_slot, build_weighted_upstreams, collect_access_control_guards,
-    collect_jwt_plans, collect_map_plans, collect_rate_limit_guards, collect_request_body_ceiling,
-    collect_request_body_timeouts, collect_response_replace_plans, collect_reverse_proxies,
-    collect_subrequest_plans, guard_matcher_request,
+    collect_file_servers, collect_jwt_plans, collect_map_plans, collect_rate_limit_guards,
+    collect_request_body_ceiling, collect_request_body_timeouts, collect_response_replace_plans,
+    collect_reverse_proxies, collect_subrequest_plans, guard_matcher_request,
 };
 #[cfg(test)]
 use route_collectors::{go_layout_to_chrono, normalize_filter_calls};

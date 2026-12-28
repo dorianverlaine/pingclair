@@ -149,6 +149,9 @@ pub struct GlobalBlock {
     pub preferred_chains: Option<pingclair_core::config::PreferredChains>,
     /// 🌐 Global `geoip2` database directory, editions, and explicit MMDB paths.
     pub geoip2: Option<pingclair_core::config::Geoip2Config>,
+    /// 🗂️ Named filesystem backends declared by global `filesystem <name> <module> ...`.
+    pub filesystems:
+        std::collections::BTreeMap<String, pingclair_core::config::FilesystemBackendConfig>,
     pub directives: Vec<Directive>,
 }
 
@@ -1316,6 +1319,8 @@ pub struct FileServerConfig {
     pub etag_file_extensions: Vec<String>,
     /// 🧭 Representations negotiated from a page's `Accept` (`negotiate`).
     pub negotiate: Vec<pingclair_core::config::Negotiation>,
+    /// 🗂️ Named filesystem backend selected by `file_server { fs <name> }`.
+    pub fs: Option<String>,
 }
 
 // ============================================================

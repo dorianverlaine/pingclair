@@ -181,6 +181,35 @@ pub(super) fn adapt_server(
                 "root" => {
                     server.root = Some(parse_root_directive(&sub_d, &server.matchers)?);
                 }
+                "fs" => {
+                    // 🗂️ `fs [<matcher>] <name>` sets `{http.vars.fs}` for
+                    // matching requests, using the same specificity order as `vars`.
+                    let (matcher, _) = parse_matcher_and_block(&sub_d)?;
+                    let mut handler_d = sub_d.clone();
+                    if matcher.is_some() {
+                        if handler_d.args.is_empty() {
+                            return Err(AdapterError::ArgumentCount("fs".into(), 1, 0));
+                        }
+                        handler_d.drop_first_arg();
+                    }
+                    let args = if handler_d.args.first().is_some_and(|arg| arg == "*") {
+                        &handler_d.args[1..]
+                    } else {
+                        &handler_d.args[..]
+                    };
+                    if handler_d.block.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "fs".into(),
+                            "does not accept a block".into(),
+                        ));
+                    }
+                    let [name] = args else {
+                        return Err(AdapterError::ArgumentCount("fs".into(), 1, args.len()));
+                    };
+                    let mut values = BTreeMap::new();
+                    values.insert("fs".to_string(), name.clone());
+                    server.vars_routes.push(VarsRule { matcher, values });
+                }
                 "vars" => {
                     // 🧰 `vars [<matcher>] <name> <value>` and
                     // `vars { <name> <value> … }` become site-level rules.

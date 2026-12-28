@@ -190,7 +190,7 @@ impl SidecarTag {
 /// response here carries — has no such gap.
 pub(super) fn if_range_holds(
     if_range: Option<&str>,
-    etag: &HeaderValue,
+    etag: Option<&HeaderValue>,
     last_modified: Option<&HeaderValue>,
     modified: Option<SystemTime>,
     now: SystemTime,
@@ -202,6 +202,9 @@ pub(super) fn if_range_holds(
         return false;
     }
     if value.starts_with('"') {
+        let Some(etag) = etag else {
+            return false;
+        };
         let etag = etag.as_bytes();
         return !etag.starts_with(b"W/") && etag == value.as_bytes();
     }
@@ -224,7 +227,7 @@ mod tests {
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         if_range_holds(
             if_range,
-            &HeaderValue::from_str(etag).unwrap(),
+            Some(&HeaderValue::from_str(etag).unwrap()),
             Some(&HeaderValue::from_static(DATE)),
             Some(modified),
             modified + age,

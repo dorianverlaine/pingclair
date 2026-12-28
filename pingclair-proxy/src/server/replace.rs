@@ -65,7 +65,7 @@ fn finalize_override_headers(response: &mut ResponseHeader, status_override: Opt
 }
 
 /// 📂 Probes a local or intercepted `StreamingFile` for `replace_status` before writing headers.
-pub(super) fn probe_streaming_file_status(
+pub(super) async fn probe_streaming_file_status(
     method: &http::Method,
     response: &mut ResponseHeader,
     plans: &[Arc<CompiledStatusReplace>],
@@ -80,7 +80,7 @@ pub(super) fn probe_streaming_file_status(
     let mut prefetched = Vec::new();
     let file_eof;
     loop {
-        let next = stream.read_chunk().map_err(|error| {
+        let next = stream.read_chunk().await.map_err(|error| {
             pingora_core::Error::because(
                 pingora_core::ErrorType::ReadError,
                 "scanning file body for replace_status",
@@ -384,7 +384,7 @@ pub(super) fn arm_proxied_replace_pipeline(
 }
 
 /// 📂 Checks `intercepted_file` headers for `replace_status` and `replace`, driving `StatusBodyMatcher` + `ResponseBodyRewriter`.
-pub(super) fn prepare_intercepted_file_takeover(
+pub(super) async fn prepare_intercepted_file_takeover(
     proxy: &PingclairProxy,
     session: &mut Session,
     ctx: &mut RequestContext,
@@ -397,7 +397,9 @@ pub(super) fn prepare_intercepted_file_takeover(
         response,
         &ctx.active_status_replace,
         stream,
-    )? {
+    )
+    .await?
+    {
         Ok(res) => res,
         Err(status) => return Ok(Err(status)),
     };

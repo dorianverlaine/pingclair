@@ -34,7 +34,7 @@ async fn compressible_ranges_keep_reads_bounded() {
     assert_eq!(stream.body_len, (size - 1) as u64);
     assert!(stream.content_encoding.is_none());
     let mut total = 0;
-    while let Some(chunk) = stream.read_chunk().unwrap() {
+    while let Some(chunk) = stream.read_chunk().await.unwrap() {
         assert!(chunk.len() <= 64 * 1024);
         assert!(chunk.iter().all(|byte| *byte == b'x'));
         total += chunk.len();

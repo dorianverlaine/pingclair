@@ -572,6 +572,15 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                     }
                     global.geoip2 = Some(adapt_geoip2_global(&sub)?);
                 }
+                "filesystem" => {
+                    let (name, backend) = adapt_filesystem_global(&sub)?;
+                    if global.filesystems.insert(name.clone(), backend).is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "filesystem".into(),
+                            format!("filesystem `{name}` is declared twice"),
+                        ));
+                    }
+                }
                 "protocols" => {
                     parse_protocols(&sub.args, &mut global.protocols)?;
                 }
@@ -1062,6 +1071,50 @@ fn parse_client_ip_headers(args: &[String]) -> Result<Vec<String>, AdapterError>
         }
     }
     Ok(args.to_vec())
+}
+
+/// 🗂️ Parses `filesystem <name> <module> [<args...>] [{ <key> <args...> }]`.
+fn adapt_filesystem_global(
+    sub: &Directive,
+) -> Result<(String, pingclair_core::config::FilesystemBackendConfig), AdapterError> {
+    if sub.args.len() < 2 {
+        return Err(AdapterError::ArgumentCount(
+            "filesystem".into(),
+            2,
+            sub.args.len(),
+        ));
+    }
+    let name = sub.args[0].clone();
+    let module = sub.args[1].clone();
+    let arguments = sub.args[2..].to_vec();
+    let mut options = std::collections::BTreeMap::new();
+    if let Some(block) = &sub.block {
+        for entry in &block.directives {
+            if entry.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    format!("filesystem {name}"),
+                    format!("option `{}` does not accept a nested block", entry.name),
+                ));
+            }
+            if options
+                .insert(entry.name.clone(), entry.args.clone())
+                .is_some()
+            {
+                return Err(AdapterError::InvalidArgument(
+                    format!("filesystem {name}"),
+                    format!("option `{}` is declared twice", entry.name),
+                ));
+            }
+        }
+    }
+    Ok((
+        name,
+        pingclair_core::config::FilesystemBackendConfig {
+            module,
+            arguments,
+            options,
+        },
+    ))
 }
 
 /// 🌍 Parses the global `geoip2 { … }` block (`databaseDirectory`, `editionID`, `db_path`).

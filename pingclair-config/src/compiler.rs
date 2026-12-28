@@ -384,6 +384,9 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     if let Some(geoip2) = &global.geoip2 {
         config.global.geoip2 = Some(geoip2.clone());
     }
+    if !global.filesystems.is_empty() {
+        config.global.filesystems = global.filesystems.clone();
+    }
 
     // 🔐 Caddy's `local_certs` option selects the built-in local authority
     // for every site that has no explicit certificate management.
@@ -1645,6 +1648,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
     validate_cert_export_dir(config)?;
+    validate_global_filesystems(&config.global.filesystems)?;
     let global_geoip2_paths = if let Some(geoip2) = &config.global.geoip2 {
         Some(
             pingclair_core::geoip::validate_geoip2_global_config(geoip2).map_err(|err| {
@@ -2130,6 +2134,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             validate_matchers_under(&route.handler)?;
             validate_gated_headers(&route.handler, false)?;
             validate_response_subroute_handlers(&route.handler, false)?;
+            validate_fs_references_under(&route.handler, &config.global.filesystems)?;
             // 🚫 CR, LF or NUL in a configured header (see that module).
             crate::header_fields::validate_header_fields(&route.handler)?;
         }
@@ -2150,12 +2155,16 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
                 validate_matchers_under(&element.handler)?;
                 validate_gated_headers(&element.handler, false)?;
                 validate_response_subroute_handlers(&element.handler, false)?;
+                validate_fs_references_under(&element.handler, &config.global.filesystems)?;
                 crate::header_fields::validate_header_fields(&element.handler)?;
             }
         }
         for rule in &server.vars_routes {
             if let Some(matcher) = &rule.matcher {
                 validate_matcher(matcher)?;
+            }
+            if let Some(fs_name) = rule.values.get("fs") {
+                validate_fs_reference(fs_name, &config.global.filesystems, true)?;
             }
         }
         if let Some(vars_cfg) = &server.geoip2_vars {
@@ -3864,6 +3873,211 @@ fn validate_matchers_under(handler: &HandlerConfig) -> CompileResult<()> {
     Ok(())
 }
 
+/// 🗂️ Built-in filesystem backend modules supported by this build.
+const BUILTIN_FILESYSTEM_MODULES: &[&str] = &["local"];
+
+/// 🛡️ Validates every named backend declared under `global.filesystems`.
+fn validate_global_filesystems(
+    filesystems: &std::collections::BTreeMap<
+        String,
+        pingclair_core::config::FilesystemBackendConfig,
+    >,
+) -> CompileResult<()> {
+    for (name, cfg) in filesystems {
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || name.contains('{')
+            || name.contains('}')
+        {
+            return Err(CompileError::InvalidServer {
+                message: format!(
+                    "filesystem name `{name}` must be non-empty and contain no whitespace or braces"
+                ),
+            });
+        }
+        match cfg.module.as_str() {
+            "local" => {
+                if cfg.arguments.len() > 1 {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "filesystem `{name}` (module `local`) accepts at most 1 positional root argument, got {}",
+                            cfg.arguments.len()
+                        ),
+                    });
+                }
+                let mut root_option: Option<&str> = None;
+                for (key, values) in &cfg.options {
+                    match key.as_str() {
+                        "root" => {
+                            let [value] = values.as_slice() else {
+                                return Err(CompileError::InvalidServer {
+                                    message: format!(
+                                        "filesystem `{name}` option `root` requires exactly 1 argument, got {}",
+                                        values.len()
+                                    ),
+                                });
+                            };
+                            root_option = Some(value.as_str());
+                        }
+                        other => {
+                            return Err(CompileError::InvalidServer {
+                                message: format!(
+                                    "filesystem `{name}` (module `local`) does not recognize option `{other}`; valid options: `root`"
+                                ),
+                            });
+                        }
+                    }
+                }
+                if !cfg.arguments.is_empty() && root_option.is_some() {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "filesystem `{name}` (module `local`) sets `root` both positionally and inside the block; specify it once"
+                        ),
+                    });
+                }
+                if let Some(root) = cfg.arguments.first().map(String::as_str).or(root_option)
+                    && root.trim().is_empty()
+                {
+                    return Err(CompileError::InvalidServer {
+                        message: format!(
+                            "filesystem `{name}` (module `local`) root path must not be empty"
+                        ),
+                    });
+                }
+            }
+            other => {
+                return Err(CompileError::InvalidServer {
+                    message: format!(
+                        "filesystem `{name}` uses unknown module `{other}`; built-in modules in this build: {}",
+                        BUILTIN_FILESYSTEM_MODULES.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 🛡️ Checks one `file_server { fs ... }`, `fs <name>`, or `vars fs <name>` value.
+fn validate_fs_reference(
+    raw: &str,
+    declared: &std::collections::BTreeMap<String, pingclair_core::config::FilesystemBackendConfig>,
+    allow_general_placeholder: bool,
+) -> CompileResult<()> {
+    if raw.is_empty() || raw == "{http.vars.fs}" || raw == "{vars.fs}" {
+        return Ok(());
+    }
+    if raw.contains('{') {
+        if allow_general_placeholder {
+            return Ok(());
+        }
+        return Err(CompileError::InvalidRoute {
+            message: format!(
+                "file_server `fs` accepts a declared backend name or `{{http.vars.fs}}`, got `{raw}`"
+            ),
+        });
+    }
+    if declared.contains_key(raw) {
+        return Ok(());
+    }
+    let declared_list = if declared.is_empty() {
+        "none".to_string()
+    } else {
+        declared
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(CompileError::InvalidRoute {
+        message: format!(
+            "unknown filesystem backend `{raw}`; declared filesystems: {declared_list}; \
+             built-in modules in this build: {}",
+            BUILTIN_FILESYSTEM_MODULES.join(", ")
+        ),
+    })
+}
+
+/// 🔎 Recursively validates every `FileServer.fs` and `vars fs` reference.
+fn validate_fs_references_under(
+    handler: &HandlerConfig,
+    declared: &std::collections::BTreeMap<String, pingclair_core::config::FilesystemBackendConfig>,
+) -> CompileResult<()> {
+    match handler {
+        HandlerConfig::FileServer { fs: Some(name), .. } => {
+            validate_fs_reference(name, declared, false)?;
+        }
+        HandlerConfig::Vars { values } => {
+            if let Some(name) = values.get("fs") {
+                validate_fs_reference(name, declared, true)?;
+            }
+        }
+        HandlerConfig::Pipeline { handlers }
+        | HandlerConfig::FirstMatch { handlers }
+        | HandlerConfig::HandlePath { handlers, .. } => {
+            for element in handlers {
+                validate_fs_references_under(&element.handler, declared)?;
+            }
+        }
+        HandlerConfig::HandleErrors { errors } => {
+            for handlers in errors.values() {
+                for inner in handlers {
+                    validate_fs_references_under(inner, declared)?;
+                }
+            }
+        }
+        HandlerConfig::TryFiles {
+            fallback: Some(fallback),
+            ..
+        } => {
+            validate_fs_references_under(fallback, declared)?;
+        }
+        HandlerConfig::Intercept { handlers } => {
+            for entry in handlers {
+                for inner in &entry.handlers {
+                    validate_fs_references_under(inner, declared)?;
+                }
+            }
+        }
+        HandlerConfig::ReverseProxy(proxy) => {
+            for entry in &proxy.handle_response {
+                for inner in &entry.handlers {
+                    validate_fs_references_under(inner, declared)?;
+                }
+            }
+        }
+        HandlerConfig::FileServer { fs: None, .. }
+        | HandlerConfig::TryFiles { fallback: None, .. }
+        | HandlerConfig::AcmeServer(_)
+        | HandlerConfig::Templates { .. }
+        | HandlerConfig::CopyResponse { .. }
+        | HandlerConfig::CopyResponseHeaders { .. }
+        | HandlerConfig::ForwardAuth(_)
+        | HandlerConfig::Jwt(_)
+        | HandlerConfig::Trace(_)
+        | HandlerConfig::ResponseReplace(_)
+        | HandlerConfig::ResponseStatusReplace(_)
+        | HandlerConfig::Redirect { .. }
+        | HandlerConfig::Rewrite { .. }
+        | HandlerConfig::Abort
+        | HandlerConfig::Metrics { .. }
+        | HandlerConfig::RequestHeaders { .. }
+        | HandlerConfig::RequestBody { .. }
+        | HandlerConfig::Respond { .. }
+        | HandlerConfig::Error { .. }
+        | HandlerConfig::Headers { .. }
+        | HandlerConfig::LogSkip
+        | HandlerConfig::Map(_)
+        | HandlerConfig::LogAppend(_)
+        | HandlerConfig::LogName { .. }
+        | HandlerConfig::BasicAuth { .. }
+        | HandlerConfig::RateLimit { .. }
+        | HandlerConfig::Cors { .. }
+        | HandlerConfig::AccessControl(_) => {}
+    }
+    Ok(())
+}
+
 /// 🚫 Rejects handlers inside `intercept` or `handle_response` subroutes that
 /// `pingclair-proxy`'s `evaluate_response_handlers` skips at runtime.
 ///
@@ -5386,6 +5600,7 @@ fn compile_handler(
             canonical_uris: fs.canonical_uris,
             etag_file_extensions: fs.etag_file_extensions.clone(),
             negotiate: fs.negotiate.clone(),
+            fs: fs.fs.clone(),
         }),
 
         Handler::Templates => Ok(HandlerConfig::Templates {
@@ -6375,6 +6590,7 @@ mod fail_closed_handler_tests {
             canonical_uris: true,
             etag_file_extensions: Vec::new(),
             negotiate: Vec::new(),
+            fs: None,
         };
 
         for bad in [
@@ -6433,6 +6649,7 @@ mod fail_closed_handler_tests {
             canonical_uris: true,
             etag_file_extensions: Vec::new(),
             negotiate: Vec::new(),
+            fs: None,
         };
         let json = |hide: &str| validate_config(&config_with(file_server(hide))).is_ok();
         let dsl = |hide: &str| {

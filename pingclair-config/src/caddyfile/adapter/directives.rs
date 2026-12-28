@@ -143,6 +143,7 @@ pub(super) fn adapt_handler(
                 canonical_uris: true,
                 etag_file_extensions: Vec::new(),
                 negotiate: Vec::new(),
+                fs: None,
             };
 
             // Whatever is left is `file_server`'s own block; the `browse` form
@@ -297,20 +298,17 @@ pub(super) fn adapt_handler(
                                 config.negotiate.push(negotiation);
                             }
                         }
-                        // 🚩 `fs` selects a file-system *module*, which is a
-                        // subsystem this build does not have — there is no
-                        // approximation of it that would not be a lie.
-                        //
-                        // 📌 Named here rather than falling through to
-                        // "unknown" on purpose: an operator who wrote `fs`
-                        // spelled it correctly, and "unknown directive" sends
-                        // them hunting for a typo instead of telling them the
-                        // feature is missing.
+                        // 🗂️ Selects a named filesystem backend declared in the
+                        // global block, or `{http.vars.fs}` for per-request
+                        // routing via `vars fs <name>` / `fs <name>`.
                         "fs" => {
-                            return Err(AdapterError::UnsupportedFeature(
-                                "file_server fs".into(),
-                                "Pingclair serves from the local file system only".into(),
-                            ));
+                            if sub.block.is_some() {
+                                return Err(AdapterError::InvalidArgument(
+                                    "file_server fs".into(),
+                                    "does not accept a block".into(),
+                                ));
+                            }
+                            config.fs = Some(super::args::expect_one_argument(&sub)?.to_string());
                         }
                         other => {
                             return Err(AdapterError::UnknownDirective(format!(
@@ -345,6 +343,7 @@ pub(super) fn adapt_handler(
         "rate_limit" => adapt_rate_limit(d),
         "error" => adapt_error_directive(&d),
         "vars" => adapt_vars_directive(&d),
+        "fs" => adapt_fs_directive(&d),
         "map" => adapt_map_directive(&d),
         "rewrite" => adapt_rewrite(d),
         "uri" => adapt_uri(d),
@@ -1589,6 +1588,20 @@ pub(super) fn adapt_vars_directive(d: &Directive) -> Result<Handler, AdapterErro
         ));
     }
 
+    Ok(Handler::Vars(VarsConfig { values }))
+}
+
+/// 🗂️ `fs <name>` is the route-level shorthand for `vars fs <name>`.
+fn adapt_fs_directive(d: &Directive) -> Result<Handler, AdapterError> {
+    if d.block.is_some() {
+        return Err(AdapterError::InvalidArgument(
+            "fs".into(),
+            "does not accept a block".into(),
+        ));
+    }
+    let name = super::args::expect_one_argument(d)?;
+    let mut values = BTreeMap::new();
+    values.insert("fs".to_string(), name.to_string());
     Ok(Handler::Vars(VarsConfig { values }))
 }
 

@@ -985,6 +985,7 @@ pub(crate) fn run(command: Commands) -> anyhow::Result<()> {
                 canonical_uris: true,
                 etag_file_extensions: Vec::new(),
                 negotiate: Vec::new(),
+                fs: None,
             };
             let handler = if templates {
                 HandlerConfig::Pipeline {

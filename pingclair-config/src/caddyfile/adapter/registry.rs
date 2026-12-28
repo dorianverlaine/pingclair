@@ -261,6 +261,7 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     implemented("error_page"),
     implemented("file_server"),
     implemented("forward_auth"),
+    implemented("fs"),
     native_plugin(
         "geoip2_vars",
         "github.com/zhangjiayin/caddy-geoip2",
@@ -327,7 +328,6 @@ pub(super) static DIRECTIVES: &[Spec] = &[
     // MARK: - Recognised, not implemented
     recognised("copy_response"),
     recognised("copy_response_headers"),
-    recognised("fs"),
     recognised("push"),
     recognised("skip_log"),
     recognised("tracing"),
@@ -489,6 +489,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("dns_refresh"),
     implemented("email"),
     implemented("expected_underscore_headers"),
+    implemented("filesystem"),
     native_plugin(
         "geoip2",
         "github.com/zhangjiayin/caddy-geoip2",
@@ -529,7 +530,6 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     recognised("ech"),
     recognised("events"),
     recognised("fallback_sni"),
-    recognised("filesystem"),
     recognised("key_type"),
     recognised("ocsp_interval"),
     recognised("on_demand_tls"),
@@ -954,6 +954,7 @@ mod tests {
             ("encode", "encode gzip"),
             ("error_page", "error_page 404 /404.html"),
             ("file_server", "file_server"),
+            ("fs", "fs {http.vars.fs}"),
             ("geoip2_vars", "geoip2_vars"),
             ("gzip_types", "gzip_types text/*"),
             ("handle", "handle {\n respond \"x\"\n }"),

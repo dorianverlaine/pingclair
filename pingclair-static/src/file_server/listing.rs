@@ -227,9 +227,7 @@ impl FileServer {
         dir_path: &std::path::Path,
         req_path: &str,
     ) -> Result<String> {
-        // Synchronous directory read — a readdir on a local filesystem is a
-        // cheap syscall, not worth a spawn_blocking round trip.
-        let read_dir = std::fs::read_dir(dir_path)?;
+        let read_dir = self.config.backend.read_dir(dir_path).await?;
 
         // 🙈 One buffer reused for every hide check instead of a `PathBuf` per
         // entry: `push` writes the name, `pop` restores the directory. Skipped
@@ -246,7 +244,7 @@ impl FileServer {
             // out rather than failing the page. It was deleted while we were
             // looking at it, which is the answer the listing should give.
             let entry = entry.ok()?;
-            let name = entry.file_name();
+            let name = entry.name;
 
             if hiding {
                 probe.push(&name);
@@ -257,8 +255,7 @@ impl FileServer {
                 }
             }
 
-            let is_dir = entry.file_type().ok()?.is_dir();
-            Some(ListingEntry::new(name, is_dir))
+            Some(ListingEntry::new(name, entry.is_dir))
         });
 
         Ok(render(

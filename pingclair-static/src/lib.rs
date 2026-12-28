@@ -10,9 +10,14 @@
 //! - Index file handling
 
 mod file_server;
+pub mod filesystem;
 mod mime;
 
 pub use file_server::{
     CacheBudgets, FileRequest, FileServer, FileServerConfig, HidePolicy, NOT_ACCEPTABLE_BODY,
     NotModified, PrecompressedFormat, ServedResponse, StreamingFile, configure_cache_budgets,
+};
+pub use filesystem::{
+    AsyncFileReader, BUILTIN_MODULES, Filesystem, FilesystemRegistry, FsDirEntry, FsEntryKind,
+    FsFuture, FsMetadata, FsReadDir, LocalFilesystem, OpenedFile,
 };

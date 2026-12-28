@@ -243,6 +243,7 @@ pub fn execute_handler(config: &HandlerConfig, headers: &http::HeaderMap) -> Han
             canonical_uris: _,
             etag_file_extensions: _,
             negotiate: _,
+            fs: _,
         } => {
             // File server would need async file reading
             // Return placeholder for now

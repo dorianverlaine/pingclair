@@ -1092,18 +1092,114 @@ mod fail_closed_tests {
     }
 
     #[test]
-    fn file_server_rejects_fs_as_unsupported() {
-        let error = compile_err(
+    fn filesystem_and_fs_validate_declared_backends_and_modules() {
+        // Declared local backend works both statically and via `fs` / `vars fs`.
+        crate::compile(
+            r#"{
+                filesystem site_assets local {
+                    root /srv/assets
+                }
+                filesystem positional local /srv/other
+            }
+            example.com {
+                fs /pos/* positional
+                vars /alt/* fs site_assets
+                file_server /static/* {
+                    fs site_assets
+                }
+                file_server
+            }"#,
+        )
+        .expect("declared local filesystems compile");
+
+        // Extra argument on `file_server fs` is refused.
+        let arg_error = compile_err(
             r#"example.com {
                 file_server /database/* {
                     fs sqlite data.sql
                 }
             }"#,
         );
-        assert!(
-            error.contains("not supported by Pingclair"),
-            "fs must be reported as unsupported Caddy syntax; got {error}"
+        assert!(arg_error.contains("1 argument"), "got {arg_error}");
+
+        // Unknown static backend name fails load-time validation and names built-in modules.
+        let missing_error = compile_err(
+            r#"{
+                filesystem known local /srv
+            }
+            example.com {
+                file_server {
+                    fs nope
+                }
+            }"#,
         );
+        assert!(
+            missing_error.contains("nope")
+                && missing_error.contains("known")
+                && missing_error.contains("local"),
+            "got {missing_error}"
+        );
+
+        // Unknown module fails validation naming built-in modules.
+        let module_error = compile_err(
+            r#"{
+                filesystem remote s3 {
+                    bucket demo
+                }
+            }
+            example.com {
+                file_server {
+                    fs remote
+                }
+            }"#,
+        );
+        assert!(
+            module_error.contains("s3") && module_error.contains("local"),
+            "got {module_error}"
+        );
+
+        // Duplicate backend names are refused.
+        let dup_error = compile_err(
+            r#"{
+                filesystem dup local /a
+                filesystem dup local /b
+            }
+            example.com {
+                file_server
+            }"#,
+        );
+        assert!(dup_error.contains("declared twice"), "got {dup_error}");
+
+        // General placeholders are refused on `file_server { fs ... }` except `{http.vars.fs}`.
+        crate::compile(
+            r#"example.com {
+                file_server {
+                    fs {http.vars.fs}
+                }
+            }"#,
+        )
+        .expect("{http.vars.fs} is allowed on file_server fs");
+
+        let placeholder_err = compile_err(
+            r#"example.com {
+                file_server {
+                    fs {http.request.header.X-Fs}
+                }
+            }"#,
+        );
+        assert!(
+            placeholder_err.contains("{http.vars.fs}"),
+            "got {placeholder_err}"
+        );
+
+        // Site-level `fs <unknown>` fails validation too.
+        let site_fs_err = compile_err(
+            r#"example.com {
+                fs /a/* missing
+                file_server
+            }"#,
+        );
+        assert!(site_fs_err.contains("missing"), "got {site_fs_err}");
     }
 
     /// 🗄️ `header_down` reaches the compiled proxy, in all four of Caddy's

@@ -81,7 +81,12 @@ pub(super) async fn serve_h3_cached_response(
                     } else {
                         file_server.root.clone()
                     };
-                    let server = state.response_file_server(&file_server, &root);
+                    let Some(server) =
+                        state.response_file_server(&file_server, &root, vars.get("fs"))
+                    else {
+                        driver.finish_hit().await;
+                        return Err((404, "Not Found"));
+                    };
                     intercept_file = server
                         .serve_streaming(request_path.split('?').next().unwrap_or("/"))
                         .await
@@ -287,6 +292,7 @@ pub(super) async fn serve_h3_cached_response(
         let mut fin_sent = false;
         while let Some(chunk) = stream
             .read_chunk()
+            .await
             .map_err(|_| (500, "Response File Read Failed"))?
         {
             let last = stream.is_complete();

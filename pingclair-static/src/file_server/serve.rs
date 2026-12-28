@@ -186,9 +186,8 @@ impl FileServer {
             return Ok(None);
         }
 
-        // Check if metadata exists (synchronous by design — see
-        // serve_streaming for why tokio::fs is avoided on this hot path)
-        let mut metadata = match std::fs::metadata(&file_path) {
+        // Check metadata through the configured filesystem backend.
+        let mut metadata = match self.config.backend.stat(&file_path).await {
             Ok(m) => m,
             Err(_) => return Ok(None),
         };
@@ -246,11 +245,11 @@ impl FileServer {
             if page_shaped {
                 vary_accept = true;
                 let preference = negotiate::PagePreference::from_headers(request.headers);
-                let twin = preference
-                    .prefers_markdown()
-                    .then(|| self.markdown_twin(&file_path, metadata.is_dir()))
-                    .flatten()
-                    .and_then(|twin| std::fs::metadata(&twin).ok().map(|m| (twin, m)));
+                let twin = if preference.prefers_markdown() {
+                    self.markdown_twin(&file_path, metadata.is_dir()).await
+                } else {
+                    None
+                };
                 match twin {
                     Some((markdown_path, markdown_metadata)) => {
                         file_path = markdown_path;
@@ -281,15 +280,16 @@ impl FileServer {
         request: FileRequest<'_>,
         accept_encoding: Option<&str>,
         mut file_path: PathBuf,
-        metadata: std::fs::Metadata,
+        metadata: crate::filesystem::FsMetadata,
     ) -> Result<Option<ServedResponse>> {
         let range = request.range();
         // 📁 Resolve an index only for directories. A regular file keeps the
-        // metadata already fetched above, avoiding a duplicate `statx` on the
+        // metadata already fetched above, avoiding a duplicate `stat` on the
         // dominant static-file path.
         let metadata = if metadata.is_dir() {
+            let dir_accept_ranges = metadata.supports_ranges();
             // Try index files
-            let mut index_found = false;
+            let mut found_metadata = None;
             for index in &self.config.index {
                 // 🛡️ The index goes through the same confinement the request
                 // path did, and for the same reason: it is a configured value
@@ -309,19 +309,19 @@ impl FileServer {
                 if self.config.hide.hides(&index_path) {
                     continue;
                 }
-                // 📄 A regular file, not merely something that exists. A
-                // directory named as an index used to be accepted by `exists()`
-                // and then read as a file, and the failure surfaced far from
-                // here.
-                if index_path.is_file() {
+                // 📄 A regular file, not merely something that exists. Reusing
+                // the stat result avoids a second `stat` call when selected.
+                if let Ok(index_meta) = self.config.backend.stat(&index_path).await
+                    && index_meta.is_file()
+                {
                     file_path = index_path;
-                    index_found = true;
+                    found_metadata = Some(index_meta);
                     break;
                 }
             }
 
             // If still a directory (no index found)
-            if !index_found {
+            let Some(index_meta) = found_metadata else {
                 if self.config.browse {
                     // 🚫 A listing is a representation of the directory, and it
                     // is served to the same methods a file is: `GET` and
@@ -361,15 +361,13 @@ impl FileServer {
                         content_encoding: encoding,
                         vary_accept_encoding: self.config.varies_by_accept_encoding(),
                         vary_accept: false,
+                        accept_ranges: dir_accept_ranges,
                     })));
                 } else {
                     return Ok(None);
                 }
-            }
-            match std::fs::metadata(&file_path) {
-                Ok(metadata) => metadata,
-                Err(_) => return Ok(None),
-            }
+            };
+            index_meta
         } else {
             metadata
         };
@@ -388,7 +386,7 @@ impl FileServer {
         // Reuse prebuilt response metadata (MIME, Last-Modified, ETag,
         // Content-Length) so repeated requests for the same file clone a few
         // shared `HeaderValue`s instead of reformatting strings each time.
-        let meta = self.file_meta(&file_path, &metadata)?;
+        let meta = self.file_meta(&file_path, &metadata).await?;
 
         // 🏷️ Preconditions come before `Range` (RFC 9110 §13.2.2): a client
         // whose `If-Match` fails must hear 412, not 416 or 206.
@@ -431,38 +429,52 @@ impl FileServer {
         // 📏 What the range is parsed against, and the validator that decides
         // whether it applies at all: the sidecar's tag when its bytes will be
         // the body, the identity tag as the client was given it otherwise.
-        let (range_length, range_etag, range_last_modified, range_modified) = match &range_sidecar {
-            Some((sidecar, sidecar_metadata, encoding)) => {
-                let sidecar_meta = self.file_meta(sidecar, sidecar_metadata)?;
-                (
-                    sidecar_metadata.len(),
+        let (range_length, range_etag, range_last_modified, range_modified, range_supports_ranges) =
+            match &range_sidecar {
+                Some((sidecar, sidecar_metadata, encoding)) => {
+                    let sidecar_meta = self.file_meta(sidecar, sidecar_metadata).await?;
+                    (
+                        sidecar_metadata.len(),
+                        self.declared_etag(
+                            &request,
+                            &meta,
+                            sidecar_meta
+                                .etags
+                                .as_ref()
+                                .map(|tags| tags.for_sidecar(encoding).clone()),
+                        ),
+                        sidecar_meta.last_modified.clone(),
+                        sidecar_meta.modified,
+                        sidecar_meta.accept_ranges,
+                    )
+                }
+                None => (
+                    file_size,
                     self.declared_etag(
                         &request,
                         &meta,
-                        sidecar_meta.etags.for_sidecar(encoding).clone(),
+                        meta.etags
+                            .as_ref()
+                            .map(|tags| tags.for_coding(None).clone()),
                     ),
-                    sidecar_meta.last_modified.clone(),
-                    sidecar_meta.modified,
-                )
-            }
-            None => (
-                file_size,
-                self.declared_etag(&request, &meta, meta.etags.for_coding(None).clone()),
-                meta.last_modified.clone(),
-                meta.modified,
-            ),
-        };
+                    meta.last_modified.clone(),
+                    meta.modified,
+                    meta.accept_ranges,
+                ),
+            };
 
         //
         // 🏷️ `If-Range` is evaluated before the range is parsed: when the
         // client's copy is a different version of the file, its range is
         // ignored and the whole current representation goes out as 200.
         // Honouring the range anyway would hand back bytes that splice onto
-        // nothing the client holds.
-        if let Some(range) = range
+        // nothing the client holds. Backends without range support ignore
+        // `Range` and serve the full representation with `Accept-Ranges` off.
+        if range_supports_ranges
+            && let Some(range) = range
             && validators::if_range_holds(
                 request.if_range(),
-                &range_etag,
+                range_etag.as_ref(),
                 range_last_modified.as_ref(),
                 range_modified,
                 SystemTime::now(),
@@ -498,6 +510,7 @@ impl FileServer {
                         content_encoding: None,
                         vary_accept_encoding: self.config.varies_by_accept_encoding(),
                         vary_accept: false,
+                        accept_ranges: range_supports_ranges,
                     })));
                 }
                 RangeDecision::Ignored => {}
@@ -522,8 +535,11 @@ impl FileServer {
         };
         if let Some((sidecar, sidecar_metadata, encoding)) = sidecar {
             let sidecar_len = sidecar_metadata.len();
-            let sidecar_meta = self.file_meta(&sidecar, &sidecar_metadata)?;
-            let sidecar_etag = sidecar_meta.etags.for_sidecar(encoding);
+            let sidecar_meta = self.file_meta(&sidecar, &sidecar_metadata).await?;
+            let sidecar_etag = sidecar_meta
+                .etags
+                .as_ref()
+                .map(|tags| tags.for_sidecar(encoding).clone());
             // 🪟 A satisfied range selects a byte window of the sidecar's
             // bytes; no applied range selects all of them.
             let (window_start, window_length) = if content_range.is_some() {
@@ -532,7 +548,7 @@ impl FileServer {
                 (0, sidecar_len)
             };
             tracing::debug!(
-                "✅ Using pre-compressed file: {} ({}, {} bytes, window {}+{})",
+                "🗜️ Using pre-compressed file: {} ({}, {} bytes, window {}+{})",
                 file_path.display(),
                 encoding,
                 sidecar_len,
@@ -558,34 +574,36 @@ impl FileServer {
                     content_encoding: HeaderValue::from_str(encoding).ok(),
                 };
                 let mut stream =
-                    Self::open_stream_window(self, sidecar, &sidecar_metadata, window)?;
+                    Self::open_stream_window(self, sidecar, &sidecar_metadata, window).await?;
                 // 🏷️ MIME and modification time describe the resource; the tag identifies sidecar bytes.
                 stream.content_type = meta.content_type.clone();
                 stream.last_modified = meta.last_modified.clone();
-                stream.etag = Some(sidecar_etag.clone());
+                stream.etag = sidecar_etag;
                 stream.path = file_path;
                 return Ok(Some(ServedResponse::Stream(stream)));
             }
-            let Some(precompressed_content) = Self::read_precompressed(&sidecar) else {
-                return Ok(None);
-            };
-            let Some(window_content) = precompressed_content
-                .get(window_start as usize..(window_start.saturating_add(window_length)) as usize)
+            let Some(precompressed_content) =
+                Self::read_precompressed(self.config.backend.as_ref(), &sidecar, sidecar_len).await
             else {
                 return Ok(None);
             };
+            let end = window_start.saturating_add(window_length) as usize;
+            if end > precompressed_content.len() || window_start as usize > end {
+                return Ok(None);
+            }
             return Ok(Some(ServedResponse::Buffered(ServedFile {
-                content: Bytes::copy_from_slice(window_content),
+                content: precompressed_content.slice(window_start as usize..end),
                 content_type: meta.content_type.clone(),
                 content_length: HeaderValue::from(window_length),
                 path: file_path,
                 status,
                 content_range,
                 last_modified: meta.last_modified.clone(),
-                etag: Some(sidecar_etag.clone()),
+                etag: sidecar_etag,
                 content_encoding: Some(encoding.to_string()),
                 vary_accept_encoding: self.config.varies_by_accept_encoding(),
                 vary_accept: false,
+                accept_ranges: sidecar_meta.accept_ranges,
             })));
         }
 
@@ -605,7 +623,6 @@ impl FileServer {
         };
         let mtime_ns = metadata
             .modified()
-            .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos());
 
@@ -617,6 +634,7 @@ impl FileServer {
             let key = FileKey {
                 path: file_path.clone(),
                 mtime_ns,
+                etag: metadata.etag().map(str::to_string),
                 encoding: enc,
                 body_len: length,
             };
@@ -628,7 +646,7 @@ impl FileServer {
             {
                 let content_length = HeaderValue::from(cached.len() as u64);
                 tracing::debug!(
-                    "✅ Serving cached {} compression: {}",
+                    "🗜️ Serving cached {} compression: {}",
                     enc,
                     file_path.display()
                 );
@@ -640,10 +658,14 @@ impl FileServer {
                     status,
                     content_range,
                     last_modified: meta.last_modified.clone(),
-                    etag: Some(meta.etags.for_coding(Some(enc)).clone()),
+                    etag: meta
+                        .etags
+                        .as_ref()
+                        .map(|tags| tags.for_coding(Some(enc)).clone()),
                     content_encoding: Some(enc.to_string()),
                     vary_accept_encoding: self.config.varies_by_accept_encoding(),
                     vary_accept: false,
+                    accept_ranges: meta.accept_ranges,
                 })));
             }
         }
@@ -673,9 +695,9 @@ impl FileServer {
                     .and_then(|value| HeaderValue::from_str(value).ok()),
                 content_encoding: None,
             };
-            return Ok(Some(ServedResponse::Stream(Self::open_stream_window(
-                self, file_path, &metadata, window,
-            )?)));
+            return Ok(Some(ServedResponse::Stream(
+                Self::open_stream_window(self, file_path, &metadata, window).await?,
+            )));
         }
 
         // In-flight request coalescing: when this request will produce a
@@ -690,6 +712,7 @@ impl FileServer {
             let key = FileKey {
                 path: file_path.clone(),
                 mtime_ns,
+                etag: metadata.etag().map(str::to_string),
                 encoding: enc,
                 body_len: length,
             };
@@ -714,7 +737,7 @@ impl FileServer {
                 drop(guard);
                 Self::release_inflight(&self.in_flight, &key, &lock);
                 tracing::debug!(
-                    "✅ Serving coalesced {} compression: {}",
+                    "🗜️ Serving coalesced {} compression: {}",
                     enc,
                     file_path.display()
                 );
@@ -726,10 +749,14 @@ impl FileServer {
                     status,
                     content_range,
                     last_modified: meta.last_modified.clone(),
-                    etag: Some(meta.etags.for_coding(Some(enc)).clone()),
+                    etag: meta
+                        .etags
+                        .as_ref()
+                        .map(|tags| tags.for_coding(Some(enc)).clone()),
                     content_encoding: Some(enc.to_string()),
                     vary_accept_encoding: self.config.varies_by_accept_encoding(),
                     vary_accept: false,
+                    accept_ranges: meta.accept_ranges,
                 })));
             }
             Some((key, lock, guard))
@@ -743,7 +770,14 @@ impl FileServer {
         // still compress even if the file has no usable mtime — we just
         // can't safely cache that result.
         let result = self
-            .read_and_maybe_compress(&file_path, start, length, cache_encoding, mtime_ns)
+            .read_and_maybe_compress(
+                &file_path,
+                start,
+                length,
+                cache_encoding,
+                mtime_ns,
+                metadata.etag(),
+            )
             .await;
 
         // Publish before releasing: the cache insert already happened inside
@@ -765,20 +799,28 @@ impl FileServer {
             status,
             content_range,
             last_modified: meta.last_modified.clone(),
-            etag: Some(meta.etags.for_coding(content_encoding.as_deref()).clone()),
+            etag: meta
+                .etags
+                .as_ref()
+                .map(|tags| tags.for_coding(content_encoding.as_deref()).clone()),
             content_encoding,
             vary_accept_encoding: self.config.varies_by_accept_encoding(),
             vary_accept: false,
+            accept_ranges: meta.accept_ranges,
         })))
     }
 
-    /// 📝 The Markdown sibling of a page, when one exists on disk: `X.md` or
+    /// 📝 The Markdown sibling of a page, when one exists: `X.md` or
     /// `X/index.md` for a directory, `X.md` for an `X.html` file.
     ///
     /// 🙈 Hidden paths are hidden here too, so a `.md` the operator removed
     /// from view cannot come back through negotiation, and the candidate has
     /// to be a regular file — a directory named `index.md` is not a page.
-    fn markdown_twin(&self, file_path: &std::path::Path, is_dir: bool) -> Option<PathBuf> {
+    async fn markdown_twin(
+        &self,
+        file_path: &std::path::Path,
+        is_dir: bool,
+    ) -> Option<(PathBuf, crate::filesystem::FsMetadata)> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if is_dir {
             candidates.push(file_path.join("index.md"));
@@ -794,8 +836,10 @@ impl FileServer {
             if self.config.hide.hides(&candidate) {
                 continue;
             }
-            if std::fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file()) {
-                return Some(candidate);
+            if let Ok(metadata) = self.config.backend.stat(&candidate).await
+                && metadata.is_file()
+            {
+                return Some((candidate, metadata));
             }
         }
         None
@@ -836,7 +880,7 @@ impl FileServer {
             ) => Ok(None),
             Some(ServedResponse::Stream(mut stream)) => {
                 let mut content = Vec::with_capacity(stream.body_len as usize);
-                while let Some(chunk) = stream.read_chunk()? {
+                while let Some(chunk) = stream.read_chunk().await? {
                     content.extend_from_slice(&chunk);
                 }
                 Ok(Some(ServedFile {
@@ -851,6 +895,7 @@ impl FileServer {
                     content_encoding: None,
                     vary_accept_encoding: self.config.varies_by_accept_encoding(),
                     vary_accept: false,
+                    accept_ranges: stream.accept_ranges,
                 }))
             }
             None => Ok(None),
@@ -1525,6 +1570,7 @@ mod serve_cache_tests {
         let key = FileKey {
             path: resolved_path,
             mtime_ns,
+            etag: None,
             encoding: "gzip",
             body_len: std::fs::metadata(&path).unwrap().len(),
         };
