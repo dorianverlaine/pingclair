@@ -49,12 +49,9 @@ pub struct GlobalBlock {
     pub logging: Option<LoggingConfig>,
     pub email: Option<String>,
     /// 🗄️ The store directory named by `storage file_system <path>`.
-    ///
-    /// Only the file-backed module is implemented, because it is the one a
-    /// configuration can actually describe: a remote or shared backend is a
-    /// module this build does not have, and accepting the name would leave the
-    /// operator believing their certificates live somewhere they do not.
     pub storage_path: Option<String>,
+    /// 🗄️ Structured global TLS storage configuration (`file_system`, `s3`, `redis`).
+    pub storage: Option<pingclair_core::config::TlsStorageConfig>,
     /// 📤 Optional directory where durable certificates are also published as
     /// plain `<path>/<domain>/{fullchain,privkey}.pem` pairs.
     pub cert_export_dir: Option<String>,

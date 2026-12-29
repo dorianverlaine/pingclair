@@ -204,6 +204,43 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
                     }
                     continue;
                 }
+                if key == "storage" {
+                    let running_storage = running.get(key);
+                    let same_module = value.get("module").is_some()
+                        && value.get("module") == running_storage.and_then(|s| s.get("module"));
+                    // 🔐 Only restore storage credentials when keeping the same
+                    // backend module and target coordinates, so retargeting
+                    // `storage` never transplants secrets to another store.
+                    let same_target = match value.get("module").and_then(Value::as_str) {
+                        Some("s3") => {
+                            value.get("bucket") == running_storage.and_then(|s| s.get("bucket"))
+                                && value.get("endpoint")
+                                    == running_storage.and_then(|s| s.get("endpoint"))
+                                && value.get("region")
+                                    == running_storage.and_then(|s| s.get("region"))
+                                && value.get("insecure")
+                                    == running_storage.and_then(|s| s.get("insecure"))
+                                && value.get("ca_root")
+                                    == running_storage.and_then(|s| s.get("ca_root"))
+                        }
+                        Some("redis") => {
+                            value.get("address") == running_storage.and_then(|s| s.get("address"))
+                                && value.get("host") == running_storage.and_then(|s| s.get("host"))
+                                && value.get("port") == running_storage.and_then(|s| s.get("port"))
+                                && value.get("tls_enabled")
+                                    == running_storage.and_then(|s| s.get("tls_enabled"))
+                                && value.get("tls_ca_root")
+                                    == running_storage.and_then(|s| s.get("tls_ca_root"))
+                                && value.get("username")
+                                    == running_storage.and_then(|s| s.get("username"))
+                        }
+                        _ => false,
+                    };
+                    if same_module && same_target {
+                        restore_each_secret(value, running_storage.unwrap_or(&Value::Null));
+                    }
+                    continue;
+                }
                 if key == "signers" {
                     // 🔐 Only restore a signer's secret placeholder from the
                     // same slot when `(alg, kid)` still identify that signer,
@@ -448,13 +485,28 @@ mod tests {
                 },
             )),
         });
+        config.global.storage = Some(pingclair_core::config::TlsStorageConfig::S3(
+            pingclair_core::config::S3StorageConfig {
+                bucket: "acme-certs".into(),
+                region: Some("us-east-1".into()),
+                endpoint: Some("https://s3.example.test".into()),
+                prefix: Some("caddy".into()),
+                access_key: Some(SENTINEL.into()),
+                secret_key: Some(SENTINEL.into()),
+                session_token: Some(SENTINEL.into()),
+                use_path_style: Some(true),
+                insecure: false,
+                ca_root: None,
+                timeout_secs: Some(30),
+            },
+        ));
         config.servers.push(server);
 
         let document = serde_json::to_value(&config).unwrap();
         assert_eq!(
             document.to_string().matches(SENTINEL).count(),
-            14,
-            "the fixture really carries every secret"
+            17,
+            "the S3 fixture really carries every secret"
         );
         let masked = redacted(&document);
         assert!(
@@ -465,6 +517,33 @@ mod tests {
             (carries_placeholder(&masked), carries_placeholder(&document)),
             (true, false)
         );
+
+        let mut redis_config: PingclairConfig =
+            serde_json::from_value(serde_json::json!({ "servers": [] })).unwrap();
+        redis_config.global.storage = Some(pingclair_core::config::TlsStorageConfig::Redis(
+            pingclair_core::config::RedisStorageConfig {
+                address: Some("127.0.0.1:6379".into()),
+                host: None,
+                port: None,
+                username: Some("pingclair".into()),
+                password: Some(SENTINEL.into()),
+                db: 1,
+                prefix: Some("caddy".into()),
+                tls_enabled: false,
+                tls_ca_root: None,
+                timeout_secs: Some(10),
+            },
+        ));
+        let redis_doc = serde_json::to_value(&redis_config).unwrap();
+        assert_eq!(redis_doc.to_string().matches(SENTINEL).count(), 1);
+        let redis_masked = redacted(&redis_doc);
+        assert!(!redis_masked.to_string().contains(SENTINEL));
+        assert_eq!(
+            redis_masked["global"]["storage"]["prefix"],
+            serde_json::json!("caddy"),
+            "non-secret Redis prefix must not be masked"
+        );
+        assert!(carries_placeholder(&redis_masked));
     }
 
     /// 🧾 The `SecretString` fields are exactly the ones the test above sets.
@@ -478,7 +557,7 @@ mod tests {
         let types = include_str!("../../pingclair-core/src/config/types.rs");
         assert_eq!(
             types.matches("config::SecretString>").count(),
-            5,
+            9,
             "a SecretString field was added or removed; update redaction.rs"
         );
     }
@@ -526,6 +605,14 @@ mod tests {
         let running = serde_json::json!({
             "admin": { "api_key": "real-admin-key" },
             "global": {
+                "storage": {
+                    "module": "s3",
+                    "bucket": "acme-certs",
+                    "access_key": "real-s3-access",
+                    "secret_key": "real-s3-secret",
+                    "session_token": "real-s3-session",
+                    "prefix": "caddy"
+                },
                 "dns": {
                     "name": "exec",
                     "arguments": ["/usr/local/bin/hook"],
@@ -556,31 +643,38 @@ mod tests {
         edited["debug"] = serde_json::json!(true);
         let restored = restore_placeholders(&edited, &running);
         assert_eq!(
-            (
-                restored["admin"]["api_key"].clone(),
-                restored["global"]["dns"]["arguments"].clone(),
-                restored["global"]["dns"]["settings"]["cleanup"].clone(),
-                restored["global"]["dns"]["env"]["OVH_AK"].clone(),
-                restored["servers"][0]["tls"]["dns_challenge"]["provider"]["arguments"].clone(),
-                restored["servers"][0]["tls"]["dns_challenge"]["provider"]["settings"]["zone_hint"]
-                    .clone(),
-                restored["headers_up"]["Authorization"].clone(),
-                restored["headers_up"]["X-Auth-Token"].clone(),
-                restored["headers_up"]["X-Plain"].clone(),
-                restored["debug"].clone(),
-            ),
-            (
-                serde_json::json!("real-admin-key"),
-                serde_json::json!(["/usr/local/bin/hook"]),
-                serde_json::json!("/usr/local/bin/hook-clean"),
-                serde_json::json!("real-ovh-ak"),
-                serde_json::json!(["site-token"]),
-                serde_json::json!("example.com"),
-                serde_json::json!("Bearer real"),
-                serde_json::json!(["first", "second"]),
-                serde_json::json!("kept"),
-                serde_json::json!(true),
-            )
+            serde_json::json!([
+                restored["admin"]["api_key"],
+                restored["global"]["storage"]["access_key"],
+                restored["global"]["storage"]["secret_key"],
+                restored["global"]["storage"]["session_token"],
+                restored["global"]["storage"]["prefix"],
+                restored["global"]["dns"]["arguments"],
+                restored["global"]["dns"]["settings"]["cleanup"],
+                restored["global"]["dns"]["env"]["OVH_AK"],
+                restored["servers"][0]["tls"]["dns_challenge"]["provider"]["arguments"],
+                restored["servers"][0]["tls"]["dns_challenge"]["provider"]["settings"]["zone_hint"],
+                restored["headers_up"]["Authorization"],
+                restored["headers_up"]["X-Auth-Token"],
+                restored["headers_up"]["X-Plain"],
+                restored["debug"],
+            ]),
+            serde_json::json!([
+                "real-admin-key",
+                "real-s3-access",
+                "real-s3-secret",
+                "real-s3-session",
+                "caddy",
+                ["/usr/local/bin/hook"],
+                "/usr/local/bin/hook-clean",
+                "real-ovh-ak",
+                ["site-token"],
+                "example.com",
+                "Bearer real",
+                ["first", "second"],
+                "kept",
+                true,
+            ])
         );
         assert!(
             !carries_placeholder(&restored),
@@ -632,6 +726,90 @@ mod tests {
             carries_placeholder(&restored),
             "switching provider name must leave placeholders un-restored: {restored}"
         );
+    }
+
+    /// 🚫 Retargeting `storage` refuses `[redacted]` placeholders so running
+    /// credentials cannot be transplanted to another bucket or backend.
+    #[test]
+    fn retargeting_storage_does_not_restore_placeholders() {
+        let running = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "s3",
+                    "bucket": "bucket-a",
+                    "endpoint": "https://s3-a.example.test",
+                    "secret_key": "real-secret"
+                }
+            }
+        });
+        let incoming_other_bucket = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "s3",
+                    "bucket": "bucket-b",
+                    "endpoint": "https://s3-a.example.test",
+                    "secret_key": "[redacted]"
+                }
+            }
+        });
+        assert!(carries_placeholder(&restore_placeholders(
+            &incoming_other_bucket,
+            &running
+        )));
+
+        let incoming_other_module = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "redis",
+                    "address": "127.0.0.1:6379",
+                    "password": "[redacted]"
+                }
+            }
+        });
+        assert!(carries_placeholder(&restore_placeholders(
+            &incoming_other_module,
+            &running
+        )));
+
+        let incoming_other_region = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "s3",
+                    "bucket": "bucket-a",
+                    "region": "eu-west-1",
+                    "secret_key": "[redacted]"
+                }
+            }
+        });
+        assert!(carries_placeholder(&restore_placeholders(
+            &incoming_other_region,
+            &running
+        )));
+
+        let running_redis_tls = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "redis",
+                    "address": "127.0.0.1:6379",
+                    "tls_enabled": true,
+                    "password": "real-redis-password"
+                }
+            }
+        });
+        let incoming_redis_plaintext = serde_json::json!({
+            "global": {
+                "storage": {
+                    "module": "redis",
+                    "address": "127.0.0.1:6379",
+                    "tls_enabled": false,
+                    "password": "[redacted]"
+                }
+            }
+        });
+        assert!(carries_placeholder(&restore_placeholders(
+            &incoming_redis_plaintext,
+            &running_redis_tls
+        )));
     }
 
     /// 🔐 JWT `signers` restore `[redacted]` only when `(alg, kid)` still match

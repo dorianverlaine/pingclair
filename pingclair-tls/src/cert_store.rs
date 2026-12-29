@@ -39,6 +39,9 @@ pub enum CertStoreError {
     #[error("💥 IO Error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("🗄️ Storage Error: {0}")]
+    Storage(#[from] crate::storage::StorageError),
+
     #[error("🔍 Not Found: Certificate for {0} does not exist")]
     NotFound(String),
 
@@ -281,6 +284,12 @@ pub struct CertStore {
     /// renewals never interleave a new key with an old chain or resurrect a
     /// deleted certificate.
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
+
+    /// 🗄️ Optional shared storage backend (disables local filesystem reads/writes).
+    remote_storage: Option<Arc<dyn crate::storage::StorageBackend>>,
+
+    /// 🧭 Logical key prefix used when `remote_storage` is set.
+    remote_prefix: String,
 }
 
 impl CertStore {
@@ -317,6 +326,8 @@ impl CertStore {
             export_path: None,
             export_on_init: true,
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            remote_storage: None,
+            remote_prefix: "certificates/local".to_string(),
         }
     }
 
@@ -342,6 +353,8 @@ impl CertStore {
             export_path: None,
             export_on_init: true,
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            remote_storage: None,
+            remote_prefix: "certificates".to_string(),
         }
     }
 
@@ -395,6 +408,22 @@ impl CertStore {
     pub fn with_export_path(mut self, export_path: Option<PathBuf>) -> Self {
         self.export_path = export_path;
         self
+    }
+
+    /// 🗄️ Backs this store with a shared [`crate::storage::StorageBackend`].
+    pub fn with_remote_storage(
+        mut self,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+        remote_prefix: impl Into<String>,
+    ) -> Self {
+        self.remote_storage = Some(backend);
+        self.remote_prefix = remote_prefix.into().trim_matches('/').to_string();
+        self
+    }
+
+    /// Returns the attached shared storage backend, if any.
+    pub fn remote_storage(&self) -> Option<&Arc<dyn crate::storage::StorageBackend>> {
+        self.remote_storage.as_ref()
     }
 
     /// 🚦 Controls whether `init()` exports already-stored leaves immediately.
@@ -474,6 +503,17 @@ impl CertStore {
     /// Initializes the store by creating the root directory, migrating any
     /// legacy flat public bundles, and hydrating the in-memory cache.
     pub async fn init(&self) -> Result<(), CertStoreError> {
+        if let Some(backend) = &self.remote_storage {
+            tracing::info!(
+                backend = backend.backend_name(),
+                prefix = %self.remote_prefix,
+                "🗄️ Initializing CertStore from shared storage"
+            );
+            self.load_all_remote(Arc::clone(backend)).await?;
+            tracing::info!("📁 CertStore ready");
+            return Ok(());
+        }
+
         tracing::info!("📁 Initializing CertStore at {:?}", self.path);
 
         // 📁 Ensure the store root exists without eagerly creating an empty
@@ -483,6 +523,123 @@ impl CertStore {
         self.load_all().await?;
 
         tracing::info!("📁 CertStore ready");
+        Ok(())
+    }
+
+    /// 📚 Hydrates certificates from shared storage using bounded pagination.
+    async fn load_all_remote(
+        &self,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Result<(), CertStoreError> {
+        let all_keys =
+            crate::storage::list_all_bounded(backend.as_ref(), &self.remote_prefix).await?;
+        let prefix_with_slash = format!("{}/", self.remote_prefix);
+        let mut loaded = Vec::new();
+
+        if let Some(default_url) = &self.issuer_directory_url {
+            let mut active_by_key: HashMap<String, String> = HashMap::new();
+            for url in
+                std::iter::once(default_url).chain(self.per_domain_issuer_directory_url.values())
+            {
+                let key = acme_issuer_key(url)?;
+                active_by_key.entry(key).or_insert_with(|| url.clone());
+            }
+
+            for key in all_keys {
+                let Some(rel) = key.strip_prefix(&prefix_with_slash) else {
+                    continue;
+                };
+                let parts: Vec<&str> = rel.split('/').collect();
+                if parts.len() != 3 {
+                    continue;
+                }
+                let (dir_key, stem, file) = (parts[0], parts[1], parts[2]);
+                if file != format!("{stem}.json") {
+                    continue;
+                }
+                let Some(url) = active_by_key.get(dir_key) else {
+                    continue;
+                };
+                let base_key = format!("{}/{dir_key}/{stem}", self.remote_prefix);
+                match read_remote_site_certificate(backend.as_ref(), &base_key, stem).await {
+                    Ok(Some(certificate)) => {
+                        let belongs_here = certificate.domains.first().is_some_and(|primary| {
+                            self.issuer_directory_for(primary) == Some(url.as_str())
+                        });
+                        let sidecar_matches = certificate
+                            .issuer_data
+                            .as_ref()
+                            .and_then(|data| data.ca.as_deref())
+                            .is_none_or(|ca| acme_issuer_key(ca).ok().as_deref() == Some(dir_key));
+                        if belongs_here && sidecar_matches {
+                            loaded.push(certificate);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err @ CertStoreError::Storage(_)) => return Err(err),
+                    Err(error) => {
+                        tracing::warn!(
+                            key = %base_key,
+                            error = %error,
+                            "⚠️ Skipping unusable certificate in shared storage"
+                        );
+                    }
+                }
+            }
+        } else {
+            for key in all_keys {
+                let Some(rel) = key.strip_prefix(&prefix_with_slash) else {
+                    continue;
+                };
+                let parts: Vec<&str> = rel.split('/').collect();
+                if parts.len() != 2 {
+                    continue;
+                }
+                let (stem, file) = (parts[0], parts[1]);
+                if file != format!("{stem}.json") {
+                    continue;
+                }
+                let base_key = format!("{}/{stem}", self.remote_prefix);
+                match read_remote_site_certificate(backend.as_ref(), &base_key, stem).await {
+                    Ok(Some(certificate)) => loaded.push(certificate),
+                    Ok(None) => {}
+                    Err(err @ CertStoreError::Storage(_)) => return Err(err),
+                    Err(error) => {
+                        tracing::warn!(
+                            key = %base_key,
+                            error = %error,
+                            "⚠️ Skipping unusable certificate in shared storage"
+                        );
+                    }
+                }
+            }
+        }
+
+        let count = loaded.len();
+        if self.export_on_init
+            && let Some(export_root) = &self.export_path
+        {
+            let _guard = self.mutation_lock.lock().await;
+            for certificate in &loaded {
+                if let Some(primary) = certificate.domains.first() {
+                    let stem = validated_safe_key(primary)?;
+                    publish_exported_pair(export_root, &stem, certificate).await?;
+                }
+            }
+        }
+        let mut cache = self.cache.write().await;
+        for certificate in loaded {
+            for domain in &certificate.domains {
+                cache.insert(domain.clone(), certificate.clone());
+            }
+        }
+        if count > 0 {
+            tracing::info!(
+                backend = backend.backend_name(),
+                "📜 Hydrated {} certificate(s) from shared storage",
+                count
+            );
+        }
         Ok(())
     }
 
@@ -603,14 +760,44 @@ impl CertStore {
             expires_at: cert.expires_at,
             issuer_data,
         };
-        let target_dir = if self.issuer_directory_url.is_some() {
-            let url = target_issuer_url.expect("public store always has an issuer URL");
-            self.issuer_certificates_dir(url)?
+        if let Some(backend) = &self.remote_storage {
+            let base_key = if self.issuer_directory_url.is_some() {
+                let url = target_issuer_url.expect("public store always has an issuer URL");
+                format!("{}/{}/{}", self.remote_prefix, acme_issuer_key(url)?, stem)
+            } else {
+                format!("{}/{}", self.remote_prefix, stem)
+            };
+            let metadata = SiteMetadata {
+                sans: stored_cert.domains.clone(),
+                issuer_data: stored_cert.issuer_data.clone(),
+            };
+            let json = serde_json::to_string_pretty(&metadata)
+                .map_err(|error| CertStoreError::Invalid(error.to_string()))?;
+            backend
+                .put(
+                    &format!("{base_key}/{stem}.key"),
+                    stored_cert.key_pem.clone().into_bytes(),
+                )
+                .await?;
+            backend
+                .put(
+                    &format!("{base_key}/{stem}.crt"),
+                    stored_cert.cert_pem.clone().into_bytes(),
+                )
+                .await?;
+            backend
+                .put(&format!("{base_key}/{stem}.json"), json.into_bytes())
+                .await?;
         } else {
-            self.certificates_path.clone()
-        };
+            let target_dir = if self.issuer_directory_url.is_some() {
+                let url = target_issuer_url.expect("public store always has an issuer URL");
+                self.issuer_certificates_dir(url)?
+            } else {
+                self.certificates_path.clone()
+            };
 
-        write_site_directory(&target_dir, &stem, &stored_cert).await?;
+            write_site_directory(&target_dir, &stem, &stored_cert).await?;
+        }
 
         // 💾 Commit the primary store update to the in-memory cache before
         // publishing the secondary export pair so an export I/O error never
@@ -653,14 +840,90 @@ impl CertStore {
         }
     }
 
-    /// Retrieves a certificate from the in-memory cache.
+    /// Retrieves a certificate from the in-memory cache, falling back to a
+    /// targeted remote storage lookup on cache miss.
     pub async fn get(&self, domain: &str) -> Option<Certificate> {
-        let cache = self.cache.read().await;
-        if let Some(cert) = cache.get(domain) {
-            return Some(cert.clone());
+        {
+            let cache = self.cache.read().await;
+            if let Some(cert) = cache.get(domain) {
+                return Some(cert.clone());
+            }
+            if let Some(wildcard) = wildcard_covering(domain)
+                && let Some(cert) = cache.get(&wildcard)
+            {
+                return Some(cert.clone());
+            }
         }
-        let wildcard = wildcard_covering(domain)?;
-        cache.get(&wildcard).cloned()
+        self.refresh_remote(domain).await
+    }
+
+    /// 🔎 Fetches the latest copy of `domain` (or its covering wildcard) from
+    /// shared storage and refreshes the in-memory cache.
+    pub async fn refresh_remote(&self, domain: &str) -> Option<Certificate> {
+        self.try_refresh_remote(domain).await.unwrap_or(None)
+    }
+
+    /// 🔎 Like [`Self::refresh_remote`], but propagates backend storage errors
+    /// so callers holding an issuance lock fail closed instead of issuing a
+    /// duplicate certificate during a transient outage.
+    pub async fn try_refresh_remote(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Certificate>, CertStoreError> {
+        let Some(backend) = self.remote_storage.as_ref() else {
+            return Ok(None);
+        };
+        let mut candidates = vec![domain.to_string()];
+        if let Some(wildcard) = wildcard_covering(domain) {
+            candidates.push(wildcard);
+        }
+
+        for candidate in candidates {
+            let Ok(stem) = validated_safe_key(&candidate) else {
+                continue;
+            };
+            let base_key = if self.issuer_directory_url.is_some() {
+                let Some(url) = self.issuer_directory_for(&candidate) else {
+                    continue;
+                };
+                let Ok(dir_key) = acme_issuer_key(url) else {
+                    continue;
+                };
+                format!("{}/{dir_key}/{stem}", self.remote_prefix)
+            } else {
+                format!("{}/{stem}", self.remote_prefix)
+            };
+
+            match read_remote_site_certificate(backend.as_ref(), &base_key, &stem).await {
+                Ok(Some(cert)) => {
+                    {
+                        let mut cache = self.cache.write().await;
+                        for san in &cert.domains {
+                            cache.insert(san.clone(), cert.clone());
+                        }
+                    }
+                    if let Some(export_root) = &self.export_path
+                        && let Some(primary) = cert.domains.first()
+                        && let Ok(export_stem) = validated_safe_key(primary)
+                        && let Err(err) =
+                            publish_exported_pair(export_root, &export_stem, &cert).await
+                    {
+                        tracing::warn!(error = %err, "⚠️ Failed to export refreshed certificate");
+                    }
+                    return Ok(Some(cert));
+                }
+                Ok(None) => {}
+                Err(err @ CertStoreError::Storage(_)) => return Err(err),
+                Err(error) => {
+                    tracing::warn!(
+                        key = %base_key,
+                        error = %error,
+                        "⚠️ Failed to refresh certificate from shared storage"
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Checks if a non-expired certificate exists for the domain.
@@ -706,22 +969,39 @@ impl CertStore {
             let key = match cert.domains.first() {
                 Some(primary) => {
                     let key = validated_safe_key(primary)?;
-                    // 🧹 Remove the whole site directory so no orphaned `.crt` or
-                    // `.key` remains on disk without its siblings.
-                    let base_dir = if self.issuer_directory_url.is_some() {
-                        let url = cert
-                            .issuer_data
-                            .as_ref()
-                            .and_then(|data| data.ca.as_deref())
-                            .or_else(|| self.issuer_directory_for(primary))
-                            .expect("public store always has an issuer URL");
-                        self.issuer_certificates_dir(url)?
+                    if let Some(backend) = &self.remote_storage {
+                        let base_key = if self.issuer_directory_url.is_some() {
+                            let url = cert
+                                .issuer_data
+                                .as_ref()
+                                .and_then(|data| data.ca.as_deref())
+                                .or_else(|| self.issuer_directory_for(primary))
+                                .expect("public store always has an issuer URL");
+                            format!("{}/{}/{}", self.remote_prefix, acme_issuer_key(url)?, key)
+                        } else {
+                            format!("{}/{}", self.remote_prefix, key)
+                        };
+                        backend.delete(&format!("{base_key}/{key}.json")).await?;
+                        backend.delete(&format!("{base_key}/{key}.crt")).await?;
+                        backend.delete(&format!("{base_key}/{key}.key")).await?;
                     } else {
-                        self.certificates_path.clone()
-                    };
-                    let directory = base_dir.join(&key);
-                    if directory.exists() {
-                        tokio::fs::remove_dir_all(&directory).await?;
+                        // 🧹 Remove the whole site directory so no orphaned `.crt` or
+                        // `.key` remains on disk without its siblings.
+                        let base_dir = if self.issuer_directory_url.is_some() {
+                            let url = cert
+                                .issuer_data
+                                .as_ref()
+                                .and_then(|data| data.ca.as_deref())
+                                .or_else(|| self.issuer_directory_for(primary))
+                                .expect("public store always has an issuer URL");
+                            self.issuer_certificates_dir(url)?
+                        } else {
+                            self.certificates_path.clone()
+                        };
+                        let directory = base_dir.join(&key);
+                        if directory.exists() {
+                            tokio::fs::remove_dir_all(&directory).await?;
+                        }
                     }
                     Some(key)
                 }
@@ -812,7 +1092,38 @@ async fn read_site_certificate(
     let cert_pem = tokio::fs::read_to_string(directory.join(format!("{stem}.crt"))).await?;
     let key_pem = tokio::fs::read_to_string(directory.join(format!("{stem}.key"))).await?;
     let metadata = tokio::fs::read_to_string(directory.join(format!("{stem}.json"))).await?;
+    parse_certificate_bundle(stem, cert_pem, key_pem, &metadata)
+}
 
+async fn read_remote_site_certificate(
+    backend: &dyn crate::storage::StorageBackend,
+    base_key: &str,
+    stem: &str,
+) -> Result<Option<Certificate>, CertStoreError> {
+    let (Some(cert_bytes), Some(key_bytes), Some(meta_bytes)) = (
+        backend.get(&format!("{base_key}/{stem}.crt")).await?,
+        backend.get(&format!("{base_key}/{stem}.key")).await?,
+        backend.get(&format!("{base_key}/{stem}.json")).await?,
+    ) else {
+        return Ok(None);
+    };
+    let cert_pem = String::from_utf8(cert_bytes)
+        .map_err(|e| CertStoreError::Invalid(format!("{stem}.crt is not UTF-8: {e}")))?;
+    let key_pem = String::from_utf8(key_bytes)
+        .map_err(|e| CertStoreError::Invalid(format!("{stem}.key is not UTF-8: {e}")))?;
+    let metadata = String::from_utf8(meta_bytes)
+        .map_err(|e| CertStoreError::Invalid(format!("{stem}.json is not UTF-8: {e}")))?;
+    Ok(Some(parse_certificate_bundle(
+        stem, cert_pem, key_pem, &metadata,
+    )?))
+}
+
+fn parse_certificate_bundle(
+    stem: &str,
+    cert_pem: String,
+    key_pem: String,
+    metadata: &str,
+) -> Result<Certificate, CertStoreError> {
     let facts = read_leaf(&cert_pem)?;
     if facts.public_key != read_key_public_key(&key_pem)? {
         return Err(CertStoreError::Invalid(format!(
@@ -820,7 +1131,7 @@ async fn read_site_certificate(
         )));
     }
 
-    let metadata: SiteMetadata = serde_json::from_str(&metadata).map_err(|error| {
+    let metadata: SiteMetadata = serde_json::from_str(metadata).map_err(|error| {
         CertStoreError::Invalid(format!("{stem}.json is not certificate metadata: {error}"))
     })?;
     if metadata.sans.is_empty() {

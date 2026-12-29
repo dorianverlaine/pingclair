@@ -444,37 +444,19 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                 "renewal_window_ratio" => {
                     global.renewal_window_ratio = Some(parse_renewal_window_ratio(&sub)?);
                 }
-                // 🗄️ `storage <module> <args…>` names where certificates,
-                // ACME account keys and the internal CA live. Caddy ships the
-                // file-backed module as `file_system`, and that is the one a
-                // configuration can actually describe here; a remote or shared
-                // backend is a module this build does not have, so accepting
-                // the name would leave an operator believing their certificate
-                // store is somewhere it is not.
-                "storage" => match sub.args.as_slice() {
-                    [module, path] if module == "file_system" => {
-                        global.storage_path = Some(path.clone());
-                    }
-                    [module, _] => {
-                        return Err(AdapterError::UnsupportedFeature(
-                            format!("global: storage {module}"),
-                            "only the file_system storage module is implemented; a remote \
-                             or shared backend would leave the store where it is while \
-                             reading as if it had moved"
-                                .into(),
-                        ));
-                    }
-                    [] => {
-                        return Err(AdapterError::ArgumentCount("storage".into(), 2, 0));
-                    }
-                    _ => {
-                        return Err(AdapterError::ArgumentCount(
+                // 🗄️ `storage <module> [<arg>] [{ ... }]` selects the local
+                // filesystem directory or a shared S3 / Redis backend.
+                "storage" => {
+                    if global.storage_path.is_some() || global.storage.is_some() {
+                        return Err(AdapterError::InvalidArgument(
                             "storage".into(),
-                            2,
-                            sub.args.len(),
+                            "a second `storage` global option is not allowed".into(),
                         ));
                     }
-                },
+                    let (storage_path, storage) = adapt_storage_global(&sub)?;
+                    global.storage_path = storage_path;
+                    global.storage = storage;
+                }
                 // 📤 `cert_export_dir <path>` publishes plain PEM copies for
                 // other daemons on the host (`<path>/<domain>/{fullchain,privkey}.pem`).
                 // Off by default because it writes a second copy of each private key.
@@ -1525,6 +1507,467 @@ pub(super) fn parse_preferred_chains(
             "the block sets nothing; name `any_common_name` or `root_common_name`".into(),
         )),
     }
+}
+
+fn adapt_storage_global(
+    sub: &Directive,
+) -> Result<
+    (
+        Option<String>,
+        Option<pingclair_core::config::TlsStorageConfig>,
+    ),
+    AdapterError,
+> {
+    let Some(module) = sub.args.first().map(String::as_str) else {
+        return Err(AdapterError::ArgumentCount("storage".into(), 1, 0));
+    };
+    let rest = &sub.args[1..];
+    match module {
+        "file_system" => match (rest, sub.block.as_ref()) {
+            ([path], None) => Ok((Some(path.clone()), None)),
+            ([], Some(block)) => {
+                let mut root = None;
+                for item in &block.directives {
+                    match item.name.as_str() {
+                        "root" => {
+                            if root.is_some() {
+                                return Err(AdapterError::InvalidArgument(
+                                    "storage file_system".into(),
+                                    "`root` is declared twice".into(),
+                                ));
+                            }
+                            if item.block.is_some() {
+                                return Err(AdapterError::InvalidArgument(
+                                    "storage file_system".into(),
+                                    "`root` takes a directory path, not a block".into(),
+                                ));
+                            }
+                            root = Some(expect_one_argument(item)?.to_string());
+                        }
+                        other => {
+                            return Err(AdapterError::InvalidArgument(
+                                "storage file_system".into(),
+                                format!("unknown option `{other}`"),
+                            ));
+                        }
+                    }
+                }
+                let root = root.ok_or_else(|| {
+                    AdapterError::InvalidArgument(
+                        "storage file_system".into(),
+                        "missing `root <path>` inside the block".into(),
+                    )
+                })?;
+                Ok((
+                    None,
+                    Some(pingclair_core::config::TlsStorageConfig::FileSystem(
+                        pingclair_core::config::FileSystemStorageConfig { root },
+                    )),
+                ))
+            }
+            _ => Err(AdapterError::InvalidArgument(
+                "storage file_system".into(),
+                "expected `storage file_system <path>` or `storage file_system { root <path> }`"
+                    .into(),
+            )),
+        },
+        "s3" => Ok((None, Some(adapt_storage_s3(rest, sub.block.as_ref())?))),
+        "redis" => Ok((None, Some(adapt_storage_redis(rest, sub.block.as_ref())?))),
+        other => Err(AdapterError::UnsupportedFeature(
+            format!("global: storage {other}"),
+            "supported storage modules are file_system, s3, and redis".into(),
+        )),
+    }
+}
+
+fn adapt_storage_s3(
+    args: &[String],
+    block: Option<&Block>,
+) -> Result<pingclair_core::config::TlsStorageConfig, AdapterError> {
+    if args.len() > 1 {
+        return Err(AdapterError::ArgumentCount(
+            "storage s3".into(),
+            1,
+            args.len(),
+        ));
+    }
+    let mut cfg = pingclair_core::config::S3StorageConfig {
+        bucket: args.first().cloned().unwrap_or_default(),
+        region: None,
+        endpoint: None,
+        prefix: None,
+        access_key: None,
+        secret_key: None,
+        session_token: None,
+        use_path_style: None,
+        insecure: false,
+        ca_root: None,
+        timeout_secs: None,
+    };
+    let mut saw_bucket = !args.is_empty();
+    let mut saw_region = false;
+    let mut saw_endpoint = false;
+    let mut saw_prefix = false;
+    let mut saw_access = false;
+    let mut saw_secret = false;
+    let mut saw_session = false;
+    let mut saw_path_style = false;
+    let mut saw_insecure = false;
+    let mut saw_ca_root = false;
+    let mut saw_timeout = false;
+
+    if let Some(block) = block {
+        for item in &block.directives {
+            if item.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    "storage s3".into(),
+                    format!("`{}` does not accept a block", item.name),
+                ));
+            }
+            match item.name.as_str() {
+                "bucket" => {
+                    if saw_bucket {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`bucket` is declared twice".into(),
+                        ));
+                    }
+                    cfg.bucket = expect_one_argument(item)?.to_string();
+                    saw_bucket = true;
+                }
+                "region" => {
+                    if saw_region {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`region` is declared twice".into(),
+                        ));
+                    }
+                    cfg.region = Some(expect_one_argument(item)?.to_string());
+                    saw_region = true;
+                }
+                "endpoint" | "host" => {
+                    if saw_endpoint {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`endpoint` / `host` is declared twice".into(),
+                        ));
+                    }
+                    cfg.endpoint = Some(expect_one_argument(item)?.to_string());
+                    saw_endpoint = true;
+                }
+                "prefix" => {
+                    if saw_prefix {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`prefix` is declared twice".into(),
+                        ));
+                    }
+                    cfg.prefix = Some(expect_one_argument(item)?.to_string());
+                    saw_prefix = true;
+                }
+                "access_key" | "access_id" | "access_key_id" => {
+                    if saw_access {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`access_key` is declared twice".into(),
+                        ));
+                    }
+                    cfg.access_key = Some(expect_one_argument(item)?.into());
+                    saw_access = true;
+                }
+                "secret_key" | "secret_access_key" => {
+                    if saw_secret {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`secret_key` is declared twice".into(),
+                        ));
+                    }
+                    cfg.secret_key = Some(expect_one_argument(item)?.into());
+                    saw_secret = true;
+                }
+                "session_token" => {
+                    if saw_session {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`session_token` is declared twice".into(),
+                        ));
+                    }
+                    cfg.session_token = Some(expect_one_argument(item)?.into());
+                    saw_session = true;
+                }
+                "use_path_style" | "force_path_style" => {
+                    if saw_path_style {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`use_path_style` is declared twice".into(),
+                        ));
+                    }
+                    cfg.use_path_style = Some(parse_storage_bool(item, "storage s3")?);
+                    saw_path_style = true;
+                }
+                "insecure" => {
+                    if saw_insecure {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`insecure` is declared twice".into(),
+                        ));
+                    }
+                    cfg.insecure = parse_storage_bool(item, "storage s3")?;
+                    saw_insecure = true;
+                }
+                "ca_root" => {
+                    if saw_ca_root {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`ca_root` is declared twice".into(),
+                        ));
+                    }
+                    cfg.ca_root = Some(expect_one_argument(item)?.to_string());
+                    saw_ca_root = true;
+                }
+                "timeout" => {
+                    if saw_timeout {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage s3".into(),
+                            "`timeout` is declared twice".into(),
+                        ));
+                    }
+                    cfg.timeout_secs = Some(parse_storage_timeout_secs(item, "storage s3")?);
+                    saw_timeout = true;
+                }
+                other => {
+                    return Err(AdapterError::InvalidArgument(
+                        "storage s3".into(),
+                        format!("unknown option `{other}`"),
+                    ));
+                }
+            }
+        }
+    }
+
+    if cfg.bucket.trim().is_empty() {
+        return Err(AdapterError::InvalidArgument(
+            "storage s3".into(),
+            "missing required `bucket`".into(),
+        ));
+    }
+
+    Ok(pingclair_core::config::TlsStorageConfig::S3(cfg))
+}
+
+fn adapt_storage_redis(
+    args: &[String],
+    block: Option<&Block>,
+) -> Result<pingclair_core::config::TlsStorageConfig, AdapterError> {
+    if args.len() > 1 {
+        return Err(AdapterError::ArgumentCount(
+            "storage redis".into(),
+            1,
+            args.len(),
+        ));
+    }
+    let mut cfg = pingclair_core::config::RedisStorageConfig {
+        address: args.first().cloned(),
+        host: None,
+        port: None,
+        username: None,
+        password: None,
+        db: 0,
+        prefix: None,
+        tls_enabled: false,
+        tls_ca_root: None,
+        timeout_secs: None,
+    };
+    let mut saw_address = !args.is_empty();
+    let mut saw_host = false;
+    let mut saw_port = false;
+    let mut saw_username = false;
+    let mut saw_password = false;
+    let mut saw_db = false;
+    let mut saw_prefix = false;
+    let mut saw_tls = false;
+    let mut saw_ca_root = false;
+    let mut saw_timeout = false;
+
+    if let Some(block) = block {
+        for item in &block.directives {
+            if item.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    "storage redis".into(),
+                    format!("`{}` does not accept a block", item.name),
+                ));
+            }
+            match item.name.as_str() {
+                "address" => {
+                    if saw_address {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`address` is declared twice".into(),
+                        ));
+                    }
+                    cfg.address = Some(expect_one_argument(item)?.to_string());
+                    saw_address = true;
+                }
+                "host" => {
+                    if saw_host {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`host` is declared twice".into(),
+                        ));
+                    }
+                    cfg.host = Some(expect_one_argument(item)?.to_string());
+                    saw_host = true;
+                }
+                "port" => {
+                    if saw_port {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`port` is declared twice".into(),
+                        ));
+                    }
+                    let raw = expect_one_argument(item)?;
+                    let port = raw.parse::<u16>().map_err(|_| {
+                        AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            format!("invalid `port` value `{raw}`"),
+                        )
+                    })?;
+                    cfg.port = Some(port);
+                    saw_port = true;
+                }
+                "username" => {
+                    if saw_username {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`username` is declared twice".into(),
+                        ));
+                    }
+                    cfg.username = Some(expect_one_argument(item)?.to_string());
+                    saw_username = true;
+                }
+                "password" => {
+                    if saw_password {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`password` is declared twice".into(),
+                        ));
+                    }
+                    cfg.password = Some(expect_one_argument(item)?.into());
+                    saw_password = true;
+                }
+                "db" => {
+                    if saw_db {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`db` is declared twice".into(),
+                        ));
+                    }
+                    let raw = expect_one_argument(item)?;
+                    let db = raw.parse::<u32>().map_err(|_| {
+                        AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            format!("invalid `db` value `{raw}`"),
+                        )
+                    })?;
+                    cfg.db = db;
+                    saw_db = true;
+                }
+                "key_prefix" | "prefix" => {
+                    if saw_prefix {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`key_prefix` / `prefix` is declared twice".into(),
+                        ));
+                    }
+                    cfg.prefix = Some(expect_one_argument(item)?.to_string());
+                    saw_prefix = true;
+                }
+                "tls_enabled" => {
+                    if saw_tls {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`tls_enabled` is declared twice".into(),
+                        ));
+                    }
+                    cfg.tls_enabled = parse_storage_bool(item, "storage redis")?;
+                    saw_tls = true;
+                }
+                "tls_ca_root" => {
+                    if saw_ca_root {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`tls_ca_root` is declared twice".into(),
+                        ));
+                    }
+                    cfg.tls_ca_root = Some(expect_one_argument(item)?.to_string());
+                    saw_ca_root = true;
+                }
+                "timeout" => {
+                    if saw_timeout {
+                        return Err(AdapterError::InvalidArgument(
+                            "storage redis".into(),
+                            "`timeout` is declared twice".into(),
+                        ));
+                    }
+                    cfg.timeout_secs = Some(parse_storage_timeout_secs(item, "storage redis")?);
+                    saw_timeout = true;
+                }
+                "encryption_key" | "compression" | "tls_insecure" | "cluster" | "sentinels" => {
+                    return Err(AdapterError::UnsupportedFeature(
+                        format!("storage redis: {}", item.name),
+                        format!(
+                            "`{}` is not supported by Pingclair's Redis storage backend",
+                            item.name
+                        ),
+                    ));
+                }
+                other => {
+                    return Err(AdapterError::InvalidArgument(
+                        "storage redis".into(),
+                        format!("unknown option `{other}`"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(pingclair_core::config::TlsStorageConfig::Redis(cfg))
+}
+
+fn parse_storage_bool(item: &Directive, scope: &str) -> Result<bool, AdapterError> {
+    match item.args.as_slice() {
+        [] => Ok(true),
+        [raw] => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(AdapterError::InvalidArgument(
+                scope.into(),
+                format!("expected boolean for `{}`, got `{raw}`", item.name),
+            )),
+        },
+        _ => Err(AdapterError::ArgumentCount(
+            item.name.clone(),
+            1,
+            item.args.len(),
+        )),
+    }
+}
+
+fn parse_storage_timeout_secs(item: &Directive, scope: &str) -> Result<u64, AdapterError> {
+    let raw = expect_one_argument(item)?;
+    let ms = super::args::parse_duration_ms(raw).ok_or_else(|| {
+        AdapterError::InvalidArgument(
+            scope.into(),
+            format!("invalid duration `{raw}` for `timeout`"),
+        )
+    })?;
+    if ms < 1_000 || !ms.is_multiple_of(1_000) {
+        return Err(AdapterError::InvalidArgument(
+            scope.into(),
+            format!("`timeout` must be a whole number of seconds >= 1s, got `{raw}`"),
+        ));
+    }
+    Ok(ms / 1_000)
 }
 
 #[cfg(test)]

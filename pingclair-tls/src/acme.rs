@@ -253,6 +253,11 @@ pub trait ChallengeHandler: Send + Sync {
 
     /// Retrieve a deployed token (Used by HTTP server router).
     fn get_token(&self, token: &str) -> Option<String>;
+
+    /// Async lookup for challenge handlers backed by shared remote storage.
+    async fn resolve_token(&self, token: &str) -> Option<String> {
+        self.get_token(token)
+    }
 }
 
 // MARK: - Memory Challenge Handler
@@ -596,6 +601,9 @@ pub struct AcmeClient {
     /// are persisted. When `None`, the account is not persisted.
     account_store_root: Option<PathBuf>,
 
+    /// 🗄️ Optional shared storage backend for ACME account credentials.
+    account_storage: Option<Arc<dyn crate::storage::StorageBackend>>,
+
     /// 🔐 Optional custom trust roots replacing WebPKI roots for ACME HTTPS calls.
     trust_roots: Option<Arc<rustls::RootCertStore>>,
 
@@ -623,6 +631,7 @@ impl AcmeClient {
             directory_url: directory_url.into(),
             email: None,
             account_store_root: None,
+            account_storage: None,
             trust_roots: None,
             preferred_chains: None,
             account_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -639,6 +648,15 @@ impl AcmeClient {
     /// credentials are persisted and reused across restarts.
     pub fn with_account_store(mut self, store_root: impl Into<PathBuf>) -> Self {
         self.account_store_root = Some(store_root.into());
+        self
+    }
+
+    /// 🗄️ Persists ACME account credentials in a shared [`StorageBackend`].
+    pub fn with_storage_backend(
+        mut self,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Self {
+        self.account_storage = Some(backend);
         self
     }
 
@@ -859,6 +877,12 @@ impl AcmeClient {
         directory_url: &str,
         http: &http::AcmeHttpClient,
     ) -> Result<(Account, AccountCredentials), AcmeError> {
+        if let Some(backend) = &self.account_storage {
+            return self
+                .ensure_account_remote(directory_url, http, Arc::clone(backend))
+                .await;
+        }
+
         let primary_path = match &self.account_store_root {
             Some(root) => Some(
                 crate::account_store::credentials_path_for_directory(root, directory_url)
@@ -998,6 +1022,116 @@ impl AcmeClient {
         }
 
         Ok((account, credentials))
+    }
+
+    /// 🔐 Loads or registers an ACME account inside a shared [`StorageBackend`].
+    ///
+    /// Fails closed on any backend read, lock, or write error so a transient
+    /// store outage never registers a duplicate account or discards credentials.
+    async fn ensure_account_remote(
+        &self,
+        directory_url: &str,
+        http: &http::AcmeHttpClient,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Result<(Account, AccountCredentials), AcmeError> {
+        let issuer_key = crate::cert_store::acme_issuer_key(directory_url)
+            .map_err(|e| AcmeError::Account(format!("Invalid ACME directory key: {e}")))?;
+        let key = format!("acme/{issuer_key}/account.json");
+        let lock_name = format!("account/{issuer_key}");
+
+        let remote_lock = backend
+            .lock(&lock_name, crate::storage::DEFAULT_LOCK_TTL)
+            .await
+            .map_err(|e| {
+                AcmeError::Account(format!(
+                    "Failed to lock ACME account in {}: {e}",
+                    backend.backend_name()
+                ))
+            })?;
+
+        let result = async {
+            let existing = backend.get(&key).await.map_err(|e| {
+                AcmeError::Account(format!(
+                    "Failed to read ACME account from {}: {e}",
+                    backend.backend_name()
+                ))
+            })?;
+
+            if let Some(bytes) = existing {
+                let json = String::from_utf8(bytes).map_err(|e| {
+                    AcmeError::Account(format!("Stored ACME account at {key} is not UTF-8: {e}"))
+                })?;
+                let stored_directory = serde_json::from_str::<serde_json::Value>(&json)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("directory")
+                            .and_then(|dir| dir.as_str())
+                            .map(str::to_owned)
+                    });
+                if let Some(stored_dir) = stored_directory.as_deref()
+                    && stored_dir != directory_url
+                {
+                    return Err(AcmeError::Account(format!(
+                        "Stored ACME account directory {stored_dir} does not match {directory_url}"
+                    )));
+                }
+                let credentials: AccountCredentials = serde_json::from_str(&json).map_err(|e| {
+                    AcmeError::Account(format!("Corrupt ACME account at {key}: {e}"))
+                })?;
+                let parsed: AccountCredentials = serde_json::from_str(&json).map_err(|e| {
+                    AcmeError::Account(format!("Corrupt ACME account at {key}: {e}"))
+                })?;
+                let builder = Account::builder_with_http(Box::new(http.clone()));
+                let account = builder.from_credentials(credentials).await.map_err(|e| {
+                    AcmeError::Account(format!("Stored ACME account rejected: {e}"))
+                })?;
+                tracing::info!(
+                    backend = backend.backend_name(),
+                    key = %key,
+                    "🔑 Reusing persisted ACME account from shared storage"
+                );
+                return Ok((account, parsed));
+            }
+
+            let contact: Vec<String> = self
+                .email
+                .as_ref()
+                .map(|e| vec![format!("mailto:{e}")])
+                .unwrap_or_default();
+            let contact_refs: Vec<&str> = contact.iter().map(String::as_str).collect();
+            let new_account = NewAccount {
+                contact: &contact_refs,
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            };
+            let builder = Account::builder_with_http(Box::new(http.clone()));
+            let (account, credentials) = builder
+                .create(&new_account, directory_url.to_string(), None)
+                .await
+                .map_err(|e| AcmeError::Account(format!("Registration failed: {e}")))?;
+
+            let json = serde_json::to_string_pretty(&credentials)
+                .map_err(|e| AcmeError::Account(format!("Serialization failed: {e}")))?;
+            backend.put(&key, json.into_bytes()).await.map_err(|e| {
+                AcmeError::Account(format!(
+                    "Failed to persist ACME account to {}: {e}",
+                    backend.backend_name()
+                ))
+            })?;
+            tracing::info!(
+                backend = backend.backend_name(),
+                key = %key,
+                "💾 Persisted ACME account credentials to shared storage"
+            );
+            Ok((account, credentials))
+        }
+        .await;
+
+        if let Err(err) = remote_lock.unlock().await {
+            tracing::warn!(lock = %lock_name, error = %err, "⚠️ Failed to unlock ACME account lock");
+        }
+        result
     }
 
     /// Loads and deserializes persisted account credentials.

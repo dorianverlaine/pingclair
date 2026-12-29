@@ -2952,6 +2952,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pingclair-s3"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "pingclair-static"
 version = "0.0.0"
 dependencies = [
@@ -2975,6 +2992,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "dirs",
  "hickory-proto",
  "hickory-resolver",
@@ -2984,6 +3002,7 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "parking_lot",
+ "pingclair-s3",
  "rcgen",
  "ring",
  "rustls",
@@ -2996,6 +3015,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
  "x509-parser",
 ]
 

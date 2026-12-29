@@ -98,6 +98,10 @@ mod cert_export_dir;
 #[path = "integration/custom_acme_ca.rs"]
 mod custom_acme_ca;
 
+// 🗄️ Shared S3 and Redis TLS storage backends across multi-node ACME clusters.
+#[path = "integration/shared_acme_storage.rs"]
+mod shared_acme_storage;
+
 // 🗂️ Named read-only `filesystem` backends and `fs` selection.
 #[path = "integration/named_filesystem.rs"]
 mod named_filesystem;

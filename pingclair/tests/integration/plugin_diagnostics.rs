@@ -100,6 +100,16 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     assert!(
         text.contains(
+            "pingclair.storage.redis pingclair caddy_module=github.com/pberkel/caddy-storage-redis"
+        ),
+        "expected redis storage package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("pingclair.storage.s3 pingclair caddy_module=github.com/ss098/certmagic-s3"),
+        "expected s3 storage package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
             "pingclair.geoip2 pingclair caddy_module=github.com/zhangjiayin/caddy-geoip2"
         ),
         "expected geoip2 package_url and caddy_module in --packages output: {text}"
@@ -189,6 +199,11 @@ fn cli_list_modules_packages_reads_registry_packages() {
             "pingclair.matchers.maxmind_geolocation",
             "github.com/porech/caddy-maxmind-geolocation",
         ),
+        (
+            "pingclair.storage.redis",
+            "github.com/pberkel/caddy-storage-redis",
+        ),
+        ("pingclair.storage.s3", "github.com/ss098/certmagic-s3"),
         ("pingclair.geoip2", "github.com/zhangjiayin/caddy-geoip2"),
         (
             "pingclair.handlers.geoip2_vars",

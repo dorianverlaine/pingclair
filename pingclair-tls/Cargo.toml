@@ -11,6 +11,7 @@ description = "TLS and ACME automation for Pingclair"
 [dependencies]
 
 tokio.workspace = true
+bytes.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 rustls.workspace = true
@@ -60,6 +61,10 @@ dirs.workspace = true
 parking_lot = "0.12"
 # 🗺️ The challenge policy is published once and read by every issuance.
 arc-swap.workspace = true
+# ☁️ Minimal SigV4 S3 client shared with future read-only S3 filesystems.
+pingclair-s3 = { path = "../pingclair-s3" }
+# 🌐 Already in `Cargo.lock` via `hyper-rustls`; declared here for Redis TLS roots.
+webpki-roots = "1"
 
 [dev-dependencies]
 # 🧪 Test-only: every use is inside a `#[cfg(test)]` module, so this must not

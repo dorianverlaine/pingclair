@@ -29,8 +29,21 @@ pub(super) fn start(
     {
         let listen = admin_config.listen.clone();
         let shutdown_for_admin = shared.shutdown;
-        let autosave =
-            tls_store_dir_with(config.global.storage_path.as_deref()).join("autosave.json");
+        let autosave = match (
+            config.global.storage_path.as_deref(),
+            config.global.storage.as_ref(),
+        ) {
+            (Some(dir), None) => Some(tls_store_dir_with(Some(dir)).join("autosave.json")),
+            (None, Some(pingclair_core::config::TlsStorageConfig::FileSystem(fs))) => {
+                Some(tls_store_dir_with(Some(fs.root.as_str())).join("autosave.json"))
+            }
+            (None, Some(pingclair_core::config::TlsStorageConfig::S3(_)))
+            | (None, Some(pingclair_core::config::TlsStorageConfig::Redis(_))) => None,
+            (None, None) => Some(tls_store_dir_with(None).join("autosave.json")),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("`storage_path` and `storage` cannot both be set");
+            }
+        };
         let publisher_for_admin = shared.publisher;
         let policy_for_admin = shared.policy;
 
@@ -50,7 +63,7 @@ pub(super) fn start(
             rt.block_on(async {
                 let options = pingclair_api::AdminServerOptions {
                     shutdown: shutdown_for_admin,
-                    autosave: Some(autosave),
+                    autosave,
                     publisher: Some(publisher_for_admin),
                     policy: policy_for_admin,
                 };

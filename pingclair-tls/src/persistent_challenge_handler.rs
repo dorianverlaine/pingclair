@@ -240,6 +240,209 @@ impl Clone for PersistentChallengeHandler {
     }
 }
 
+// MARK: - Shared Storage Challenge Handler
+
+const CHALLENGE_TOKEN_TTL_SECS: u64 = 24 * 3600;
+const MAX_CACHE_ENTRIES: usize = 1024;
+const REMOTE_POSITIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const REMOTE_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+const LOCAL_DEPLOY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+const MAX_CONCURRENT_LOOKUPS: usize = 16;
+
+#[derive(Clone)]
+struct CachedChallenge {
+    entry: Option<TokenEntry>,
+    expires_at: std::time::Instant,
+}
+
+/// 🌐 HTTP-01 challenge handler backed by a shared [`crate::storage::StorageBackend`].
+///
+/// Each token lives at its own key (`acme/challenges/<sha256>.json`) so peer
+/// nodes deploy and clean up concurrent validations without clobbering one
+/// another, and a node that did not start the order still answers the probe.
+/// Remote lookups validate RFC 8555 token syntax, cache hits briefly (15s)
+/// and misses for 1s, and cap concurrent backend reads to blunt random-token
+/// amplification.
+pub struct StorageChallengeHandler {
+    backend: Arc<dyn crate::storage::StorageBackend>,
+    cache: Arc<RwLock<std::collections::HashMap<String, CachedChallenge>>>,
+    lookup_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl StorageChallengeHandler {
+    pub fn new(backend: Arc<dyn crate::storage::StorageBackend>) -> Self {
+        Self {
+            backend,
+            cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            lookup_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+        }
+    }
+
+    fn is_valid_token(token: &str) -> bool {
+        !token.is_empty()
+            && token.len() <= 256
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn challenge_key(token: &str) -> String {
+        format!(
+            "acme/challenges/{}.json",
+            crate::storage::sha256_hex(token.as_bytes())
+        )
+    }
+
+    fn is_fresh(entry: &TokenEntry) -> bool {
+        let now = PersistentChallengeHandler::current_time();
+        now.saturating_sub(entry.created_at) < CHALLENGE_TOKEN_TTL_SECS
+    }
+
+    fn insert_cache(&self, token: String, entry: Option<TokenEntry>, ttl: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let mut cache = self.cache.write();
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.retain(|_, v| v.expires_at > now);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                // Evict one arbitrary stale/old entry to stay strictly bounded.
+                if let Some(first_key) = cache.keys().next().cloned() {
+                    cache.remove(&first_key);
+                }
+            }
+        }
+        cache.insert(
+            token,
+            CachedChallenge {
+                entry,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn lookup_cache(&self, token: &str) -> Option<Option<String>> {
+        let now = std::time::Instant::now();
+        let cached = self.cache.read().get(token).cloned()?;
+        if now >= cached.expires_at {
+            self.cache.write().remove(token);
+            return None;
+        }
+        match cached.entry {
+            Some(entry) if Self::is_fresh(&entry) => Some(Some(entry.key_authorization)),
+            Some(_) => {
+                self.cache.write().remove(token);
+                Some(None)
+            }
+            None => Some(None),
+        }
+    }
+}
+
+impl Clone for StorageChallengeHandler {
+    fn clone(&self) -> Self {
+        Self {
+            backend: Arc::clone(&self.backend),
+            cache: Arc::clone(&self.cache),
+            lookup_slots: Arc::clone(&self.lookup_slots),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::acme::ChallengeHandler for StorageChallengeHandler {
+    async fn deploy(
+        &self,
+        challenge: &crate::acme::ChallengeResponse,
+    ) -> Result<(), crate::acme::AcmeError> {
+        let key = Self::challenge_key(&challenge.token);
+        let entry = TokenEntry {
+            key_authorization: challenge.key_authorization.clone(),
+            created_at: PersistentChallengeHandler::current_time(),
+        };
+        let payload = serde_json::to_vec(&entry).map_err(|error| {
+            crate::acme::AcmeError::ChallengeFailed(format!(
+                "Failed to serialize HTTP-01 token: {error}"
+            ))
+        })?;
+        self.backend.put(&key, payload).await.map_err(|error| {
+            crate::acme::AcmeError::ChallengeFailed(format!(
+                "Failed to store HTTP-01 token in {}: {error}",
+                self.backend.backend_name()
+            ))
+        })?;
+        self.insert_cache(challenge.token.clone(), Some(entry), LOCAL_DEPLOY_CACHE_TTL);
+        Ok(())
+    }
+
+    async fn cleanup(
+        &self,
+        challenge: &crate::acme::ChallengeResponse,
+    ) -> Result<(), crate::acme::AcmeError> {
+        let key = Self::challenge_key(&challenge.token);
+        self.cache.write().remove(&challenge.token);
+        self.backend.delete(&key).await.map_err(|error| {
+            crate::acme::AcmeError::ChallengeFailed(format!(
+                "Failed to remove HTTP-01 token from {}: {error}",
+                self.backend.backend_name()
+            ))
+        })
+    }
+
+    fn get_token(&self, token: &str) -> Option<String> {
+        if !Self::is_valid_token(token) {
+            return None;
+        }
+        self.lookup_cache(token).flatten()
+    }
+
+    async fn resolve_token(&self, token: &str) -> Option<String> {
+        if !Self::is_valid_token(token) {
+            return None;
+        }
+        if let Some(hit) = self.lookup_cache(token) {
+            return hit;
+        }
+        let Ok(_permit) = self.lookup_slots.try_acquire() else {
+            return None;
+        };
+        let key = Self::challenge_key(token);
+        match self.backend.get(&key).await {
+            Ok(Some(bytes)) => match serde_json::from_slice::<TokenEntry>(&bytes) {
+                Ok(entry) if Self::is_fresh(&entry) => {
+                    let value = entry.key_authorization.clone();
+                    self.insert_cache(token.to_string(), Some(entry), REMOTE_POSITIVE_CACHE_TTL);
+                    Some(value)
+                }
+                Ok(_) => {
+                    let _ = self.backend.delete(&key).await;
+                    self.insert_cache(token.to_string(), None, REMOTE_NEGATIVE_CACHE_TTL);
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        backend = self.backend.backend_name(),
+                        error = %error,
+                        "⚠️ Ignoring corrupt ACME challenge entry in shared storage"
+                    );
+                    self.insert_cache(token.to_string(), None, REMOTE_NEGATIVE_CACHE_TTL);
+                    None
+                }
+            },
+            Ok(None) => {
+                self.insert_cache(token.to_string(), None, REMOTE_NEGATIVE_CACHE_TTL);
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    backend = self.backend.backend_name(),
+                    error = %error,
+                    "⚠️ Failed to fetch ACME challenge token from shared storage"
+                );
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,28 @@
+[package]
+name = "pingclair-s3"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Minimal S3-compatible HTTP client with AWS SigV4 signing for Pingclair"
+
+[dependencies]
+# 🌐 Built strictly on crates already in `Cargo.lock` so adding this crate
+# introduces zero new external dependencies and preserves the single BoringSSL
+# / ring-pinned rustls invariant.
+tokio.workspace = true
+http.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+rustls.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "tokio"] }
+hyper-rustls = { version = "0.27", features = ["http1", "webpki-roots"] }
+http-body-util = "0.1"
+rustls-pemfile = "2"
+ring = "0.17"
+
+[lints]
+workspace = true

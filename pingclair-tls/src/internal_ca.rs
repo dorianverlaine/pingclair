@@ -32,6 +32,7 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -76,6 +77,9 @@ pub enum InternalCaError {
 
     #[error("💾 Internal certificate store error: {0}")]
     Store(#[from] CertStoreError),
+
+    #[error("🗄️ Shared storage error: {0}")]
+    Storage(#[from] crate::storage::StorageError),
 
     #[error("🔐 Internal certificate generation error: {0}")]
     Certificate(#[from] rcgen::Error),
@@ -163,6 +167,9 @@ pub struct InternalCa {
     /// 📜 The leaves this authority has issued, in Caddy's layout.
     certificates: CertStore,
 
+    /// 🗄️ Optional shared storage backend (disables local CA files when set).
+    remote_storage: Option<Arc<dyn crate::storage::StorageBackend>>,
+
     state: Mutex<AuthorityState>,
 }
 
@@ -184,6 +191,26 @@ impl InternalCa {
                 // 🚦 Export only actively requested internal domains so stale
                 // local leaves cannot overwrite a site that moved to public ACME.
                 .with_export_on_init(false),
+            remote_storage: None,
+            state: Mutex::new(AuthorityState::default()),
+        }
+    }
+
+    /// 🗄️ Creates a lazy local authority backed solely by a shared [`StorageBackend`].
+    pub fn with_remote_storage(
+        store_path: impl AsRef<Path>,
+        export_path: Option<PathBuf>,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Self {
+        let store_path = store_path.as_ref();
+        Self {
+            authority_directory: store_path.join(AUTHORITY_DIRECTORY),
+            legacy_directory: store_path.join(LEGACY_AUTHORITY_DIRECTORY),
+            certificates: CertStore::site_directories(store_path.join(CERTIFICATES_DIRECTORY))
+                .with_remote_storage(Arc::clone(&backend), CERTIFICATES_DIRECTORY)
+                .with_export_path(export_path)
+                .with_export_on_init(false),
+            remote_storage: Some(backend),
             state: Mutex::new(AuthorityState::default()),
         }
     }
@@ -253,17 +280,32 @@ impl InternalCa {
         state: &'a mut AuthorityState,
     ) -> Result<&'a LocalAuthority, InternalCaError> {
         if state.authority.is_none() {
-            if self.legacy_directory.is_dir() {
-                tracing::warn!(
-                    "⚠️ {:?} holds a TLS store written before this server moved to Caddy's \
-                     layout. It is not migrated, so a new local authority is being created and \
-                     every client that trusted the old root must be given the new one \
-                     (`pingclair trust`)",
-                    self.legacy_directory
-                );
+            if let Some(backend) = self.remote_storage.clone() {
+                let lock = backend
+                    .lock("internal-ca/local", crate::storage::DEFAULT_LOCK_TTL)
+                    .await?;
+                let init_res = async {
+                    self.certificates.init().await?;
+                    self.load_or_create_authority().await
+                }
+                .await;
+                if let Err(err) = lock.unlock().await {
+                    tracing::warn!(error = %err, "⚠️ Failed to release internal CA lock");
+                }
+                state.authority = Some(init_res?);
+            } else {
+                if self.legacy_directory.is_dir() {
+                    tracing::warn!(
+                        "⚠️ {:?} holds a TLS store written before this server moved to Caddy's \
+                         layout. It is not migrated, so a new local authority is being created and \
+                         every client that trusted the old root must be given the new one \
+                         (`pingclair trust`)",
+                        self.legacy_directory
+                    );
+                }
+                self.certificates.init().await?;
+                state.authority = Some(self.load_or_create_authority().await?);
             }
-            self.certificates.init().await?;
-            state.authority = Some(self.load_or_create_authority().await?);
         }
 
         Ok(state
@@ -380,6 +422,52 @@ impl InternalCa {
         certificate_path: &Path,
         key_path: &Path,
     ) -> Result<Option<AuthorityKeyPair>, InternalCaError> {
+        if let Some(backend) = &self.remote_storage {
+            let cert_key = remote_authority_key(certificate_path);
+            let priv_key = remote_authority_key(key_path);
+            let cert_opt = backend.get(&cert_key).await?;
+            let key_opt = backend.get(&priv_key).await?;
+            let loaded = match (cert_opt, key_opt) {
+                (None, None) => return Ok(None),
+                (Some(cert_bytes), Some(key_bytes)) => (|| {
+                    let cert_pem = String::from_utf8(cert_bytes).map_err(|e| {
+                        InternalCaError::InvalidAuthority(format!(
+                            "{cert_key} is not valid UTF-8: {e}"
+                        ))
+                    })?;
+                    let key_pem = String::from_utf8(key_bytes).map_err(|e| {
+                        InternalCaError::InvalidAuthority(format!(
+                            "{priv_key} is not valid UTF-8: {e}"
+                        ))
+                    })?;
+                    let expires_at = validate_pair(&cert_pem, &key_pem)?;
+                    Ok(AuthorityKeyPair {
+                        cert_pem,
+                        key_pem,
+                        expires_at,
+                    })
+                })(),
+                (Some(_), None) => Err(InternalCaError::InvalidAuthority(format!(
+                    "{cert_key} exists but {priv_key} does not"
+                ))),
+                (None, Some(_)) => Err(InternalCaError::InvalidAuthority(format!(
+                    "{priv_key} exists but {cert_key} does not"
+                ))),
+            };
+            return match loaded {
+                Ok(pair) => Ok(Some(pair)),
+                Err(error) if tier.is_repairable() => {
+                    tracing::warn!(
+                        "⚠️ The internal intermediate CA could not be used ({}); re-signing it from \
+                         the root",
+                        error
+                    );
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
+        }
+
         let (has_certificate, has_key) = (certificate_path.exists(), key_path.exists());
         if !has_certificate && !has_key {
             return Ok(None);
@@ -451,6 +539,18 @@ impl InternalCa {
         key_path: &Path,
         pair: &AuthorityKeyPair,
     ) -> Result<(), InternalCaError> {
+        if let Some(backend) = &self.remote_storage {
+            let cert_key = remote_authority_key(certificate_path);
+            let priv_key = remote_authority_key(key_path);
+            backend
+                .put(&priv_key, pair.key_pem.clone().into_bytes())
+                .await?;
+            backend
+                .put(&cert_key, pair.cert_pem.clone().into_bytes())
+                .await?;
+            return Ok(());
+        }
+
         let files = vec![
             (key_path.to_path_buf(), pair.key_pem.clone().into_bytes()),
             (
@@ -468,6 +568,14 @@ impl InternalCa {
         .map_err(|error| std::io::Error::other(format!("internal CA writer failed: {error}")))??;
         Ok(())
     }
+}
+
+fn remote_authority_key(path: &Path) -> String {
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown");
+    format!("{AUTHORITY_DIRECTORY}/{file}")
 }
 
 /// 🌐 Accepts concrete DNS names, IP literals, and one-level wildcard DNS

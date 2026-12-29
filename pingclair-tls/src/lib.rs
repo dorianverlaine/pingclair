@@ -22,6 +22,7 @@ pub mod persistent_challenge_handler;
 /// 🔐 The owner-only atomic writer, shared with everything that puts a
 /// secret on disk. See the module docs for why there is exactly one.
 pub mod secure_file;
+pub mod storage;
 
 pub use acme::{
     AcmeClient, AcmeError, Certificate, ChainPreference, ChallengeHandler, ChallengeResponse,

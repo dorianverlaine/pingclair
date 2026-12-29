@@ -23,6 +23,7 @@ COPY pingclair-fastcgi/Cargo.toml ./pingclair-fastcgi/
 COPY pingclair-l4/Cargo.toml ./pingclair-l4/
 COPY pingclair-proxy/Cargo.toml ./pingclair-proxy/
 COPY pingclair-runtime/Cargo.toml ./pingclair-runtime/
+COPY pingclair-s3/Cargo.toml ./pingclair-s3/
 COPY pingclair-static/Cargo.toml ./pingclair-static/
 COPY pingclair-tls/Cargo.toml ./pingclair-tls/
 
@@ -36,14 +37,14 @@ RUN mkdir -p pingclair/src pingclair-core/benches pingclair-l4/benches \
     && printf 'fn main() {}\n' > pingclair-core/benches/percent.rs \
     && printf 'fn main() {}\n' > pingclair-l4/benches/address_sources.rs \
     && for crate in pingclair-api pingclair-config pingclair-core pingclair-fastcgi \
-         pingclair-l4 pingclair-proxy pingclair-runtime pingclair-static pingclair-tls; do \
+         pingclair-l4 pingclair-proxy pingclair-runtime pingclair-s3 pingclair-static pingclair-tls; do \
          mkdir -p "${crate}/src" && printf 'pub fn _dep_warm() {}\n' > "${crate}/src/lib.rs"; \
        done \
     && cargo +1.100.1 build --release --locked -p pingclair --bin pingclair \
     && cargo +1.100.1 clean --release --locked \
          -p pingclair -p pingclair-api -p pingclair-config -p pingclair-core \
          -p pingclair-fastcgi -p pingclair-l4 -p pingclair-proxy -p pingclair-runtime \
-         -p pingclair-static -p pingclair-tls \
+         -p pingclair-s3 -p pingclair-static -p pingclair-tls \
     && rm -rf pingclair*/src pingclair-core/benches pingclair-l4/benches
 
 COPY . .

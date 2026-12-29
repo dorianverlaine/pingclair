@@ -724,19 +724,25 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
     PluginDiagnosticEntry {
         name: "storage redis",
         scope: DirectiveScope::SubOption,
-        support: Support::Plugin,
+        support: Support::Implemented,
         module: PluginModule {
             package: "github.com/pberkel/caddy-storage-redis",
-            status: ModuleStatus::Tracked(362),
+            status: ModuleStatus::Native {
+                directive: "storage redis",
+                reason: "Pingclair implements Redis shared TLS storage natively via `storage redis`.",
+            },
         },
     },
     PluginDiagnosticEntry {
         name: "storage s3",
         scope: DirectiveScope::SubOption,
-        support: Support::Plugin,
+        support: Support::Implemented,
         module: PluginModule {
             package: "github.com/ss098/certmagic-s3",
-            status: ModuleStatus::Tracked(362),
+            status: ModuleStatus::Native {
+                directive: "storage s3",
+                reason: "Pingclair implements S3-compatible shared TLS storage natively via `storage s3`.",
+            },
         },
     },
     PluginDiagnosticEntry {
