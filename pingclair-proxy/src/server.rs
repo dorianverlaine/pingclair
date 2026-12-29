@@ -8243,7 +8243,7 @@ impl ProxyHttp for PingclairProxy {
         {
             // Lookup token in challenge handler
             let handler = manager.challenge_handler();
-            if let Some(key_auth) = handler.get_token(token) {
+            if let Some(key_auth) = handler.resolve_token(token).await {
                 tracing::info!("🔐 Serving ACME challenge for token: {}", token);
 
                 let mut header = pingora_http::ResponseHeader::build(200, Some(2))?;

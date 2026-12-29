@@ -440,6 +440,7 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     config.global.client_ip_headers = global.client_ip_headers.clone();
     config.global.expected_underscore_headers = global.expected_underscore_headers.clone();
     config.global.storage_path = global.storage_path.clone();
+    config.global.storage = global.storage.clone();
     config.global.cert_export_dir = global.cert_export_dir.clone();
 
     // 🚰 Left as `None` when unset, which is not "unconfigured" but the actual
@@ -1561,6 +1562,244 @@ fn validate_preferred_chains_value(
     }
 }
 
+/// 🗄️ Validates global TLS storage settings for both Pingclairfile and Admin
+/// JSON `/load` configurations.
+fn validate_global_storage(config: &PingclairConfig) -> CompileResult<()> {
+    if config.global.storage_path.is_some() && config.global.storage.is_some() {
+        return Err(CompileError::InvalidServer {
+            message: "`storage_path` and `storage` cannot both be set".to_string(),
+        });
+    }
+    let Some(storage) = &config.global.storage else {
+        return Ok(());
+    };
+    match storage {
+        pingclair_core::config::TlsStorageConfig::FileSystem(fs) => {
+            if fs.root.trim().is_empty() || fs.root.contains('\0') {
+                return Err(CompileError::InvalidServer {
+                    message:
+                        "`storage file_system` root must be a non-empty path without NUL bytes"
+                            .to_string(),
+                });
+            }
+        }
+        pingclair_core::config::TlsStorageConfig::S3(s3) => {
+            let bucket = s3.bucket.trim();
+            if bucket.is_empty() || bucket.contains('/') || bucket.contains('\\') {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` bucket must be a non-empty name without slashes"
+                        .to_string(),
+                });
+            }
+            if let Some(region) = s3.region.as_deref()
+                && region.trim().is_empty()
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` region must not be empty".to_string(),
+                });
+            }
+            if let Some(prefix) = s3.prefix.as_deref()
+                && !is_valid_storage_prefix(prefix)
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` prefix is invalid (no NUL, backslash, empty/`.`/`..` segments, or `locks/`)"
+                        .to_string(),
+                });
+            }
+            if let Some(ca_root) = s3.ca_root.as_deref()
+                && (ca_root.trim().is_empty() || ca_root.contains('\0'))
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` ca_root must be a non-empty path without NUL bytes"
+                        .to_string(),
+                });
+            }
+            if let Some(timeout_secs) = s3.timeout_secs
+                && timeout_secs == 0
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` timeout must be greater than zero".to_string(),
+                });
+            }
+            if let Some(endpoint) = s3.endpoint.as_deref() {
+                let trimmed = endpoint.trim();
+                if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+                    return Err(CompileError::InvalidServer {
+                        message: "`storage s3` endpoint must be a non-empty URL without query or fragment".to_string(),
+                    });
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("https://") && s3.insecure {
+                    return Err(CompileError::InvalidServer {
+                        message: "`storage s3` `insecure` cannot be combined with an `https://` endpoint; use `ca_root` for private CAs".to_string(),
+                    });
+                }
+                if lower.starts_with("http://") {
+                    let rest = &trimmed[7..];
+                    let authority = rest.split('/').next().unwrap_or("");
+                    if authority.contains('@') {
+                        return Err(CompileError::InvalidServer {
+                            message: "`storage s3` endpoint must not embed credentials".to_string(),
+                        });
+                    }
+                    let host = if let Some(after) = authority.strip_prefix('[') {
+                        after.split(']').next().unwrap_or("")
+                    } else {
+                        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+                    };
+                    let loopback = host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback());
+                    if !loopback && !s3.insecure {
+                        return Err(CompileError::InvalidServer {
+                            message: "`storage s3` non-loopback `http://` endpoint requires `insecure true`".to_string(),
+                        });
+                    }
+                } else if lower.starts_with("https://") {
+                    let rest = &trimmed[8..];
+                    let authority = rest.split('/').next().unwrap_or("");
+                    if authority.contains('@') {
+                        return Err(CompileError::InvalidServer {
+                            message: "`storage s3` endpoint must not embed credentials".to_string(),
+                        });
+                    }
+                } else if lower.contains("://") {
+                    return Err(CompileError::InvalidServer {
+                        message: "`storage s3` endpoint scheme must be `http://` or `https://`"
+                            .to_string(),
+                    });
+                } else if s3.insecure {
+                    return Err(CompileError::InvalidServer {
+                        message: "`storage s3` `insecure` cannot be used with a schemeless endpoint (which defaults to `https://`)".to_string(),
+                    });
+                }
+            } else if s3.insecure {
+                return Err(CompileError::InvalidServer {
+                    message:
+                        "`storage s3` `insecure` only applies to plaintext `http://` endpoints"
+                            .to_string(),
+                });
+            }
+            let has_access = s3
+                .access_key
+                .as_ref()
+                .is_some_and(|s| !s.expose().trim().is_empty());
+            let has_secret = s3
+                .secret_key
+                .as_ref()
+                .is_some_and(|s| !s.expose().trim().is_empty());
+            if has_access != has_secret {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage s3` requires both `access_key` and `secret_key` when either is set".to_string(),
+                });
+            }
+        }
+        pingclair_core::config::TlsStorageConfig::Redis(redis) => {
+            if redis.address.is_some() && (redis.host.is_some() || redis.port.is_some()) {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` cannot set both `address` and `host`/`port`"
+                        .to_string(),
+                });
+            }
+            let addr = if let Some(raw) = redis.address.as_deref() {
+                raw.trim().to_string()
+            } else {
+                let host = redis.host.as_deref().unwrap_or("127.0.0.1").trim();
+                let port = redis.port.unwrap_or(6379);
+                if port == 0 {
+                    return Err(CompileError::InvalidServer {
+                        message: "`storage redis` port must not be 0".to_string(),
+                    });
+                }
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            };
+            if addr.is_empty() || addr.contains('\0') || addr.contains(' ') {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` address must be a valid `host:port`".to_string(),
+                });
+            }
+            let has_port = if let Some(after) = addr.strip_prefix('[') {
+                after
+                    .split_once("]:")
+                    .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0))
+            } else {
+                addr.rsplit_once(':').is_some_and(|(h, p)| {
+                    !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok_and(|n| n > 0)
+                })
+            };
+            if !has_port {
+                return Err(CompileError::InvalidServer {
+                    message: format!("`storage redis` address `{addr}` must be `host:port`"),
+                });
+            }
+            if let Some(prefix) = redis.prefix.as_deref()
+                && !is_valid_storage_prefix(prefix)
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` prefix is invalid (no NUL, backslash, empty/`.`/`..` segments, or `locks/`)"
+                        .to_string(),
+                });
+            }
+            if redis.username.as_deref().is_some_and(|u| !u.is_empty())
+                && redis
+                    .password
+                    .as_ref()
+                    .is_none_or(|p| p.expose().is_empty())
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` `username` requires a non-empty `password`"
+                        .to_string(),
+                });
+            }
+            if redis.tls_ca_root.is_some() && !redis.tls_enabled {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` `tls_ca_root` requires `tls_enabled true`"
+                        .to_string(),
+                });
+            }
+            if let Some(ca_root) = redis.tls_ca_root.as_deref()
+                && (ca_root.trim().is_empty() || ca_root.contains('\0'))
+            {
+                return Err(CompileError::InvalidServer {
+                    message:
+                        "`storage redis` tls_ca_root must be a non-empty path without NUL bytes"
+                            .to_string(),
+                });
+            }
+            if let Some(timeout_secs) = redis.timeout_secs
+                && timeout_secs == 0
+            {
+                return Err(CompileError::InvalidServer {
+                    message: "`storage redis` timeout must be greater than zero".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_storage_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed == "locks"
+        || trimmed.starts_with("locks/")
+    {
+        return false;
+    }
+    trimmed
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 /// 📤 Validates the global `cert_export_dir` option for both Pingclairfile and
 /// Admin JSON `/load` configurations. When `storage_path` is unset, overlap
 /// with `$PINGCLAIR_TLS_STORE` or the platform default store is checked at
@@ -1575,7 +1814,22 @@ fn validate_cert_export_dir(config: &PingclairConfig) -> CompileResult<()> {
                 .to_string(),
         });
     }
-    let Some(raw_store) = config.global.storage_path.as_deref() else {
+    let raw_store = match (
+        config.global.storage_path.as_deref(),
+        config.global.storage.as_ref(),
+    ) {
+        (Some(path), None) => Some(path),
+        (None, Some(pingclair_core::config::TlsStorageConfig::FileSystem(fs))) => {
+            Some(fs.root.as_str())
+        }
+        (None, Some(_)) | (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(CompileError::InvalidServer {
+                message: "`storage_path` and `storage` cannot both be set".to_string(),
+            });
+        }
+    };
+    let Some(raw_store) = raw_store else {
         return Ok(());
     };
     if raw_store.trim().is_empty() || raw_store.contains('\0') {
@@ -1647,6 +1901,7 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
     crate::domains::validate(config)?;
     crate::layer4::validate(config)?;
     crate::underscore_headers::validate(config)?;
+    validate_global_storage(config)?;
     validate_cert_export_dir(config)?;
     validate_global_filesystems(&config.global.filesystems)?;
     let global_geoip2_paths = if let Some(geoip2) = &config.global.geoip2 {

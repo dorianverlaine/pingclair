@@ -121,15 +121,15 @@ struct OrderRecord {
 
 /// 🧪 In-process HTTPS RFC 8555 ACME server with HTTP-01 verification, CSR
 /// signing, per-directory account counting, and an alternate certificate chain.
-struct TestAcmeServer {
-    address: SocketAddr,
-    root_pem: String,
-    challenge_http_port: Arc<AtomicU16>,
-    new_account_calls: Arc<AtomicUsize>,
-    new_order_calls: Arc<AtomicUsize>,
-    alt_chain_downloads: Arc<AtomicUsize>,
-    verified_challenges: Arc<AtomicUsize>,
-    issue_near_expiry: Arc<AtomicBool>,
+pub(super) struct TestAcmeServer {
+    pub(super) address: SocketAddr,
+    pub(super) root_pem: String,
+    pub(super) challenge_http_port: Arc<AtomicU16>,
+    pub(super) new_account_calls: Arc<AtomicUsize>,
+    pub(super) new_order_calls: Arc<AtomicUsize>,
+    pub(super) alt_chain_downloads: Arc<AtomicUsize>,
+    pub(super) verified_challenges: Arc<AtomicUsize>,
+    pub(super) issue_near_expiry: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -140,11 +140,11 @@ impl Drop for TestAcmeServer {
 }
 
 impl TestAcmeServer {
-    fn directory_url(&self) -> String {
+    pub(super) fn directory_url(&self) -> String {
         format!("https://{}/directory", self.address)
     }
 
-    async fn spawn(label: &str, default_root_cn: &str, alt_root_cn: &str) -> Self {
+    pub(super) async fn spawn(label: &str, default_root_cn: &str, alt_root_cn: &str) -> Self {
         let (tls_root_params, tls_root_key, tls_root_cert) = make_root_ca(alt_root_cn);
         let (default_root_params, default_root_key, default_root_cert) =
             make_root_ca(default_root_cn);
@@ -646,7 +646,7 @@ fn presented_chain_issuer_cns(addr: SocketAddr, sni: &str) -> Result<Vec<String>
 
 /// 🚀 Starts a test server, respawning on port-bind races and updating every
 /// mock ACME server's HTTP-01 target port until the HTTP listener accepts.
-async fn start_server_with_acme(config: &str, acmes: &[&TestAcmeServer]) -> TestServer {
+pub(super) async fn start_server_with_acme(config: &str, acmes: &[&TestAcmeServer]) -> TestServer {
     let mut server = TestServer::new_pingclairfile(config);
     let publish_http_port = |http_port: u16| {
         for acme in acmes {
@@ -685,7 +685,11 @@ async fn start_server_with_acme(config: &str, acmes: &[&TestAcmeServer]) -> Test
     }
 }
 
-async fn wait_for_chain(server: &mut TestServer, sni: &str, timeout: Duration) -> Vec<String> {
+pub(super) async fn wait_for_chain(
+    server: &mut TestServer,
+    sni: &str,
+    timeout: Duration,
+) -> Vec<String> {
     let addr = server.server_addresses[0][0];
     let deadline = tokio::time::Instant::now() + timeout;
     loop {

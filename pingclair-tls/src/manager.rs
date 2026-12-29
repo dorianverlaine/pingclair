@@ -129,6 +129,55 @@ impl TlsManager {
         })
     }
 
+    /// 🗄️ Creates a TLS manager backed by a shared [`crate::storage::StorageBackend`].
+    ///
+    /// Local backends delegate straight to [`Self::new`]. Remote backends
+    /// (S3, Redis) are probed immediately so an unreachable or unauthorized
+    /// store fails startup instead of falling back to local disk.
+    pub async fn new_with_storage(
+        config: Option<AutoHttpsConfig>,
+        store_path: &std::path::Path,
+        backend: Arc<dyn crate::storage::StorageBackend>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if !backend.is_remote() {
+            return Self::new(config, store_path).await;
+        }
+
+        backend.probe().await?;
+        let challenge_handler = Arc::new(
+            crate::persistent_challenge_handler::StorageChallengeHandler::new(Arc::clone(&backend)),
+        );
+        let export_path = config.as_ref().and_then(|c| c.export_path.clone());
+        let auto_https = if let Some(config) = config {
+            let store = Arc::new(
+                CertStore::from_auto_https(&config, store_path)
+                    .with_remote_storage(Arc::clone(&backend), "certificates"),
+            );
+            store.init().await?;
+            Some(Arc::new(AutoHttps::try_new(config, store)?))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            auto_https,
+            challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
+            manual_pem_certs: RwLock::new(HashMap::new()),
+            internal_ca: Arc::new(InternalCa::with_remote_storage(
+                store_path,
+                export_path,
+                backend,
+            )),
+            internal_domains: RwLock::new(HashSet::new()),
+            public_issuance_domains: RwLock::new(HashSet::new()),
+            cached_certs: RwLock::new(HashMap::new()),
+            cache_ttl: Duration::from_secs(3600),
+            challenge_policy: ArcSwap::from_pointee(ChallengePolicy::uniform(
+                ChallengeSolver::http01(challenge_handler as Arc<dyn ChallengeHandler>),
+            )),
+        })
+    }
+
     /// 🧪 Creates a TLS manager with an in-memory challenge handler.
     pub fn new_with_memory_challenges(
         config: Option<AutoHttpsConfig>,

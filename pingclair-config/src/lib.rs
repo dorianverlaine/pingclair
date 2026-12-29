@@ -351,6 +351,7 @@ fn merge_globals(
     let pingclair_core::config::GlobalConfig {
         email,
         storage_path,
+        storage,
         cert_export_dir,
         pki,
         skip_install_trust,
@@ -393,8 +394,12 @@ fn merge_globals(
         into.email = email;
     }
     if storage_path.is_some() {
-        claims.claim("storage_path", path)?;
+        claims.claim("storage", path)?;
         into.storage_path = storage_path;
+    }
+    if storage.is_some() {
+        claims.claim("storage", path)?;
+        into.storage = storage;
     }
     if cert_export_dir.is_some() {
         claims.claim("cert_export_dir", path)?;

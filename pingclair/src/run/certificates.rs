@@ -317,11 +317,25 @@ pub(super) fn prepare(
     }
 
     // 🔐 Initialize every certificate source below one configurable persistent store.
-    // 🗄️ The global `storage file_system <path>` option, when the config has
-    // one, decides where every certificate source below lives. It is resolved
-    // once here rather than at each reader, so the whole process agrees about
-    // which store it is using.
-    let tls_store_path_str = tls_store_dir_with(config.global.storage_path.as_deref())
+    // 🗄️ Resolve either a local filesystem store or a shared remote backend
+    // (S3 / Redis). Remote backends never create or probe the local store path
+    // and never fall back to local disk.
+    let local_store_override = match (
+        config.global.storage_path.as_deref(),
+        config.global.storage.as_ref(),
+    ) {
+        (Some(path), None) => Some(path),
+        (None, Some(pingclair_core::config::TlsStorageConfig::FileSystem(fs))) => {
+            Some(fs.root.as_str())
+        }
+        (None, Some(pingclair_core::config::TlsStorageConfig::S3(_)))
+        | (None, Some(pingclair_core::config::TlsStorageConfig::Redis(_)))
+        | (None, None) => None,
+        (Some(_), Some(_)) => {
+            anyhow::bail!("`storage_path` and `storage` cannot both be set");
+        }
+    };
+    let tls_store_path_str = tls_store_dir_with(local_store_override)
         .to_string_lossy()
         .to_string();
     let tls_store_path = std::path::Path::new(&tls_store_path_str);
@@ -351,28 +365,94 @@ pub(super) fn prepare(
     // opening the TLS store or starting listeners that would drop handshakes.
     validate_tls_certificate_sources(config)?;
 
+    let remote_storage: Option<std::sync::Arc<dyn pingclair_tls::storage::StorageBackend>> =
+        match config.global.storage.as_ref() {
+            Some(pingclair_core::config::TlsStorageConfig::S3(s3)) => {
+                let opts = pingclair_tls::storage::S3BackendOptions {
+                    bucket: s3.bucket.clone(),
+                    region: s3.region.clone(),
+                    endpoint: s3.endpoint.clone(),
+                    prefix: s3.prefix.clone(),
+                    access_key: s3
+                        .access_key
+                        .as_ref()
+                        .map(|s| pingclair_tls::storage::MaskedSecret::new(s.expose())),
+                    secret_key: s3
+                        .secret_key
+                        .as_ref()
+                        .map(|s| pingclair_tls::storage::MaskedSecret::new(s.expose())),
+                    session_token: s3
+                        .session_token
+                        .as_ref()
+                        .map(|s| pingclair_tls::storage::MaskedSecret::new(s.expose())),
+                    use_path_style: s3.use_path_style,
+                    insecure: s3.insecure,
+                    ca_root: s3.ca_root.clone(),
+                    timeout_secs: s3.timeout_secs,
+                };
+                let backend =
+                    pingclair_tls::storage::S3Storage::from_options(&opts).map_err(|error| {
+                        anyhow::anyhow!("🗄️ Failed to configure S3 storage: {error}")
+                    })?;
+                tracing::info!(
+                    bucket = %s3.bucket,
+                    "🗄️ TLS store: shared S3 backend (local fallback disabled)"
+                );
+                Some(std::sync::Arc::new(backend))
+            }
+            Some(pingclair_core::config::TlsStorageConfig::Redis(redis)) => {
+                let opts = pingclair_tls::storage::RedisBackendOptions {
+                    address: redis.address.clone(),
+                    host: redis.host.clone(),
+                    port: redis.port,
+                    username: redis.username.clone(),
+                    password: redis
+                        .password
+                        .as_ref()
+                        .map(|s| pingclair_tls::storage::MaskedSecret::new(s.expose())),
+                    db: redis.db,
+                    prefix: redis.prefix.clone(),
+                    tls_enabled: redis.tls_enabled,
+                    tls_ca_root: redis.tls_ca_root.clone(),
+                    timeout_secs: redis.timeout_secs,
+                };
+                let backend =
+                    pingclair_tls::storage::RedisStorage::from_options(&opts).map_err(|error| {
+                        anyhow::anyhow!("🗄️ Failed to configure Redis storage: {error}")
+                    })?;
+                tracing::info!(
+                    db = redis.db,
+                    "🗄️ TLS store: shared Redis backend (local fallback disabled)"
+                );
+                Some(std::sync::Arc::new(backend))
+            }
+            Some(pingclair_core::config::TlsStorageConfig::FileSystem(_)) | None => None,
+        };
+
     // 🗄️ Said out loud because it is the one setting whose effect is invisible
     // from the outside: two deployments that name the same store share a trust
     // root, and two that do not mint their own with no visible difference
     // until a client refuses one of them.
-    tracing::info!("🗄️ TLS store: {tls_store_path_str}");
-    if !tls_store_path.exists() {
-        std::fs::create_dir_all(tls_store_path).map_err(|error| {
+    if remote_storage.is_none() {
+        tracing::info!("🗄️ TLS store: {tls_store_path_str}");
+        if !tls_store_path.exists() {
+            std::fs::create_dir_all(tls_store_path).map_err(|error| {
+                anyhow::anyhow!(
+                    "🔐 TLS store {tls_store_path_str} cannot be created: {error} \
+                     (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
+                )
+            })?;
+        }
+        // 💾 Probe writeability before any ACME or internal-CA work: a store that
+        // cannot persist certificates must fail startup with a clear message, not
+        // a confusing mid-flight error later.
+        probe_dir_writable(tls_store_path).map_err(|error| {
             anyhow::anyhow!(
-                "🔐 TLS store {tls_store_path_str} cannot be created: {error} \
+                "🔐 TLS store {tls_store_path_str} is not writable: {error} \
                  (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
             )
         })?;
     }
-    // 💾 Probe writeability before any ACME or internal-CA work: a store that
-    // cannot persist certificates must fail startup with a clear message, not
-    // a confusing mid-flight error later.
-    probe_dir_writable(tls_store_path).map_err(|error| {
-        anyhow::anyhow!(
-            "🔐 TLS store {tls_store_path_str} is not writable: {error} \
-             (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
-        )
-    })?;
 
     let mut auto_https_config = pingclair_tls::auto_https::AutoHttpsConfig::default();
     if let Some(raw_export_dir) = &config.global.cert_export_dir {
@@ -384,25 +464,27 @@ pub(super) fn prepare(
         {
             anyhow::bail!("📤 `cert_export_dir` {raw_export_dir} must not be a symlink");
         }
-        // 🛡️ Check overlap using the deepest existing ancestor BEFORE calling
-        // `create_dir_all`, so a symlinked ancestor cannot create a directory
-        // inside the TLS store prior to rejecting startup.
-        let canonical_store = std::fs::canonicalize(tls_store_path).map_err(|error| {
-            anyhow::anyhow!("🔐 TLS store {tls_store_path_str} cannot be resolved: {error}")
-        })?;
-        let resolved_export = resolve_with_missing_tail(&trimmed_export).map_err(|error| {
-            anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} cannot be resolved: {error}")
-        })?;
-        let overlaps_store = resolved_export == canonical_store
-            || canonical_store.starts_with(&resolved_export)
-            || ["certificates", "pki", "acme"]
-                .into_iter()
-                .any(|subdir| resolved_export.starts_with(canonical_store.join(subdir)));
-        if overlaps_store {
-            anyhow::bail!(
-                "📤 `cert_export_dir` {raw_export_dir} must be separate from the TLS store \
-                 {tls_store_path_str} and its internal `certificates`, `pki`, and `acme` directories"
-            );
+        if remote_storage.is_none() {
+            // 🛡️ Check overlap using the deepest existing ancestor BEFORE calling
+            // `create_dir_all`, so a symlinked ancestor cannot create a directory
+            // inside the TLS store prior to rejecting startup.
+            let canonical_store = std::fs::canonicalize(tls_store_path).map_err(|error| {
+                anyhow::anyhow!("🔐 TLS store {tls_store_path_str} cannot be resolved: {error}")
+            })?;
+            let resolved_export = resolve_with_missing_tail(&trimmed_export).map_err(|error| {
+                anyhow::anyhow!("📤 `cert_export_dir` {raw_export_dir} cannot be resolved: {error}")
+            })?;
+            let overlaps_store = resolved_export == canonical_store
+                || canonical_store.starts_with(&resolved_export)
+                || ["certificates", "pki", "acme"]
+                    .into_iter()
+                    .any(|subdir| resolved_export.starts_with(canonical_store.join(subdir)));
+            if overlaps_store {
+                anyhow::bail!(
+                    "📤 `cert_export_dir` {raw_export_dir} must be separate from the TLS store \
+                     {tls_store_path_str} and its internal `certificates`, `pki`, and `acme` directories"
+                );
+            }
         }
         if !export_path.exists() {
             std::fs::create_dir_all(export_path).map_err(|error| {
@@ -464,14 +546,21 @@ pub(super) fn prepare(
     // 🧰 Reuse one temporary runtime for manager initialization and eager local issuance.
     let tls_runtime = tokio::runtime::Runtime::new()
         .expect("Failed to create runtime for TLS manager initialization");
-    let tls_manager = std::sync::Arc::new(
-        tls_runtime
+    let tls_manager = std::sync::Arc::new(match remote_storage {
+        Some(backend) => tls_runtime
+            .block_on(pingclair_tls::manager::TlsManager::new_with_storage(
+                Some(auto_https_config),
+                tls_store_path,
+                backend,
+            ))
+            .map_err(|error| anyhow::anyhow!("failed to initialize TLS manager: {error}"))?,
+        None => tls_runtime
             .block_on(pingclair_tls::manager::TlsManager::new(
                 Some(auto_https_config),
                 tls_store_path,
             ))
             .map_err(|error| anyhow::anyhow!("failed to initialize TLS manager: {error}"))?,
-    );
+    });
 
     // 🌐 Publish the names a public CA may be asked about, before anything can
     // accept a handshake.

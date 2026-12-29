@@ -181,6 +181,15 @@ pub struct GlobalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_path: Option<String>,
 
+    /// 🗄️ Structured global TLS storage backend (`storage file_system { root ... }`,
+    /// `storage s3 ...`, or `storage redis ...`).
+    ///
+    /// `storage_path` stays intact for `storage file_system <path>` JSON
+    /// snapshots; setting both `storage_path` and `storage` is refused during
+    /// compilation and validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<TlsStorageConfig>,
+
     /// 📤 Directory where durable certificates are also published as plain PEM
     /// pairs (`<dir>/<domain>/{fullchain,privkey}.pem`), named by the global
     /// `cert_export_dir <path>` option. Off by default because turning it on
@@ -628,6 +637,7 @@ impl Default for GlobalConfig {
         Self {
             email: None,
             storage_path: None,
+            storage: None,
             cert_export_dir: None,
             metrics_options: MetricsOptions::default(),
             pki: Vec::new(),
@@ -664,6 +674,77 @@ impl Default for GlobalConfig {
             filesystems: BTreeMap::new(),
         }
     }
+}
+
+/// 🗄️ Shared or local TLS storage backend configured via global `storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "module", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TlsStorageConfig {
+    FileSystem(FileSystemStorageConfig),
+    S3(S3StorageConfig),
+    Redis(RedisStorageConfig),
+}
+
+/// 📂 Local directory TLS storage configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSystemStorageConfig {
+    pub root: String,
+}
+
+/// ☁️ S3-compatible shared TLS storage configuration (`certmagic-s3` subset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3StorageConfig {
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key: Option<crate::config::SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<crate::config::SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<crate::config::SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_path_style: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// 🧠 Redis shared TLS storage configuration (`caddy-storage-redis` subset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisStorageConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<crate::config::SecretString>,
+    #[serde(default)]
+    pub db: u32,
+    // Named `prefix` on the wire so redaction's `key` substring match does not
+    // mask a non-secret Redis key prefix in Admin `/config` reads.
+    #[serde(default, alias = "key_prefix", skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Auto-HTTPS modes

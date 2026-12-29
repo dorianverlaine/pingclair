@@ -2771,17 +2771,71 @@ mod fail_closed_tests {
             Some("/srv/pingclair-store")
         );
 
-        // 🚫 A backend this build does not have is refused by name rather than
-        // accepted, because accepting it would leave the store exactly where it
-        // is while reading as if it had moved.
+        // 🗄️ Block form for `file_system`, plus native `s3` and `redis` blocks.
+        let fs_block = crate::compile(
+            "{\n    storage file_system {\n        root /srv/block-store\n    }\n}\n\
+             example.com {\n    respond \"ok\"\n}",
+        )
+        .expect("`storage file_system { root ... }` must load");
+        assert!(matches!(
+            fs_block.global.storage,
+            Some(pingclair_core::config::TlsStorageConfig::FileSystem(ref fs))
+                if fs.root == "/srv/block-store"
+        ));
+
+        let s3 = crate::compile(
+            "{\n    storage s3 acme-bucket {\n        region us-west-2\n        endpoint http://127.0.0.1:9000\n        prefix pingclair\n        access_key ak\n        secret_key sk\n        use_path_style true\n        timeout 15s\n    }\n}\n\
+             example.com {\n    respond \"ok\"\n}",
+        )
+        .expect("`storage s3` must load");
+        assert!(matches!(
+            s3.global.storage,
+            Some(pingclair_core::config::TlsStorageConfig::S3(ref cfg))
+                if cfg.bucket == "acme-bucket"
+                    && cfg.region.as_deref() == Some("us-west-2")
+                    && cfg.prefix.as_deref() == Some("pingclair")
+                    && cfg.use_path_style == Some(true)
+                    && cfg.timeout_secs == Some(15)
+        ));
+
+        let redis = crate::compile(
+            "{\n    storage redis 127.0.0.1:6379 {\n        db 2\n        key_prefix tls\n        password secret\n        timeout 10s\n    }\n}\n\
+             example.com {\n    respond \"ok\"\n}",
+        )
+        .expect("`storage redis` must load");
+        assert!(matches!(
+            redis.global.storage,
+            Some(pingclair_core::config::TlsStorageConfig::Redis(ref cfg))
+                if cfg.address.as_deref() == Some("127.0.0.1:6379")
+                    && cfg.db == 2
+                    && cfg.prefix.as_deref() == Some("tls")
+                    && cfg.timeout_secs == Some(10)
+        ));
+
+        // 🚫 An unimplemented backend is refused by name, listing the built-in ones.
         let message =
-            crate::compile("{\n    storage s3 bucket=x\n}\nexample.com {\n    respond \"ok\"\n}")
+            crate::compile("{\n    storage consul\n}\nexample.com {\n    respond \"ok\"\n}")
                 .expect_err("an unimplemented backend must be refused")
                 .to_string();
         assert!(
-            message.contains("s3") && message.contains("file_system"),
-            "the refusal must name the module and the one that works: {message}"
+            message.contains("consul")
+                && message.contains("file_system")
+                && message.contains("s3")
+                && message.contains("redis"),
+            "the refusal must name the module and the supported backends: {message}"
         );
+
+        // 🚫 Redis clustering / unsupported knobs fail closed.
+        for bad in [
+            "{\n    storage redis {\n        cluster true\n    }\n}\nexample.com { respond \"ok\" }",
+            "{\n    storage redis {\n        encryption_key abc\n    }\n}\nexample.com { respond \"ok\" }",
+            "{\n    storage redis {\n        tls_insecure true\n    }\n}\nexample.com { respond \"ok\" }",
+            "{\n    storage redis {\n        address 127.0.0.1:6379\n        host 127.0.0.1\n    }\n}\nexample.com { respond \"ok\" }",
+            "{\n    storage s3 b {\n        endpoint https://s3.example.test\n        insecure true\n    }\n}\nexample.com { respond \"ok\" }",
+            "{\n    storage s3 b {\n        endpoint http://minio.internal:9000\n    }\n}\nexample.com { respond \"ok\" }",
+        ] {
+            assert!(crate::compile(bad).is_err(), "expected refusal for:\n{bad}");
+        }
     }
 
     /// 📤 `cert_export_dir <path>` sets the export directory, refuses malformed

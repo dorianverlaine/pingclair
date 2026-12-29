@@ -326,8 +326,9 @@ impl AutoHttps {
     ///   - store: The backing `CertStore` for persistence.
     pub fn new(config: AutoHttpsConfig, store: Arc<CertStore>) -> Self {
         tracing::info!("🔐 Initializing AutoHTTPS Manager");
-        let issuer = Self::build_issuer_policy(&config, store.path(), false)
-            .expect("fallback fail-closed issuer construction never errors");
+        let issuer =
+            Self::build_issuer_policy(&config, store.path(), store.remote_storage(), false)
+                .expect("fallback fail-closed issuer construction never errors");
         Self::with_issuer(config, store, issuer)
     }
 
@@ -335,7 +336,8 @@ impl AutoHttps {
     /// `acme_ca_root` or per-site `ca_root` PEM bundle cannot be loaded.
     pub fn try_new(config: AutoHttpsConfig, store: Arc<CertStore>) -> Result<Self, AutoHttpsError> {
         tracing::info!("🔐 Initializing AutoHTTPS Manager");
-        let issuer = Self::build_issuer_policy(&config, store.path(), true)?;
+        let issuer =
+            Self::build_issuer_policy(&config, store.path(), store.remote_storage(), true)?;
         Ok(Self::with_issuer(config, store, issuer))
     }
 
@@ -344,6 +346,7 @@ impl AutoHttps {
     fn build_issuer_policy(
         config: &AutoHttpsConfig,
         store_root: &std::path::Path,
+        remote_storage: Option<&Arc<dyn crate::storage::StorageBackend>>,
         fail_on_bad_roots: bool,
     ) -> Result<Arc<dyn CertificateIssuer>, AutoHttpsError> {
         let account_locks: crate::acme::AccountLockTable =
@@ -390,8 +393,12 @@ impl AutoHttps {
              roots: Option<Arc<rustls::RootCertStore>>,
              preferred: Option<&crate::acme::ChainPreference>| {
                 let mut client = AcmeClient::with_directory_url(directory_url)
-                    .with_account_store(store_root.to_path_buf())
                     .with_account_locks(Arc::clone(&account_locks));
+                if let Some(backend) = remote_storage {
+                    client = client.with_storage_backend(Arc::clone(backend));
+                } else {
+                    client = client.with_account_store(store_root.to_path_buf());
+                }
                 if let Some(email) = email {
                     client = client.with_email(email);
                 }
@@ -569,6 +576,40 @@ impl AutoHttps {
         // 5. Perform ACME Operation. The slot and the permit both release when
         // this function returns, including on the early `?` below and
         // including when the awaiting handshake is dropped.
+        if let Some(backend) = self.store.remote_storage().cloned() {
+            let lock_name = format!("cert/{domain}");
+            let lock = backend
+                .lock(&lock_name, crate::storage::DEFAULT_LOCK_TTL)
+                .await
+                .map_err(|e| {
+                    AutoHttpsError::Config(format!(
+                        "failed to acquire shared issuance lock for {domain}: {e}"
+                    ))
+                })?;
+            let result = async {
+                if let Some(existing) = self.store.try_refresh_remote(domain).await?
+                    && !existing.needs_renewal(self.store.renewal_window_ratio_for(domain))
+                {
+                    tracing::info!(
+                        "🎉 Reused valid certificate written to shared storage for {domain}"
+                    );
+                    return Ok(existing);
+                }
+                let cert = self
+                    .issuer
+                    .obtain_certificate(&[domain.to_string()], solver)
+                    .await?;
+                self.store.store(&cert).await?;
+                tracing::info!("🎉 Certificate issuance complete for {}", domain);
+                Ok(cert)
+            }
+            .await;
+            if let Err(err) = lock.unlock().await {
+                tracing::warn!(lock = %lock_name, error = %err, "⚠️ Failed to release shared cert lock");
+            }
+            return result;
+        }
+
         let cert = self
             .issuer
             .obtain_certificate(&[domain.to_string()], solver)

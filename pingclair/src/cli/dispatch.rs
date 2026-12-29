@@ -237,12 +237,14 @@ const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
 /// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
 /// to third-party Caddy modules in the adapter's diagnostic table.
-const NATIVE_PLUGIN_CAPABILITIES: [&str; 5] = [
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 7] = [
     "pingclair.geoip2",
     "pingclair.layer4",
     "pingclair.ip_sources.cloudflare",
     "pingclair.logging.encoders.transform",
     "pingclair.matchers.maxmind_geolocation",
+    "pingclair.storage.redis",
+    "pingclair.storage.s3",
 ];
 
 /// 🛠️ Native Pingclair capabilities with no Caddy plugin counterpart.
@@ -337,6 +339,8 @@ fn caddy_module(id: &str) -> Option<&'static str> {
         "dns.providers.route53" => Some("dns route53"),
         "pingclair.ip_sources.cloudflare" => Some("trusted_proxies cloudflare"),
         "pingclair.matchers.maxmind_geolocation" => Some("maxmind_geolocation"),
+        "pingclair.storage.redis" => Some("storage redis"),
+        "pingclair.storage.s3" => Some("storage s3"),
         _ => None,
     };
     registry_key.and_then(pingclair_config::caddyfile::native_module_package)
@@ -355,7 +359,27 @@ fn store_dir_for(config: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
     };
     let compiled = pingclair_config::compile_file(path)
         .map_err(|error| anyhow::anyhow!("❌ Cannot read {path}: {error}"))?;
-    Ok(tls_store_dir_with(compiled.global.storage_path.as_deref()))
+    match (
+        compiled.global.storage_path.as_deref(),
+        compiled.global.storage.as_ref(),
+    ) {
+        (Some(dir), None) => Ok(tls_store_dir_with(Some(dir))),
+        (None, Some(pingclair_core::config::TlsStorageConfig::FileSystem(fs))) => {
+            Ok(tls_store_dir_with(Some(fs.root.as_str())))
+        }
+        (None, Some(pingclair_core::config::TlsStorageConfig::S3(_))) => {
+            anyhow::bail!(
+                "❌ Local storage archive commands do not support `storage s3`; manage objects in the configured bucket directly"
+            )
+        }
+        (None, Some(pingclair_core::config::TlsStorageConfig::Redis(_))) => {
+            anyhow::bail!(
+                "❌ Local storage archive commands do not support `storage redis`; manage keys in the configured Redis store directly"
+            )
+        }
+        (None, None) => Ok(tls_store_dir()),
+        (Some(_), Some(_)) => anyhow::bail!("❌ `storage_path` and `storage` cannot both be set"),
+    }
 }
 
 /// 📦 `storage export` — one body for both spellings.

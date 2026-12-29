@@ -315,14 +315,7 @@ fn is_covered_sub_option_error(error: &FullCompileError, collector: &FindingColl
     match error {
         FullCompileError::Analyze(crate::AnalyzeError::Adapt(
             super::AdapterError::UnsupportedFeature(name, _),
-        )) => {
-            let key = match name.as_str() {
-                "global: storage s3" => "storage s3",
-                "global: storage redis" => "storage redis",
-                other => other,
-            };
-            collector.has_finding(key)
-        }
+        )) => collector.has_finding(name),
         FullCompileError::Compile(crate::CompileError::InvalidServer { message }) => {
             collector.has_finding("dns <provider>")
                 && message.contains("is not built into Pingclair")
@@ -750,6 +743,9 @@ example.com {
 {
     storage s3 certs
     dns ovh token
+    geoip2 {
+        db_path /tmp/GeoLite2.mmdb
+    }
     servers :443 {
         trusted_proxies cloudflare
     }
@@ -764,12 +760,20 @@ example.com {
     }
     @geo {
         not {
-            geoip2 {
+            maxmind_geolocation {
                 db_path /tmp/GeoLite2.mmdb
+                allow_countries US
             }
         }
     }
-    @inline not maxmind_geolocation
+    @inline {
+        not {
+            maxmind_geolocation {
+                db_path /tmp/GeoLite2.mmdb
+                allow_countries US
+            }
+        }
+    }
     route {
         handle @geo {
             jwt {
@@ -779,9 +783,9 @@ example.com {
         handle_path /legacy/* {
             replace "old" "new"
         }
-        handle_errors {
-            webhook
-        }
+    }
+    handle_errors {
+        webhook
     }
     reverse_proxy 127.0.0.1:8080 {
         handle_response {
