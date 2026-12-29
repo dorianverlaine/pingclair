@@ -15,8 +15,9 @@ fi
 
 # 1. Stop and Disable Service
 echo "Stopping and removing systemd service..."
-systemctl stop pingclair || true
-systemctl disable pingclair || true
+systemctl stop pingclair.socket pingclair || true
+systemctl disable pingclair.socket pingclair || true
+rm -f /etc/systemd/system/pingclair.socket
 rm -f /etc/systemd/system/pingclair.service
 systemctl daemon-reload
 

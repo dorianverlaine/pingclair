@@ -94,6 +94,10 @@ mod cert_store_migration;
 #[path = "integration/cert_export_dir.rs"]
 mod cert_export_dir;
 
+// 🔌 Zero-drop restart with systemd `LISTEN_FDS` socket activation (#294).
+#[path = "integration/socket_activation.rs"]
+mod socket_activation;
+
 // 🏛️ Custom ACME CA, root trust bundles, and `preferred_chains` (#301).
 #[path = "integration/custom_acme_ca.rs"]
 mod custom_acme_ca;

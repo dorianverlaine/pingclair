@@ -126,21 +126,22 @@ sudo pingclair validate /etc/Pingclair/Pingclairfile
 sudo pc service reload
 ```
 
-🔁 Reload, not restart, is the zero-downtime way to apply a configuration:
+🔁 Reload, not restart, is the preferred way to apply a configuration change:
 the running process swaps it in while every connection keeps being served,
 waits for the server's verdict over the service control socket, and exits
 non-zero with the rejection reason if a process-wide or listener-topology
 change requires a restart instead (installations upgrading from an older unit
-file should update `/etc/systemd/system/pingclair.service` from
-`scripts/pingclair.service`). A restart (`systemctl restart pingclair`) has a brief gap instead. The old
-process stops accepting the moment it receives SIGTERM, lets running
-requests finish for at most `grace_period` (default 30 s), and exits; only
-then can systemd start the new one, and new connections are refused in
-between. With only short requests running, that gap measured 40 to 210 ms on
-Linux; a long download or event stream holds it open until it finishes or
-`grace_period` runs out. HTTP/3 clients that connect during the gap wait for
-the new process instead of being refused. Restart for what a reload cannot
-do, such as moving a listener to another address or upgrading the binary.
+file should update `/etc/systemd/system/pingclair.service` and install
+`/etc/systemd/system/pingclair.socket` from `scripts/`). With
+`pingclair.socket` active (systemd `LISTEN_FDS` socket activation), a restart
+(`systemctl restart pingclair`) keeps the TCP and UDP listening sockets open
+across the changeover: in-flight requests drain for up to `grace_period`
+(default 30 s) while new HTTP/1.1, HTTP/2, and HTTP/3 connections wait in the
+kernel socket queues and are served by the replacement process with zero
+refused connections. Without `pingclair.socket` enabled, a restart falls back
+to normal binds and briefly refuses new TCP connections until the new process
+starts listening (measured at 40 to 210 ms on Linux when only short requests are
+running).
 
 🪵 A reload can add a named access-log channel and attach sites to it in the
 same configuration. Logging begins with the new routes; no restart is needed.

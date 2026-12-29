@@ -6,17 +6,24 @@
 use super::Runtime;
 use pingora_core::server::{ListenFds, ShutdownWatch};
 use pingora_core::services::Service;
-use std::{io, net::TcpListener, sync::Arc, time::Duration};
+use std::{net::TcpListener, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 /// 🔌 Reserves sockets before readiness and keeps quotas across route generations.
 pub(crate) fn register(
     server: &mut pingora_core::server::Server,
     runtime: &Arc<Runtime>,
-) -> io::Result<()> {
+    inherited: &mut crate::systemd::InheritedSockets,
+) -> anyhow::Result<()> {
     for (address, prepared) in runtime.0.load().iter() {
-        let socket = TcpListener::bind(address)?;
-        socket.set_nonblocking(true)?;
+        let socket = match inherited.take_tcp(address)? {
+            Some(socket) => socket,
+            None => {
+                let socket = TcpListener::bind(address)?;
+                socket.set_nonblocking(true)?;
+                socket
+            }
+        };
         server.add_service(Listener {
             name: format!("L4 {address}"),
             address: address.clone(),

@@ -153,14 +153,45 @@ pub(crate) fn automatic_http_companion(
     })
 }
 
-/// 🔎 Reports whether this process can actually take the plaintext HTTP port.
-///
-/// Port 80 is privileged on Unix and is often already taken, and Pingora binds
-/// its listeners far later — at which point a failure aborts a server that was
-/// otherwise ready to serve HTTPS perfectly well. Probing first lets the
-/// automatic listener be skipped with an explanation instead.
-pub(crate) fn can_bind_automatic_http_port(http_port: u16) -> bool {
-    std::net::TcpListener::bind(("0.0.0.0", http_port)).is_ok()
+/// 🔎 Reports whether automatic HTTP companions can be served, honoring sockets
+/// already inherited through systemd `LISTEN_FDS` without probe-binding them.
+pub(crate) fn automatic_http_available_with_inherited(
+    config: &pingclair_core::config::PingclairConfig,
+    inherited: &crate::systemd::InheritedSockets,
+) -> bool {
+    if config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off
+        || !config.servers.iter().any(|server| server.tls.is_some())
+    {
+        return false;
+    }
+    let bound = pingclair_core::config::bind_listeners(config);
+    let companion_addrs: Vec<String> = automatic_http_companions(&bound)
+        .into_iter()
+        .flatten()
+        .flat_map(|companion| companion.listen)
+        .collect();
+    if companion_addrs.is_empty() {
+        return false;
+    }
+    let mut available = true;
+    for addr in &companion_addrs {
+        if inherited.has_tcp(addr) {
+            continue;
+        }
+        if std::net::TcpListener::bind(addr.as_str()).is_ok() {
+            continue;
+        }
+        available = false;
+        break;
+    }
+    if !available && !inherited.is_empty() {
+        tracing::warn!(
+            http_port = config.global.http_port,
+            companions = ?companion_addrs,
+            "⚠️ Automatic HTTP companion disabled: inherited LISTEN_FDS sockets did not cover or allow binding all companion addresses"
+        );
+    }
+    available
 }
 
 /// 🌐 Collects names whose conventional HTTP listener is explicitly configured.
@@ -592,5 +623,57 @@ mod tests {
             443,
         );
         assert!(companion.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_http_available_supports_mixed_inherited_and_bindable_companions() {
+        use std::os::fd::OwnedFd;
+
+        let inherited_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = inherited_http.local_addr().unwrap().port();
+        let inherited = crate::systemd::InheritedSockets::from_owned_fds(vec![(
+            OwnedFd::from(inherited_http),
+            Some("http".into()),
+        )])
+        .unwrap();
+
+        let other_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = other_http.local_addr().unwrap().port();
+
+        let site = |name: &str, bind: &str, https_port: u16| pingclair_core::config::ServerConfig {
+            name: Some(name.to_string()),
+            bind: Some(bind.to_string()),
+            listen: vec![format!("{bind}:{https_port}")],
+            tls: Some(Default::default()),
+            ..Default::default()
+        };
+
+        let covered = pingclair_core::config::PingclairConfig {
+            global: pingclair_core::config::GlobalConfig {
+                http_port,
+                https_port: 8443,
+                ..Default::default()
+            },
+            servers: vec![site("a.test", "127.0.0.1", 8443)],
+            ..Default::default()
+        };
+        assert!(automatic_http_available_with_inherited(
+            &covered, &inherited
+        ));
+
+        let conflicting = pingclair_core::config::PingclairConfig {
+            global: pingclair_core::config::GlobalConfig {
+                http_port: occupied_port,
+                https_port: 8443,
+                ..Default::default()
+            },
+            servers: vec![site("b.test", "127.0.0.1", 8443)],
+            ..Default::default()
+        };
+        assert!(!automatic_http_available_with_inherited(
+            &conflicting,
+            &inherited
+        ));
     }
 }

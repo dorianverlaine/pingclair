@@ -1,0 +1,20 @@
+[Unit]
+Description=Pingclair HTTP, HTTPS, and HTTP/3 Listening Sockets
+Documentation=https://pingclair.com/start/service/
+
+[Socket]
+# 🔌 Keep listening sockets open across `systemctl restart pingclair` so new
+# TCP connections queue in the kernel backlog and UDP/QUIC packets wait in the
+# socket buffer instead of being refused during changeover (#294).
+#
+# 🚫 Do NOT add `PartOf=pingclair.service`: that would restart this socket unit
+# whenever `pingclair.service` restarts and reopen the connection-refused gap.
+ListenStream=80
+ListenStream=443
+ListenDatagram=443
+FileDescriptorName=pingclair
+Backlog=65535
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

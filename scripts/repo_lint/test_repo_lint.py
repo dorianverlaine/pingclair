@@ -11,6 +11,8 @@ from repo_lint import (
     manifest_errors,
     section_body,
     sections,
+    socket_parity_errors,
+    socket_unit_errors,
     unit_errors,
     unit_parity_errors,
 )
@@ -95,8 +97,18 @@ class ServiceUnitTest(unittest.TestCase):
         "RuntimeDirectory=pingclair\n"
         "RuntimeDirectoryMode=0700\n"
         "ExecReload=/usr/local/bin/pingclair service apply-reload\n"
+        "Sockets=pingclair.socket\n"
         "Restart=on-failure\n"
         "RestartPreventExitStatus=1\n"
+    )
+
+    CANONICAL_SOCKET = (
+        "[Socket]\n"
+        "ListenStream=80\n"
+        "ListenStream=443\n"
+        "ListenDatagram=443\n"
+        "[Install]\n"
+        "WantedBy=sockets.target\n"
     )
 
     def install_script(self, unit: str) -> str:
@@ -116,6 +128,27 @@ class ServiceUnitTest(unittest.TestCase):
             unit_parity_errors(self.CANONICAL, self.install_script(self.CANONICAL)),
             [],
         )
+        self.assertEqual(socket_unit_errors(self.CANONICAL_SOCKET), [])
+        socket_install = (
+            "cat > /etc/systemd/system/pingclair.socket <<'EOF'\n"
+            f"{self.CANONICAL_SOCKET}"
+            "EOF\n"
+        )
+        self.assertEqual(
+            socket_parity_errors(self.CANONICAL_SOCKET, socket_install),
+            [],
+        )
+
+    def test_socket_unit_refuses_part_of_and_missing_listeners(self):
+        broken = self.CANONICAL_SOCKET.replace(
+            "[Socket]\n",
+            "[Unit]\nPartOf=pingclair.service\nBindsTo=pingclair.service\nStopWhenUnneeded=yes\n[Socket]\n",
+        ).replace("ListenDatagram=443\n", "")
+        errors = socket_unit_errors(broken)
+        self.assertTrue(any("PartOf=" in error for error in errors), errors)
+        self.assertTrue(any("BindsTo=" in error for error in errors), errors)
+        self.assertTrue(any("StopWhenUnneeded=" in error for error in errors), errors)
+        self.assertTrue(any("ListenDatagram=443" in error for error in errors), errors)
 
     def test_an_async_kill_reload_is_refused(self):
         for signal_flag in ("kill -HUP", "kill -USR1"):
@@ -133,7 +166,7 @@ class ServiceUnitTest(unittest.TestCase):
             "Restart=always\n",
         )
         errors = unit_parity_errors(reduced, self.install_script(self.CANONICAL))
-        self.assertTrue(any("line 5" in error for error in errors), errors)
+        self.assertTrue(any("line 6" in error for error in errors), errors)
 
     def test_a_missing_heredoc_is_refused(self):
         install = (

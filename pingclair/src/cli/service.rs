@@ -35,6 +35,13 @@ pub(crate) fn manage_system_service(action: ServiceAction) -> anyhow::Result<()>
         };
 
         tracing::info!("🛠️ Managing service: {}", cmd);
+        if matches!(action, ServiceAction::Stop) {
+            // 🔌 Stop socket activation too so incoming traffic does not
+            // immediately reactivate the service after `pc service stop`.
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", "pingclair.socket"])
+                .status();
+        }
         let status = std::process::Command::new("systemctl")
             .arg(cmd)
             .arg("pingclair")
@@ -46,6 +53,16 @@ pub(crate) fn manage_system_service(action: ServiceAction) -> anyhow::Result<()>
         }
 
         if status.success() {
+            if matches!(action, ServiceAction::Stop)
+                && let Ok(active) = std::process::Command::new("systemctl")
+                    .args(["is-active", "--quiet", "pingclair.socket"])
+                    .status()
+                && active.success()
+            {
+                anyhow::bail!(
+                    "❌ pingclair.socket remained active after stop and may reactivate pingclair.service"
+                );
+            }
             let past_tense = match action {
                 ServiceAction::Start => "started",
                 ServiceAction::Stop => "stopped",
