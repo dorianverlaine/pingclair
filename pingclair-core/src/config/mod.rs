@@ -37,7 +37,8 @@ pub use filesystem::{
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
 pub use jwt::{CompiledJwtSpec, build_jwt_verifier_spec};
 pub use layer4::{
-    Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
+    Layer4Matcher, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
+    ProxyProtocolVersion,
 };
 pub use layer4_dynamic::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};
 pub use listener_tls::{

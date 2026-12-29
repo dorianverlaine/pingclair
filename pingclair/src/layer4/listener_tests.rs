@@ -84,3 +84,96 @@ async fn process_quota_is_shared_and_released_across_listeners() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
+    use pingclair_core::config::Layer4ProxyProtocol;
+
+    timeout(Duration::from_secs(10), async {
+        let runtime = Arc::new(Runtime(
+            arc_swap::ArcSwap::default(),
+            Arc::new(Semaphore::new(1)),
+            pingclair_l4::DnsRuntime::default(),
+        ));
+        let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, watch) = tokio::sync::watch::channel(false);
+
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let mut config = Layer4Server::new(address.clone());
+        config.max_connections = 1;
+        config.proxy_protocol = Some(Layer4ProxyProtocol {
+            trusted_proxies: vec!["203.0.113.0/24".into()],
+            timeout_ms: 5_000,
+        });
+        config.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: origin.local_addr().unwrap().to_string(),
+            proxy_protocol: None,
+        });
+        let mut generation = super::super::Generation::new();
+        generation.insert(
+            address.clone(),
+            Arc::new(PreparedListener::prepare(&config, &[]).unwrap()),
+        );
+        runtime.publish(super::super::PreparedGeneration {
+            listeners: generation,
+            dns: runtime.2.prepare(vec![]),
+        });
+
+        let mut listener = Listener {
+            name: address.clone(),
+            address: address.clone(),
+            runtime: Arc::clone(&runtime),
+            quota: Arc::new(Semaphore::new(1)),
+            socket: Some(socket),
+        };
+        let task = tokio::spawn(async move {
+            listener.start_service(None, watch, 1).await;
+        });
+
+        // 🛡️ Untrusted loopback peers are closed immediately without touching the single permit.
+        for _ in 0..8 {
+            let mut untrusted = TcpStream::connect(&address).await.unwrap();
+            let _ = untrusted
+                .write_all(b"PROXY TCP4 198.51.100.1 198.51.100.2 1234 443\r\n")
+                .await;
+            let mut drained = Vec::new();
+            let _ = timeout(Duration::from_secs(2), untrusted.read_to_end(&mut drained))
+                .await
+                .expect("untrusted peer must close promptly");
+            assert!(drained.is_empty());
+        }
+        assert_eq!(runtime.1.available_permits(), 1);
+
+        // 🔁 Reload trust to loopback and verify the listener immediately accepts a valid session.
+        config.proxy_protocol.as_mut().unwrap().trusted_proxies = vec!["127.0.0.1/32".into()];
+        let mut next = super::super::Generation::new();
+        next.insert(
+            address.clone(),
+            Arc::new(PreparedListener::prepare(&config, &[]).unwrap()),
+        );
+        runtime.publish(super::super::PreparedGeneration {
+            listeners: next,
+            dns: runtime.2.prepare(vec![]),
+        });
+
+        let mut trusted = TcpStream::connect(&address).await.unwrap();
+        trusted
+            .write_all(b"PROXY TCP4 203.0.113.10 198.51.100.1 54321 443\r\nhi")
+            .await
+            .unwrap();
+        trusted.shutdown().await.unwrap();
+        let (mut backend, _) = origin.accept().await.unwrap();
+        let mut got = Vec::new();
+        backend.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hi");
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

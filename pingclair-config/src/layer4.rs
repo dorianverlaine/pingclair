@@ -45,6 +45,27 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         if server.max_connections == 0 || server.max_connections > 4096 {
             return Err(invalid("layer4 max_connections must be between 1 and 4096"));
         }
+        // 🛡️ Layer 4 never inherits HTTP `global.trusted_proxies` so edge CDN
+        // trust cannot silently authorize raw TCP PROXY header spoofing.
+        if let Some(pp) = &server.proxy_protocol {
+            if pp.trusted_proxies.is_empty() {
+                return Err(invalid(
+                    "layer4 proxy_protocol requires at least one trusted_proxies IP or CIDR",
+                ));
+            }
+            for ip in &pp.trusted_proxies {
+                if ip.parse::<IpAddr>().is_err() && ip.parse::<ipnet::IpNet>().is_err() {
+                    return Err(invalid(format!(
+                        "layer4 proxy_protocol trusted_proxies contains invalid IP or CIDR {ip}"
+                    )));
+                }
+            }
+            if pp.timeout_ms == 0 || pp.timeout_ms > i64::MAX as u64 {
+                return Err(invalid(
+                    "layer4 proxy_protocol timeout must be positive and within the supported timer range",
+                ));
+            }
+        }
         if let Some(log) = &server.log {
             if !log.request_headers.is_empty()
                 || !log.response_headers.is_empty()

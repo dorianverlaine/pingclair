@@ -17,6 +17,7 @@ flate2 = "1.0"
 http.workspace = true
 pingora-core.workspace = true
 prometheus.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 zstd = "0.14"
 

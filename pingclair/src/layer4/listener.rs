@@ -91,6 +91,17 @@ impl Service for Listener {
             let Some(prepared) = self.runtime.0.load().get(&self.address).cloned() else {
                 continue;
             };
+            // 🛡️ Drop untrusted transport peers before acquiring session permits
+            // so scanner traffic cannot exhaust `max_connections` or spawn tasks.
+            if !prepared.trusts_transport_peer(peer.ip()) {
+                prepared.record_admission_rejection();
+                tracing::debug!(
+                    listener = %self.address,
+                    %peer,
+                    "🚫 Refused untrusted transport peer on L4 PROXY protocol listener"
+                );
+                continue;
+            }
             let Ok(local) = Arc::clone(&self.quota).try_acquire_owned() else {
                 prepared.record_admission_rejection();
                 continue;

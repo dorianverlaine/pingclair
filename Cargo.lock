@@ -2947,6 +2947,7 @@ dependencies = [
  "prometheus",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
  "zstd",
 ]

@@ -41,10 +41,9 @@ impl Matcher {
     }
 }
 
-// 🌐 Dual-stack sockets report IPv4 peers as IPv6-mapped addresses.
+// 🌐 `IpRanges::contains` canonicalizes IPv4-mapped IPv6 addresses and prefixes.
 fn contains_peer(ranges: &IpRanges, peer: IpAddr) -> bool {
-    let canonical = peer.to_canonical();
-    ranges.contains(peer) || (canonical != peer && ranges.contains(canonical))
+    ranges.contains(peer)
 }
 
 struct Route {
@@ -84,6 +83,11 @@ struct SessionPolicy {
     relay: RelayOptions,
 }
 
+struct InboundProxyProtocol {
+    trusted_proxies: IpRanges,
+    timeout: Duration,
+}
+
 /// 🧭 Routing is retained through dial; established streams keep only session policy.
 pub struct PreparedListener {
     policy: Arc<SessionPolicy>,
@@ -91,6 +95,7 @@ pub struct PreparedListener {
     log_config: Option<pingclair_core::config::LogConfig>,
     routes: Vec<Route>,
     blocked: IpRanges,
+    inbound_proxy_protocol: Option<InboundProxyProtocol>,
     needs_tls: bool,
     preread_limit: usize,
     preread_timeout: Duration,
@@ -155,6 +160,32 @@ impl PreparedListener {
                 ));
             }
         }
+        let inbound_proxy_protocol = match &config.proxy_protocol {
+            None => None,
+            Some(pp) => {
+                if pp.trusted_proxies.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "L4 proxy_protocol requires at least one trusted_proxies entry",
+                    ));
+                }
+                if pp.timeout_ms == 0
+                    || Instant::now()
+                        .checked_add(Duration::from_millis(pp.timeout_ms))
+                        .is_none()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "L4 proxy_protocol timeout invalid or overflow",
+                    ));
+                }
+                Some(InboundProxyProtocol {
+                    trusted_proxies: IpRanges::parse(pp.trusted_proxies.clone())
+                        .map_err(io::Error::other)?,
+                    timeout: Duration::from_millis(pp.timeout_ms),
+                })
+            }
+        };
         let mut routes = Vec::with_capacity(config.routes.len());
         let mut needs_tls = false;
         let listener = pingclair_core::config::normalize_listen_addr(&config.listen);
@@ -213,6 +244,7 @@ impl PreparedListener {
             max_connections: config.max_connections,
             log_config: config.log.clone(),
             routes,
+            inbound_proxy_protocol,
             needs_tls,
             blocked: IpRanges::parse(blocked.to_vec()).map_err(io::Error::other)?,
             preread_limit: config.preread_buffer_size,
@@ -224,6 +256,13 @@ impl PreparedListener {
     /// 🚦 Returns the listener quota captured before accepting any sockets.
     pub fn max_connections(&self) -> usize {
         self.max_connections
+    }
+
+    /// 🛡️ Reports whether the physical transport peer may send traffic to this listener.
+    pub fn trusts_transport_peer(&self, peer: IpAddr) -> bool {
+        self.inbound_proxy_protocol
+            .as_ref()
+            .is_none_or(|pp| contains_peer(&pp.trusted_proxies, peer))
     }
 
     /// 📊 Counts pre-session refusals without allocating an access-log entry.
@@ -251,10 +290,11 @@ impl PreparedListener {
     ) -> io::Result<()> {
         let policy = Arc::clone(&self.policy);
         let mut observation = Observation::new(&policy.metrics, policy.logger.is_some());
+        let canonical_peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
         observation.log = policy
             .logger
             .as_ref()
-            .map(|logger| (logger.as_ref(), policy.listener.as_str(), peer));
+            .map(|logger| (logger.as_ref(), policy.listener.as_str(), canonical_peer));
         // ⚡ Specialize byte accounting away when access logging is disabled.
         let result = if policy.logger.is_some() {
             self.serve_inner::<_, true>(stream, peer, local, &mut observation)
@@ -269,20 +309,60 @@ impl PreparedListener {
 
     async fn serve_inner<S: AsyncRead + AsyncWrite + Unpin, const LOG: bool>(
         self: Arc<Self>,
-        stream: S,
+        mut stream: S,
         peer: SocketAddr,
         local: Option<SocketAddr>,
         observation: &mut Observation<'_>,
     ) -> io::Result<()> {
-        let peer_ip = peer.ip();
+        if !self.trusts_transport_peer(peer.ip()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if contains_peer(&self.blocked, peer.ip()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut effective_peer = peer;
+        let mut effective_local = local;
+        // 🪪 Consume inbound PROXY framing before wrapping in `Counted` so
+        // proxy-generated header bytes stay out of `bytes_received` and `l4_bytes_total`.
+        if let Some(pp) = &self.inbound_proxy_protocol {
+            let parsed = match tokio::time::timeout(
+                pp.timeout,
+                pingclair_runtime::proxy_protocol::read_proxy_protocol_header(&mut stream),
+            )
+            .await
+            {
+                Ok(Ok(parsed)) => parsed,
+                Ok(Err(error)) => {
+                    observation.outcome = Some(Outcome::ProxyProtocolError);
+                    return Err(error);
+                }
+                Err(_) => {
+                    observation.outcome = Some(Outcome::ProxyProtocolTimeout);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "L4 PROXY protocol header timed out",
+                    ));
+                }
+            };
+            effective_peer =
+                SocketAddr::new(parsed.client.ip().to_canonical(), parsed.client.port());
+            effective_local = Some(SocketAddr::new(
+                parsed.destination.ip().to_canonical(),
+                parsed.destination.port(),
+            ));
+            if let Some((_, _, remote)) = &mut observation.log {
+                *remote = effective_peer;
+            }
+            if contains_peer(&self.blocked, effective_peer.ip()) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let peer_ip = effective_peer.ip();
         let mut stream = Counted::<_, LOG> {
             inner: stream,
             stats: &mut observation.downstream,
             written: observation.metrics.map(|m| &m.to_client),
         };
-        if contains_peer(&self.blocked, peer_ip) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
         observation.phase = Phase::Preread;
         let mut prefix = Vec::new();
         if self.needs_tls {
@@ -364,7 +444,7 @@ impl PreparedListener {
         observation.upstream_addr = Some(upstream.peer_addr()?);
         upstream.set_nodelay(true)?;
         if let Some(version) = route.proxy_protocol {
-            let dest = local.unwrap_or_else(|| {
+            let dest = effective_local.unwrap_or_else(|| {
                 self.policy
                     .listener
                     .parse::<SocketAddr>()
@@ -376,8 +456,14 @@ impl PreparedListener {
                         SocketAddr::new(unspecified, 0)
                     })
             });
-            write_proxy_protocol_header(&mut upstream, version, peer, dest, connect_deadline)
-                .await?;
+            write_proxy_protocol_header(
+                &mut upstream,
+                version,
+                effective_peer,
+                dest,
+                connect_deadline,
+            )
+            .await?;
         }
         observation.connect_time = connect_started.map(|started| started.elapsed());
         let relay_options = self.policy.relay;

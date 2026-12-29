@@ -3,7 +3,8 @@
 
 use super::*;
 use pingclair_core::config::{
-    Layer4Matcher, Layer4Route, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
+    Layer4Matcher, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
+    PRIVATE_RANGES, ProxyProtocolVersion,
 };
 
 const SOURCE: &str = r#"{
@@ -38,6 +39,7 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
     let config = crate::adapt(SOURCE).unwrap();
     let expected = Layer4Server {
         listen: ":9443".into(),
+        proxy_protocol: None,
         log: None,
         max_connections: 17,
         preread_timeout_ms: 62_003,
@@ -488,5 +490,162 @@ fn layer4_proxy_block_accepts_upstream_and_proxy_protocol_and_fails_closed() {
         "{ layer4 { :25 { route { proxy { proxy_protocol v1\n proxy_protocol v2\n upstream 127.0.0.1:10025 } } } } }",
     ] {
         assert!(crate::compile(bad).is_err(), "accepted invalid L4: {bad}");
+    }
+}
+
+#[test]
+fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
+    let source = r#"{
+        layer4 {
+            :9443 proxy_protocol {
+                trusted_proxies 127.0.0.1/32 private_ranges
+                route {
+                    proxy 127.0.0.1:8443
+                }
+            }
+            :9444 {
+                proxy_protocol
+                trusted_proxies static 10.0.0.0/8
+                route {
+                    proxy 127.0.0.1:8444
+                }
+            }
+            :9445 {
+                proxy_protocol {
+                    allow 10.0.0.0/8 private_ranges
+                    timeout 3s
+                    fallback_policy require
+                }
+                route {
+                    proxy 127.0.0.1:8445
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(source).expect("inbound proxy_protocol config compiles");
+    assert_eq!(config.layer4.len(), 3);
+
+    let mut expected_9443 = vec!["127.0.0.1/32".to_string()];
+    expected_9443.extend(PRIVATE_RANGES.iter().map(|s| (*s).to_string()));
+    assert_eq!(
+        config.layer4[0].proxy_protocol,
+        Some(Layer4ProxyProtocol {
+            trusted_proxies: expected_9443,
+            timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
+        })
+    );
+    assert_eq!(
+        config.layer4[1].proxy_protocol,
+        Some(Layer4ProxyProtocol {
+            trusted_proxies: vec!["10.0.0.0/8".into()],
+            timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
+        })
+    );
+    let mut expected_9445 = vec!["10.0.0.0/8".to_string()];
+    expected_9445.extend(PRIVATE_RANGES.iter().map(|s| (*s).to_string()));
+    assert_eq!(
+        config.layer4[2].proxy_protocol,
+        Some(Layer4ProxyProtocol {
+            trusted_proxies: expected_9445,
+            timeout_ms: 3_000,
+        })
+    );
+
+    let json = serde_json::to_value(&config).unwrap();
+    let round_trip: PingclairConfig = serde_json::from_value(json.clone()).unwrap();
+    crate::compiler::validate_config(&round_trip).unwrap();
+    assert_eq!(round_trip.layer4, config.layer4);
+
+    // 🚫 JSON cannot bypass empty trust list, bad CIDR, zero/overflow timeout, or unknown fields.
+    for (pointer, value, expected) in [
+        (
+            "/layer4/0/proxy_protocol/trusted_proxies",
+            serde_json::json!([]),
+            "at least one trusted_proxies",
+        ),
+        (
+            "/layer4/0/proxy_protocol/trusted_proxies/0",
+            serde_json::json!("10.0.0.0/99"),
+            "invalid IP or CIDR",
+        ),
+        (
+            "/layer4/0/proxy_protocol/timeout_ms",
+            serde_json::json!(0),
+            "timeout must be positive",
+        ),
+        (
+            "/layer4/0/proxy_protocol/timeout_ms",
+            serde_json::json!(u64::MAX),
+            "timeout must be positive",
+        ),
+    ] {
+        let mut bad = json.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        let parsed: PingclairConfig = serde_json::from_value(bad).unwrap();
+        let err = crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{pointer}: {err}");
+    }
+
+    // 🚫 DSL rejects missing trusted peers, HTTP-only trust inheritance, conflicts, misplaced handlers, and permissive policies.
+    for (bad, expected) in [
+        (
+            "{\n trusted_proxies static 127.0.0.1/32\n layer4 {\n :9443 proxy_protocol {\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "at least one trusted_proxies",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n trusted_proxies 127.0.0.1/32\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "requires proxy_protocol",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n }\n trusted_proxies 10.0.0.0/8\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "not both",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n proxy_protocol {\n allow 127.0.0.1/32\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "duplicate option",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol v2\n trusted_proxies 127.0.0.1/32\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "accepts v1 and v2 automatically",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy_protocol {\n allow 127.0.0.1/32\n }\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "belongs on the layer4 listener",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n fallback_policy ignore\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "fallback_policy",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n fallback_policy skip\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "fallback_policy",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n fallback_policy use\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "fallback_policy",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n fallback_policy reject\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "fallback_policy",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n deny 10.0.0.1\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "deny",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n timeout 0s\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "timeout must be positive",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "static IP/CIDR",
+        ),
+    ] {
+        let err = crate::compile(bad)
+            .expect_err(&format!("accepted invalid inbound proxy_protocol: {bad}"))
+            .to_string();
+        assert!(err.contains(expected), "{bad}: {err}");
     }
 }
