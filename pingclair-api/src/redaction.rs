@@ -38,11 +38,12 @@ use serde_json::Value;
 const DNS_PROVIDER_KEYS: [&str; 3] = ["dns", "acme_dns", "provider"];
 
 /// 🔐 Names that carry a credential whatever object they appear in.
-const CREDENTIAL_NAMES: [&str; 4] = [
+const CREDENTIAL_NAMES: [&str; 5] = [
     "authorization",
     "proxy-authorization",
     "cookie",
     "set-cookie",
+    "access_id",
 ];
 
 /// 🔐 Fragments that mark a name as a credential: `X-API-Key`, `api_key`,
@@ -201,6 +202,42 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
                         && incoming_base == running_base
                     {
                         *value = Value::from(running_url.to_owned());
+                    }
+                    continue;
+                }
+                if key == "filesystems" {
+                    let running_map = running.get(key).and_then(Value::as_object);
+                    if let Value::Object(incoming_map) = value {
+                        for (fs_name, fs_val) in incoming_map.iter_mut() {
+                            let Some(running_fs) = running_map.and_then(|m| m.get(fs_name)) else {
+                                continue;
+                            };
+                            let same_module = fs_val.get("module").is_some()
+                                && fs_val.get("module") == running_fs.get("module");
+                            let same_args = fs_val.get("arguments") == running_fs.get("arguments");
+                            let incoming_opts = fs_val.get("options").and_then(Value::as_object);
+                            let running_opts = running_fs.get("options").and_then(Value::as_object);
+                            // 🔐 Only restore filesystem secrets when backend
+                            // target coordinates and TLS settings are unchanged.
+                            let same_target = [
+                                "bucket",
+                                "endpoint",
+                                "host",
+                                "region",
+                                "insecure",
+                                "ca_root",
+                                "use_path_style",
+                                "force_path_style",
+                            ]
+                            .iter()
+                            .all(|opt| {
+                                incoming_opts.and_then(|m| m.get(*opt))
+                                    == running_opts.and_then(|m| m.get(*opt))
+                            });
+                            if same_module && same_args && same_target {
+                                restore_each_secret(fs_val, running_fs);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -809,6 +846,74 @@ mod tests {
         assert!(carries_placeholder(&restore_placeholders(
             &incoming_redis_plaintext,
             &running_redis_tls
+        )));
+    }
+
+    /// 🔐 Named `filesystems` entries mask S3 credentials (including
+    /// `access_id`), keep non-secret coordinates readable, and refuse
+    /// placeholder restoration when target coordinates or TLS settings change.
+    #[test]
+    fn filesystems_s3_secret_masking_and_retargeting_guard() {
+        let running = serde_json::json!({
+            "global": {
+                "filesystems": {
+                    "assets": {
+                        "module": "s3",
+                        "arguments": ["assets-bucket"],
+                        "options": {
+                            "region": ["us-west-2"],
+                            "endpoint": ["https://s3-a.example.test"],
+                            "prefix": ["public"],
+                            "access_id": ["real-access-id"],
+                            "secret_key": ["real-secret-key"],
+                            "session_token": ["real-session-token"]
+                        }
+                    }
+                }
+            }
+        });
+        let masked = redacted(&running);
+        assert!(!masked.to_string().contains("real-access-id"));
+        assert!(!masked.to_string().contains("real-secret-key"));
+        assert!(!masked.to_string().contains("real-session-token"));
+        assert_eq!(
+            masked["global"]["filesystems"]["assets"]["options"]["prefix"],
+            serde_json::json!(["public"])
+        );
+        assert_eq!(
+            masked["global"]["filesystems"]["assets"]["options"]["region"],
+            serde_json::json!(["us-west-2"])
+        );
+        assert!(carries_placeholder(&masked));
+
+        let restored = restore_placeholders(&masked, &running);
+        assert!(!carries_placeholder(&restored));
+        assert_eq!(
+            restored["global"]["filesystems"]["assets"]["options"]["access_id"],
+            serde_json::json!(["real-access-id"])
+        );
+
+        let mut retargeted_bucket = masked.clone();
+        retargeted_bucket["global"]["filesystems"]["assets"]["arguments"] =
+            serde_json::json!(["other-bucket"]);
+        assert!(carries_placeholder(&restore_placeholders(
+            &retargeted_bucket,
+            &running
+        )));
+
+        let mut retargeted_region = masked.clone();
+        retargeted_region["global"]["filesystems"]["assets"]["options"]["region"] =
+            serde_json::json!(["eu-central-1"]);
+        assert!(carries_placeholder(&restore_placeholders(
+            &retargeted_region,
+            &running
+        )));
+
+        let mut switched_module = masked;
+        switched_module["global"]["filesystems"]["assets"]["module"] = serde_json::json!("local");
+        assert!(carries_placeholder(&restore_placeholders(
+            &switched_module,
+            &running
         )));
     }
 

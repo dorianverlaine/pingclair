@@ -10,6 +10,7 @@ description = "Static file server module for Pingclair"
 
 [dependencies]
 pingclair-core = { path = "../pingclair-core" }
+pingclair-s3 = { path = "../pingclair-s3" }
 tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 http.workspace = true

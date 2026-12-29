@@ -625,6 +625,13 @@ pub fn is_compressible_content_type(content_type: &str, configured_types: &[Stri
 }
 
 /// Mutable state for hot reloading
+type ResponseFileServerCache = std::sync::Mutex<
+    std::collections::HashMap<
+        (crate::http_policy::ResponseFileServer, Option<String>),
+        Arc<pingclair_static::FileServer>,
+    >,
+>;
+
 #[derive(Clone)]
 pub struct ProxyState {
     /// 🎯 Immutable response patterns are compiled at site load time.
@@ -693,14 +700,7 @@ pub struct ProxyState {
     /// from `{http.vars.root}` is deliberately not cached, because that value
     /// can be built from the request and an unbounded key is how a cache
     /// becomes a memory-growth vector.
-    pub(crate) response_file_servers: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                crate::http_policy::ResponseFileServer,
-                Arc<pingclair_static::FileServer>,
-            >,
-        >,
-    >,
+    pub(crate) response_file_servers: Arc<ResponseFileServerCache>,
     /// 🚦 Token limiters per route, each with the element matcher it was
     /// written under; see [`HoistedGuard`].
     rate_limiters: Vec<Vec<HoistedGuard<Arc<crate::rate_limit::RateLimiter>>>>,
@@ -2419,12 +2419,12 @@ impl ProxyState {
         root: &str,
         fs_var: Option<&str>,
     ) -> Option<Arc<pingclair_static::FileServer>> {
-        let (backend, is_dynamic_fs) = match wanted.fs.as_deref() {
+        let (backend, resolved_name) = match wanted.fs.as_deref() {
             None | Some("") | Some("{http.vars.fs}") | Some("{vars.fs}") => match fs_var {
-                None | Some("") => (self.filesystems.local(), false),
-                Some(name) => (self.filesystems.get(name)?, true),
+                None | Some("") => (self.filesystems.local(), None),
+                Some(name) => (self.filesystems.get(name)?, Some(name)),
             },
-            Some(static_name) => (self.filesystems.get(static_name)?, false),
+            Some(static_name) => (self.filesystems.get(static_name)?, Some(static_name)),
         };
         let build = || {
             Arc::new(pingclair_static::FileServer::new(
@@ -2445,9 +2445,10 @@ impl ProxyState {
                 },
             ))
         };
-        if wanted.root == "." || is_dynamic_fs {
+        if wanted.root == "." {
             return Some(build());
         }
+        let cache_key = (wanted.clone(), resolved_name.map(str::to_owned));
         let mut cache = match self.response_file_servers.lock() {
             Ok(cache) => cache,
             // 🧯 A poisoned lock means another thread panicked holding it. The
@@ -2455,11 +2456,11 @@ impl ProxyState {
             // turning someone else's panic into this request's.
             Err(_) => return Some(build()),
         };
-        if let Some(existing) = cache.get(wanted) {
+        if let Some(existing) = cache.get(&cache_key) {
             return Some(Arc::clone(existing));
         }
         let built = build();
-        cache.insert(wanted.clone(), Arc::clone(&built));
+        cache.insert(cache_key, Arc::clone(&built));
         Some(built)
     }
 }
@@ -3677,7 +3678,15 @@ impl PingclairProxy {
                 return Ok(true);
             };
             let request_path = session.req_header().uri.path();
-            if let Ok(Some(stream)) = server.serve_streaming(request_path).await {
+            let stream = match server.serve_streaming(request_path).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    ctx.response_decision_error = Some(500);
+                    tracing::error!(path = request_path, root = %root, "❌ handle_response file_server error: {err}");
+                    return Ok(true);
+                }
+            };
+            if let Some(stream) = stream {
                 let existing: Vec<String> = upstream_response
                     .headers
                     .keys()
@@ -5906,6 +5915,27 @@ impl PingclairProxy {
                                 false,
                             )
                             .await?;
+                            return Ok(true);
+                        }
+                        // 🚨 Backend failure (for example S3 503 or timeout):
+                        // never disguise an outage as a 404 or fall through via
+                        // `pass_thru`; match H3 by returning 500.
+                        Err(e) => {
+                            tracing::error!("❌ FileServer error: {e}");
+                            let header = Self::build_downstream_header(session, 500, Some(2))?;
+                            if self
+                                .write_local_response(
+                                    session,
+                                    ctx,
+                                    header,
+                                    LocalResponseBody::Empty,
+                                    true,
+                                )
+                                .await?
+                            {
+                                return Ok(true);
+                            }
+                            ctx.error_status = Some(500);
                             return Ok(true);
                         }
                         // ➡️ `pass_thru`: the site said a miss is not this

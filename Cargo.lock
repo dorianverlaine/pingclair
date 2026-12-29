@@ -2980,6 +2980,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "pingclair-core",
+ "pingclair-s3",
  "tempfile",
  "tokio",
  "tracing",

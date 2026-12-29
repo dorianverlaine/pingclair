@@ -16,6 +16,7 @@ use crate::client::{ListObjectsPage, S3Error};
 /// `NextContinuationToken` so callers can never loop forever.
 pub fn parse_list_objects_v2(xml: &str, max_keys: usize) -> Result<ListObjectsPage, S3Error> {
     let mut keys = Vec::new();
+    let mut common_prefixes = Vec::new();
     let mut is_truncated: Option<bool> = None;
     let mut next_token: Option<String> = None;
 
@@ -57,12 +58,20 @@ pub fn parse_list_objects_v2(xml: &str, max_keys: usize) -> Result<ListObjectsPa
                 let decoded = std::mem::take(&mut current_text);
                 match target {
                     TextTarget::Key => {
-                        if keys.len() >= max_keys {
+                        if keys.len().saturating_add(common_prefixes.len()) >= max_keys {
                             return Err(S3Error::InvalidXml(format!(
-                                "ListObjectsV2 returned more than {max_keys} keys"
+                                "ListObjectsV2 returned more than {max_keys} entries"
                             )));
                         }
                         keys.push(decoded);
+                    }
+                    TextTarget::CommonPrefix => {
+                        if keys.len().saturating_add(common_prefixes.len()) >= max_keys {
+                            return Err(S3Error::InvalidXml(format!(
+                                "ListObjectsV2 returned more than {max_keys} entries"
+                            )));
+                        }
+                        common_prefixes.push(decoded);
                     }
                     TextTarget::IsTruncated => {
                         is_truncated = Some(match decoded.trim() {
@@ -138,6 +147,12 @@ pub fn parse_list_objects_v2(xml: &str, max_keys: usize) -> Result<ListObjectsPa
                     && name == "Key"
                 {
                     text_target = Some(TextTarget::Key);
+                } else if stack.len() == 2
+                    && stack[0] == "ListBucketResult"
+                    && stack[1] == "CommonPrefixes"
+                    && name == "Prefix"
+                {
+                    text_target = Some(TextTarget::CommonPrefix);
                 }
                 if stack.len() >= 32 {
                     return Err(S3Error::InvalidXml("XML nesting depth exceeded 32".into()));
@@ -171,6 +186,7 @@ pub fn parse_list_objects_v2(xml: &str, max_keys: usize) -> Result<ListObjectsPa
         match next_token {
             Some(ref token) if !token.trim().is_empty() => Ok(ListObjectsPage {
                 keys,
+                common_prefixes,
                 next_continuation_token: Some(token.clone()),
             }),
             _ => Err(S3Error::InvalidXml(
@@ -180,6 +196,7 @@ pub fn parse_list_objects_v2(xml: &str, max_keys: usize) -> Result<ListObjectsPa
     } else {
         Ok(ListObjectsPage {
             keys,
+            common_prefixes,
             next_continuation_token: None,
         })
     }
@@ -194,6 +211,7 @@ pub fn parse_error_body(xml: &str) -> (Option<String>, Option<String>) {
 
 enum TextTarget {
     Key,
+    CommonPrefix,
     IsTruncated,
     NextContinuationToken,
 }
@@ -301,7 +319,19 @@ mod tests {
             page.keys,
             vec!["certs/a&b<1>.crt", "certs/quote\"apos'+.key"]
         );
+        assert_eq!(page.common_prefixes, vec!["certs/sub/"]);
         assert_eq!(page.next_continuation_token.as_deref(), Some("tok&2"));
+    }
+
+    #[test]
+    fn enforces_max_keys_across_keys_and_common_prefixes_combined() {
+        let body = r#"<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>a</Key></Contents>
+  <CommonPrefixes><Prefix>sub/</Prefix></CommonPrefixes>
+</ListBucketResult>"#;
+        assert!(parse_list_objects_v2(body, 2).is_ok());
+        assert!(parse_list_objects_v2(body, 1).is_err());
     }
 
     #[test]

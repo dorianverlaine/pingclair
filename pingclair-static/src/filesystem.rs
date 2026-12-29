@@ -4,13 +4,13 @@
 //! 🗂️ Read-only filesystem backend abstraction shared by `file_server`.
 //!
 //! Every file operation inside `pingclair-static` runs through [`Filesystem`]
-//! so local disk and future remote/virtual backends execute the exact same
+//! so local disk and remote S3-compatible object storage execute the exact same
 //! resolution, hide, index, precondition, range, precompressed, negotiation,
 //! and streaming pipeline.
 //!
 //! Synchronous backends (such as [`LocalFilesystem`]) return
 //! [`FsFuture::Ready`] with zero heap allocation. Asynchronous backends (such
-//! as object storage in a follow-up stage) return [`FsFuture::Pending`].
+//! as [`crate::S3Filesystem`]) return [`FsFuture::Pending`].
 //!
 //! ## Feature Parity and Capability Degradation
 //!
@@ -44,7 +44,9 @@
 //! or a relative prefix inside that backend such as `root * /public`.
 
 use bytes::Bytes;
-use pingclair_core::config::FilesystemBackendConfig;
+use pingclair_core::config::{
+    FilesystemBackendConfig, ValidatedFilesystemBackend, validate_filesystem_backend_config,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
@@ -56,7 +58,7 @@ use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 /// 📦 Built-in filesystem backend module names compiled into this build.
-pub const BUILTIN_MODULES: &[&str] = &["local"];
+pub use pingclair_core::config::BUILTIN_FILESYSTEM_MODULES as BUILTIN_MODULES;
 
 /// ⚡ Future returned by [`Filesystem`] and [`AsyncFileReader`] methods.
 ///
@@ -459,60 +461,9 @@ impl FilesystemRegistry {
         name: &str,
         config: &FilesystemBackendConfig,
     ) -> Result<Option<PathBuf>, String> {
-        if name.is_empty()
-            || name.contains(char::is_whitespace)
-            || name.contains('{')
-            || name.contains('}')
-        {
-            return Err(format!(
-                "filesystem name `{name}` must be non-empty and contain no whitespace or braces"
-            ));
-        }
-        match config.module.as_str() {
-            "local" => {
-                if config.arguments.len() > 1 {
-                    return Err(format!(
-                        "filesystem `{name}` (module `local`) accepts at most 1 positional root argument, got {}",
-                        config.arguments.len()
-                    ));
-                }
-                let mut root_option: Option<String> = None;
-                for (key, values) in &config.options {
-                    match key.as_str() {
-                        "root" => {
-                            let [value] = values.as_slice() else {
-                                return Err(format!(
-                                    "filesystem `{name}` option `root` requires exactly 1 argument, got {}",
-                                    values.len()
-                                ));
-                            };
-                            root_option = Some(value.clone());
-                        }
-                        other => {
-                            return Err(format!(
-                                "filesystem `{name}` (module `local`) does not recognize option `{other}`; valid options: `root`"
-                            ));
-                        }
-                    }
-                }
-                if !config.arguments.is_empty() && root_option.is_some() {
-                    return Err(format!(
-                        "filesystem `{name}` (module `local`) sets `root` both positionally and inside the block; specify it once"
-                    ));
-                }
-                let raw_root = config.arguments.first().cloned().or(root_option);
-                match raw_root {
-                    Some(root) if root.trim().is_empty() => Err(format!(
-                        "filesystem `{name}` (module `local`) root path must not be empty"
-                    )),
-                    Some(root) => Ok(Some(PathBuf::from(root))),
-                    None => Ok(None),
-                }
-            }
-            other => Err(format!(
-                "filesystem `{name}` uses unknown module `{other}`; built-in modules in this build: {}",
-                BUILTIN_MODULES.join(", ")
-            )),
+        match validate_filesystem_backend_config(name, config)? {
+            ValidatedFilesystemBackend::Local { root } => Ok(root),
+            ValidatedFilesystemBackend::S3(_) => Ok(None),
         }
     }
 
@@ -522,10 +473,17 @@ impl FilesystemRegistry {
     ) -> Result<Self, String> {
         let mut named: HashMap<String, Arc<dyn Filesystem>> = HashMap::with_capacity(configs.len());
         for (name, cfg) in configs {
-            let base = Self::validate_backend_config(name, cfg)?;
-            let backend: Arc<dyn Filesystem> = match base {
-                Some(path) => Arc::new(LocalFilesystem::with_base(path)),
-                None => Arc::new(LocalFilesystem::new()),
+            let backend: Arc<dyn Filesystem> = match validate_filesystem_backend_config(name, cfg)?
+            {
+                ValidatedFilesystemBackend::Local { root: Some(path) } => {
+                    Arc::new(LocalFilesystem::with_base(path))
+                }
+                ValidatedFilesystemBackend::Local { root: None } => {
+                    Arc::new(LocalFilesystem::new())
+                }
+                ValidatedFilesystemBackend::S3(s3_cfg) => {
+                    Arc::new(crate::S3Filesystem::from_validated(name, s3_cfg)?)
+                }
             };
             named.insert(name.clone(), backend);
         }

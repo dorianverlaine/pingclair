@@ -187,8 +187,13 @@ fn validate_refuses_unknown_fs_names_modules_and_duplicates() {
         ),
         (
             "unknown module",
+            "{\n    admin off\n    filesystem remote gcs\n}\n:8080 {\n    file_server {\n        fs remote\n    }\n}\n".to_string(),
+            "local, s3",
+        ),
+        (
+            "s3 missing bucket",
             "{\n    admin off\n    filesystem remote s3\n}\n:8080 {\n    file_server {\n        fs remote\n    }\n}\n".to_string(),
-            "local",
+            "bucket",
         ),
         (
             "duplicate filesystem name",
@@ -404,4 +409,343 @@ fn set_first_file_server_fs(value: &mut serde_json::Value, fs_name: &str) -> boo
             .any(|child| set_first_file_server_fs(child, fs_name)),
         _ => false,
     }
+}
+
+#[tokio::test]
+async fn s3_filesystem_serves_objects_ranges_virtual_dirs_errors_and_redacts_admin() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type MockObjectMap = BTreeMap<String, (Vec<u8>, String)>;
+    let objects: Arc<Mutex<MockObjectMap>> = Default::default();
+    let large_body: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 239) as u8).collect();
+    {
+        let mut map = objects.lock().unwrap();
+        map.insert(
+            "app/hello.txt".into(),
+            (b"hello-from-s3".to_vec(), "\"e1\"".into()),
+        );
+        map.insert(
+            "app/large.bin".into(),
+            (large_body.clone(), "\"e2\"".into()),
+        );
+        map.insert(
+            "app/docs/index.html".into(),
+            (b"s3-docs".to_vec(), "\"e3\"".into()),
+        );
+        map.insert("app/list/one.txt".into(), (b"1".to_vec(), "\"e4\"".into()));
+    }
+    let fail_503 = Arc::new(AtomicBool::new(false));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = listener.local_addr().unwrap();
+    let objs_srv = Arc::clone(&objects);
+    let f503_srv = Arc::clone(&fail_503);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let objs = Arc::clone(&objs_srv);
+            let f503 = Arc::clone(&f503_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                if f503.load(Ordering::SeqCst) {
+                    let body = "<Error><Code>SlowDown</Code></Error>";
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = req.split("\r\n");
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let range = lines.find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("range") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                if method == "GET" && query.contains("list-type=2") {
+                    let prefix = query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("prefix="))
+                        .unwrap_or("")
+                        .replace("%2F", "/")
+                        .replace("%2f", "/");
+                    let mut xml = String::from("<ListBucketResult>");
+                    let mut dirs = std::collections::BTreeSet::new();
+                    for key in objs.lock().unwrap().keys() {
+                        if let Some(rel) = key.strip_prefix(&prefix) {
+                            if let Some(pos) = rel.find('/') {
+                                dirs.insert(format!("{prefix}{}/", &rel[..pos]));
+                            } else {
+                                xml.push_str(&format!("<Contents><Key>{key}</Key></Contents>"));
+                            }
+                        }
+                    }
+                    for d in dirs {
+                        xml.push_str(&format!(
+                            "<CommonPrefixes><Prefix>{d}</Prefix></CommonPrefixes>"
+                        ));
+                    }
+                    xml.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let key = path.strip_prefix("/assets-bucket/").unwrap_or("");
+                let maybe = objs.lock().unwrap().get(key).cloned();
+                let Some((body, etag)) = maybe else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                };
+                if method == "HEAD" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if let Some(raw_range) = range {
+                    let spec = raw_range.strip_prefix("bytes=").unwrap_or("");
+                    let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                    let start: usize = s_str.parse().unwrap_or(usize::MAX);
+                    if start >= body.len() {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let end = if e_str.is_empty() {
+                        body.len() - 1
+                    } else {
+                        e_str
+                            .parse::<usize>()
+                            .unwrap_or(body.len() - 1)
+                            .min(body.len() - 1)
+                    };
+                    let slice = &body[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(slice).await;
+                    return;
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let dir_local = tempfile::tempdir().unwrap();
+    std::fs::write(dir_local.path().join("local.txt"), "from-local").unwrap();
+
+    let config = format!(
+        r#"
+        {{
+            admin __PINGCLAIR_TEST_ADMIN_LISTEN__
+            filesystem assets s3 assets-bucket {{
+                endpoint http://{s3_addr}
+                region us-east-1
+                prefix app
+                use_path_style true
+                insecure true
+                access_id AKIA_CANARY_ID
+                secret_key SECRET_CANARY_KEY
+            }}
+            filesystem disk local {local}
+        }}
+
+        http://__PINGCLAIR_TEST_LISTEN__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+
+            handle /s3/* {{
+                uri strip_prefix /s3
+                file_server {{
+                    root /
+                    fs assets
+                    browse
+                }}
+            }}
+
+            route /pass/* {{
+                uri strip_prefix /pass
+                file_server {{
+                    root /
+                    fs assets
+                    pass_thru
+                }}
+                respond "passed-through" 200
+            }}
+
+            handle /dyn/* {{
+                uri strip_prefix /dyn
+                map {{http.request.uri.query.backend}} {{fs}} {{
+                    s3 assets
+                    local disk
+                    default disk
+                }}
+                file_server {{
+                    root /
+                }}
+            }}
+        }}
+        "#,
+        local = dir_local.path().display(),
+    );
+
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Small object + ETag + 304
+    let r = client
+        .get(server.url(0, "/s3/hello.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "hello-from-s3");
+    let r304 = client
+        .get(server.url(0, "/s3/hello.txt"))
+        .header("if-none-match", "\"e1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), 304);
+
+    // Streamed large object + Range 206 + Range 416
+    let rl = client
+        .get(server.url(0, "/s3/large.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl.status(), 200);
+    assert_eq!(rl.bytes().await.unwrap().as_ref(), large_body.as_slice());
+
+    let r206 = client
+        .get(server.url(0, "/s3/large.bin"))
+        .header("range", "bytes=5-14")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r206.status(), 206);
+    assert_eq!(r206.bytes().await.unwrap().as_ref(), &large_body[5..=14]);
+
+    let r416 = client
+        .get(server.url(0, "/s3/hello.txt"))
+        .header("range", "bytes=999-1000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r416.status(), 416);
+
+    // Virtual directories: 308, index.html, browse
+    let r308 = client.get(server.url(0, "/s3/docs")).send().await.unwrap();
+    assert_eq!(r308.status(), 308);
+    assert_eq!(
+        r308.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/s3/docs/")
+    );
+    let ridx = client.get(server.url(0, "/s3/docs/")).send().await.unwrap();
+    assert_eq!(ridx.status(), 200);
+    assert_eq!(ridx.text().await.unwrap(), "s3-docs");
+    let rlist = client.get(server.url(0, "/s3/list/")).send().await.unwrap();
+    assert_eq!(rlist.status(), 200);
+    assert!(rlist.text().await.unwrap().contains("one.txt"));
+
+    // Dynamic switching between local and s3
+    let dyn_local = client
+        .get(server.url(0, "/dyn/local.txt?backend=local"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dyn_local.status(), 200);
+    assert_eq!(dyn_local.text().await.unwrap(), "from-local");
+    let dyn_s3 = client
+        .get(server.url(0, "/dyn/hello.txt?backend=s3"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dyn_s3.status(), 200);
+    assert_eq!(dyn_s3.text().await.unwrap(), "hello-from-s3");
+
+    // pass_thru falls through on S3 404
+    let miss = client
+        .get(server.url(0, "/pass/nope.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), 200);
+    assert_eq!(miss.text().await.unwrap(), "passed-through");
+
+    // Admin GET /config/ masks access_id & secret_key while keeping bucket & prefix readable
+    let mut admin_doc: serde_json::Value = client
+        .get(server.admin_url("/config/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_json = admin_doc.to_string();
+    assert!(!admin_json.contains("AKIA_CANARY_ID"), "{admin_json}");
+    assert!(!admin_json.contains("SECRET_CANARY_KEY"), "{admin_json}");
+    assert!(admin_json.contains("assets-bucket"), "{admin_json}");
+    assert!(admin_json.contains("\"app\""), "{admin_json}");
+
+    // Retargeting endpoint on POST /load without fresh credentials must fail closed (400)
+    if let Some(endpoint) = admin_doc.pointer_mut("/global/filesystems/assets/options/endpoint/0") {
+        *endpoint = serde_json::json!("http://127.0.0.1:1");
+    } else {
+        panic!("expected assets endpoint in Admin config JSON: {admin_json}");
+    }
+    let retarget = client
+        .post(server.admin_url("/load"))
+        .json(&admin_doc)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retarget.status(), 400);
+
+    // Remote 503 fails closed with 500 even when pass_thru is enabled
+    fail_503.store(true, Ordering::SeqCst);
+    let r500 = client
+        .get(server.url(0, "/pass/hello.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r500.status(), 500);
 }

@@ -408,10 +408,10 @@ pub struct GlobalConfig {
 }
 
 /// 🗂️ Configuration for one named filesystem backend declared in the global block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemBackendConfig {
-    /// Built-in backend module name (for example `local`).
+    /// Built-in backend module name (for example `local` or `s3`).
     pub module: String,
     /// Optional positional arguments supplied after the module name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -419,6 +419,41 @@ pub struct FilesystemBackendConfig {
     /// Flat key-to-arguments map from the backend's configuration block.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, Vec<String>>,
+}
+
+impl std::fmt::Debug for FilesystemBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_options: BTreeMap<&str, Vec<&str>> = self
+            .options
+            .iter()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                let is_secret = lower == "access_id"
+                    || [
+                        "key",
+                        "secret",
+                        "token",
+                        "password",
+                        "auth",
+                        "credential",
+                        "session",
+                    ]
+                    .iter()
+                    .any(|frag| lower.contains(frag));
+                let rendered = if is_secret && !v.is_empty() {
+                    vec![crate::config::SecretString::REDACTED]
+                } else {
+                    v.iter().map(String::as_str).collect()
+                };
+                (k.as_str(), rendered)
+            })
+            .collect();
+        f.debug_struct("FilesystemBackendConfig")
+            .field("module", &self.module)
+            .field("arguments", &self.arguments)
+            .field("options", &masked_options)
+            .finish()
+    }
 }
 
 /// 🌐 Global `geoip2` MMDB database settings shared across sites.

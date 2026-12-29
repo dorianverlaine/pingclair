@@ -446,6 +446,11 @@ fn walk_global_block(directives: &[Directive], collector: &mut FindingCollector)
                     collector.record(*entry);
                 }
             }
+            "filesystem" if sub.args.get(1).map(String::as_str) == Some("s3") => {
+                if let Some(entry) = registry::sub_option("filesystem s3") {
+                    collector.record(*entry);
+                }
+            }
             "storage" => match sub.args.first().map(String::as_str) {
                 Some("s3") => {
                     if let Some(entry) = registry::sub_option("storage s3") {
@@ -653,8 +658,8 @@ example.com {
 "#;
         let report = report_source(source, None).expect("report parses");
         assert_eq!(report.total_occurrences(), 5);
-        assert_eq!(report.native_count(), 2);
-        assert_eq!(report.tracked_count(), 1);
+        assert_eq!(report.native_count(), 3);
+        assert_eq!(report.tracked_count(), 0);
         assert_eq!(report.out_of_process_count(), 1);
         assert_eq!(report.refused_count(), 1);
         assert_eq!(report.blocking_count(), 3);
@@ -664,7 +669,7 @@ example.com {
 
         let rendered = report.render();
         assert!(rendered.contains("5 third-party module directive(s) found"));
-        assert!(rendered.contains("2 native, 1 tracked, 1 out-of-process, 1 refused"));
+        assert!(rendered.contains("3 native, 0 tracked, 1 out-of-process, 1 refused"));
         assert!(rendered.contains("github.com/mholt/caddy-l4"));
         assert!(rendered.contains("github.com/mholt/caddy-ratelimit"));
         assert!(rendered.contains("github.com/techknowlogick/caddy-s3browser"));
@@ -741,6 +746,7 @@ example.com {
     fn report_walker_pins_every_documented_nested_scope() {
         let source = r#"
 {
+    filesystem assets s3 my-bucket
     storage s3 certs
     dns ovh token
     geoip2 {
@@ -807,6 +813,7 @@ example.com {
         let report = report_source(source, None).expect("report walks every documented scope");
         let rendered = report.render();
         for expected in [
+            "github.com/sagikazarmark/caddy-fs-s3",
             "github.com/ss098/certmagic-s3",
             "github.com/caddy-dns",
             "dns exec <command>",

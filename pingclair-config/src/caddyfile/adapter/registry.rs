@@ -154,6 +154,7 @@ const fn recognised(name: &'static str) -> Spec {
     }
 }
 
+#[allow(dead_code)]
 const fn plugin_tracked(name: &'static str, package: &'static str, issue: u32) -> Spec {
     Spec {
         name,
@@ -430,12 +431,18 @@ pub(super) static DIRECTIVES: &[Spec] = &[
         "trusted_proxies",
         "Client IP extraction is configured globally with `trusted_proxies` (including `trusted_proxies cloudflare`) and `client_ip_headers`.",
     ),
-    plugin_tracked(
+    plugin_native(
         "s3browser",
         "github.com/techknowlogick/caddy-s3browser",
-        367,
+        "file_server",
+        "Pingclair serves read-only S3-compatible buckets with directory browsing via global `filesystem <name> s3` and `file_server { fs <name>; browse }`.",
     ),
-    plugin_tracked("s3proxy", "github.com/lindenlab/caddy-s3-proxy", 367),
+    plugin_native(
+        "s3proxy",
+        "github.com/lindenlab/caddy-s3-proxy",
+        "file_server",
+        "Pingclair serves read-only S3-compatible buckets natively via global `filesystem <name> s3` and `file_server { fs <name> }`.",
+    ),
     plugin_out_of_process(
         "sablier",
         "github.com/sablierapp/sablier-caddy-plugin",
@@ -706,6 +713,18 @@ pub(super) static SUB_OPTIONS: &[PluginDiagnosticEntry] = &[
             status: ModuleStatus::Native {
                 directive: "dns route53",
                 reason: "Pingclair implements Amazon Route 53 DNS-01 natively via `dns route53 <access-key-id> <secret-access-key>` or block settings.",
+            },
+        },
+    },
+    PluginDiagnosticEntry {
+        name: "filesystem s3",
+        scope: DirectiveScope::SubOption,
+        support: Support::Implemented,
+        module: PluginModule {
+            package: "github.com/sagikazarmark/caddy-fs-s3",
+            status: ModuleStatus::Native {
+                directive: "filesystem s3",
+                reason: "Pingclair implements read-only S3-compatible virtual filesystems natively via `filesystem <name> s3`.",
             },
         },
     },
@@ -1319,12 +1338,14 @@ mod tests {
         crate::compile("example.com {\n    replace \"old\" \"new\"\n    respond \"ok\"\n}")
             .expect("replace must compile");
 
-        // 2. Tracked: names the package and tracking issue.
+        // 2. Native S3 replacement: `s3browser` directs operators to `filesystem <name> s3`
+        // + `file_server { fs <name>; browse }`.
         let s3_err = crate::compile("example.com {\n    s3browser\n}")
-            .expect_err("s3browser must fail")
+            .expect_err("s3browser must redirect to native file_server + filesystem s3")
             .to_string();
         assert!(s3_err.contains("github.com/techknowlogick/caddy-s3browser"));
-        assert!(s3_err.contains("#367"));
+        assert!(s3_err.contains("natively via `file_server`"));
+        assert!(s3_err.contains("filesystem <name> s3"));
 
         // 3. OutOfProcess: renders the actionable recipe for `security`,
         // `vulcain`, and `sablier`.

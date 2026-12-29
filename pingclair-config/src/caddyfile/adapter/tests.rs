@@ -1140,8 +1140,8 @@ mod fail_closed_tests {
             "got {missing_error}"
         );
 
-        // Unknown module fails validation naming built-in modules.
-        let module_error = compile_err(
+        // Declared S3 backend compiles when bucket is provided.
+        crate::compile(
             r#"{
                 filesystem remote s3 {
                     bucket demo
@@ -1152,9 +1152,26 @@ mod fail_closed_tests {
                     fs remote
                 }
             }"#,
+        )
+        .expect("declared s3 filesystem compiles");
+
+        // Unknown module fails validation naming built-in modules.
+        let module_error = compile_err(
+            r#"{
+                filesystem remote gcs {
+                    bucket demo
+                }
+            }
+            example.com {
+                file_server {
+                    fs remote
+                }
+            }"#,
         );
         assert!(
-            module_error.contains("s3") && module_error.contains("local"),
+            module_error.contains("gcs")
+                && module_error.contains("local")
+                && module_error.contains("s3"),
             "got {module_error}"
         );
 

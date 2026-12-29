@@ -131,6 +131,12 @@ impl StreamingFile {
             StreamSource::Reader(reader) => match reader.read_chunk(to_read).await? {
                 Some(chunk) => {
                     if chunk.is_empty() {
+                        if self.bytes_read < self.body_len {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "AsyncFileReader ended before declared Content-Length",
+                            ));
+                        }
                         return Ok(None);
                     }
                     if chunk.len() > to_read {
@@ -139,10 +145,33 @@ impl StreamingFile {
                             "AsyncFileReader returned more than max_bytes",
                         ));
                     }
-                    self.bytes_read += chunk.len() as u64;
+                    let next_bytes =
+                        self.bytes_read
+                            .checked_add(chunk.len() as u64)
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "AsyncFileReader byte counter overflowed",
+                                )
+                            })?;
+                    if next_bytes > self.body_len {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "AsyncFileReader returned more bytes than declared Content-Length",
+                        ));
+                    }
+                    self.bytes_read = next_bytes;
                     Ok(Some(chunk.to_vec()))
                 }
-                None => Ok(None),
+                None => {
+                    if self.bytes_read < self.body_len {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "AsyncFileReader ended before declared Content-Length",
+                        ));
+                    }
+                    Ok(None)
+                }
             },
         }
     }
@@ -278,6 +307,9 @@ impl FileServer {
 
         let metadata = match self.config.backend.stat(&file_path).await {
             Ok(m) if m.is_file() => m,
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
             _ => return Ok(None),
         };
 
@@ -291,7 +323,13 @@ impl FileServer {
         file_path: PathBuf,
         metadata: &crate::filesystem::FsMetadata,
     ) -> Result<StreamingFile> {
-        Self::open_stream_window(server, file_path, metadata, StreamWindow::whole_file()).await
+        // Bound the backend read to the stat'd length so an object that grew
+        // between HEAD and GET fails closed instead of silently truncating.
+        let window = StreamWindow {
+            length: Some(metadata.len()),
+            ..StreamWindow::whole_file()
+        };
+        Self::open_stream_window(server, file_path, metadata, window).await
     }
 
     /// 🪟 Opens a stream over part of a file, with the response metadata that

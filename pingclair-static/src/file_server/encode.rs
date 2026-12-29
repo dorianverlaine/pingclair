@@ -200,12 +200,16 @@ impl FileServer {
         &self,
         original_path: &std::path::Path,
         accept_encoding: Option<&str>,
-    ) -> Option<(
-        std::path::PathBuf,
-        crate::filesystem::FsMetadata,
-        &'static str,
-    )> {
-        let accept = accept_encoding?;
+    ) -> Result<
+        Option<(
+            std::path::PathBuf,
+            crate::filesystem::FsMetadata,
+            &'static str,
+        )>,
+    > {
+        let Some(accept) = accept_encoding else {
+            return Ok(None);
+        };
 
         for format in
             pingclair_core::encoding::ranked(accept, &self.config.precompressed, |f| f.encoding)
@@ -228,14 +232,18 @@ impl FileServer {
             // do — made a 500 MB `.br` a 500 MB allocation, and a sidecar is
             // exactly the case where the bytes on disk are already the response
             // body and never needed to be in memory at all.
-            if let Ok(metadata) = self.config.backend.stat(&sidecar).await
-                && metadata.is_file()
-            {
-                return Some((sidecar, metadata, format.encoding));
+            match self.config.backend.stat(&sidecar).await {
+                Ok(metadata) if metadata.is_file() => {
+                    return Ok(Some((sidecar, metadata, format.encoding)));
+                }
+                Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                    return Err(pingclair_core::Error::Io(err));
+                }
+                Ok(_) | Err(_) => {}
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// 🗜️ Reads a sidecar whole, for the buffered path.
@@ -246,9 +254,21 @@ impl FileServer {
         backend: &dyn crate::filesystem::Filesystem,
         sidecar: &std::path::Path,
         len: u64,
-    ) -> Option<Bytes> {
-        let opened = backend.open(sidecar, 0, Some(len)).await.ok()?;
-        opened.read_exact_bytes(len as usize).await.ok()
+    ) -> Result<Option<Bytes>> {
+        let opened = match backend.open(sidecar, 0, Some(len)).await {
+            Ok(opened) => opened,
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
+            Err(_) => return Ok(None),
+        };
+        match opened.read_exact_bytes(len as usize).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                Err(pingclair_core::Error::Io(err))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     // MARK: - Negotiation
