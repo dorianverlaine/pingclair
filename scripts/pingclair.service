@@ -1,8 +1,8 @@
 [Unit]
 Description=Pingclair High-Performance Web Server
 Documentation=https://pingclair.com/start/service/
-After=network-online.target
-Wants=network-online.target
+After=network-online.target pingclair.socket
+Wants=network-online.target pingclair.socket
 
 [Service]
 # 📣 `notify` rather than `simple`: with `simple`, systemd considers the unit
@@ -46,23 +46,31 @@ ExecStart=/usr/local/bin/pingclair run /etc/Pingclair/Pingclairfile
 # reloaded configuration did not take effect (#349). Direct `SIGUSR1` continues
 # to run the same reload path, and `SIGHUP` stays ignored.
 ExecReload=/usr/local/bin/pingclair service apply-reload
+# 🔌 Socket activation (`LISTEN_FDS`): weak `Wants=` keeps the service usable
+# without `pingclair.socket` (falling back to normal binds). With the socket
+# unit active, `systemctl restart pingclair` hands the open TCP and UDP sockets
+# straight to the replacement process with zero refused connections (#294).
+Sockets=pingclair.socket
 # ⏱️ No `ExecStop=` and no `TimeoutStopSec=` on purpose. `systemctl stop` and
 # `systemctl restart` send SIGTERM at once; the server stops accepting right
 # away, lets running requests finish for at most `grace_period` (default 30 s),
-# and exits as soon as they are done. A restart therefore refuses new
-# connections from that SIGTERM until the new process listens: tens of
-# milliseconds when nothing long is running, up to `grace_period` when a
-# download or event stream is. `systemctl reload` applies a new Pingclairfile
-# with no gap at all, and is the way to do it unless the file moves a
-# listener to another address, which only a restart can do. systemd's
-# own 90-second stop timeout stays as the backstop for a stop that hangs; a
-# `grace_period` longer than that needs `TimeoutStopSec=` raised in a drop-in.
+# and exits as soon as they are done. With `pingclair.socket` active, new
+# connections wait in the kernel backlog until the replacement process serves
+# them instead of being refused; without it, a restart briefly refuses new
+# connections until the new process binds. `systemctl reload` applies a new
+# Pingclairfile in place with no changeover at all. systemd's own 90-second
+# stop timeout stays as the backstop for a stop that hangs; a `grace_period`
+# longer than that needs `TimeoutStopSec=` raised in a drop-in.
 WorkingDirectory=/var/lib/pingclair
 
 # Restart Policy
 # 🛡️ Exit code 1 means failed startup (bad config, missing cert files, ...).
 # Do not restart automatically in that case — the process will only fail
-# again; an operator must fix the configuration first.
+# again; an operator must fix the configuration first. Note that while
+# `pingclair.socket` remains active, incoming traffic on 80/443 can still
+# socket-activate the service until systemd's `StartLimitBurst=` trips; use
+# `pc service stop` (or `systemctl stop pingclair.socket pingclair.service`)
+# to keep a broken unit stopped.
 Restart=on-failure
 RestartPreventExitStatus=1
 RestartSec=5s

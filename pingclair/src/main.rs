@@ -89,6 +89,9 @@ fn main() -> anyhow::Result<()> {
     // on a bad flag, which is the one thing that should happen before any
     // logging exists anyway.
     let cli = Cli::parse();
+    // 🔌 Harvest systemd socket-activation descriptors before spawning any thread
+    // (logging writer, Tokio, Pingora) so `remove_var` is single-threaded and safe.
+    systemd::harvest_listen_fds_from_env();
 
     // 🔊 A level this process is actually allowed to say something at.
     //

@@ -23,12 +23,14 @@ ROOT = Path(__file__).resolve().parents[2]
 FORBIDDEN_DEPENDENCY_NAMES = ("openssl-sys", "pingora-openssl", "native-tls")
 INHERIT_FIELDS = ("version", "edition", "license")
 SERVICE_UNIT_PATH = ROOT / "scripts" / "pingclair.service"
+SOCKET_UNIT_PATH = ROOT / "scripts" / "pingclair.socket"
 INSTALLER_PATH = ROOT / "scripts" / "install.sh"
 # 🧷 The installer has to work with no repository beside it, so the unit is
 # embedded rather than copied. This marker is what ties the embedded copy to
 # the canonical file; the heredoc itself is written with a quoted delimiter so
 # the shell cannot expand anything into it.
 INSTALLER_UNIT_MARKER = "cat > /etc/systemd/system/pingclair.service <<'EOF'"
+INSTALLER_SOCKET_MARKER = "cat > /etc/systemd/system/pingclair.socket <<'EOF'"
 INSTALLER_UNIT_TERMINATOR = "EOF"
 # 🔑 Lines the installed unit cannot get wrong. `ExecReload` must be the single
 # synchronous control client rather than async `kill`, and the restart policy
@@ -38,8 +40,15 @@ REQUIRED_UNIT_LINES = (
     "RuntimeDirectory=pingclair",
     "RuntimeDirectoryMode=0700",
     CANONICAL_EXEC_RELOAD,
+    "Sockets=pingclair.socket",
     "Restart=on-failure",
     "RestartPreventExitStatus=1",
+)
+REQUIRED_SOCKET_LINES = (
+    "ListenStream=80",
+    "ListenStream=443",
+    "ListenDatagram=443",
+    "WantedBy=sockets.target",
 )
 # 🚫 Directives the installed unit must not carry, each with the failure it
 # caused or would cause.
@@ -168,41 +177,64 @@ def unit_errors(text: str) -> list[str]:
     return errors
 
 
-def embedded_unit(install_sh: str) -> str | None:
-    """Return the unit `install.sh` writes standalone, or None when it is gone.
+FORBIDDEN_SOCKET_UNIT_PREFIXES = {
+    "PartOf=": "restarts the socket unit alongside the service and breaks zero-drop restarts (#294)",
+    "BindsTo=": "stops the socket unit when the service stops and breaks zero-drop restarts (#294)",
+    "StopWhenUnneeded=": "stops the socket unit between restarts and breaks zero-drop restarts (#294)",
+}
 
-    The block is read out of the script rather than executed, so this check
-    needs no root, no systemd, and no machine to install onto.
-    """
+
+def socket_unit_errors(text: str) -> list[str]:
+    """Return the invariants the canonical socket unit must keep."""
+    lines = active_unit_lines(text)
+    errors = [
+        f"the socket unit must contain `{line}`"
+        for line in REQUIRED_SOCKET_LINES
+        if line not in lines
+    ]
+    for line in lines:
+        for prefix, reason in FORBIDDEN_SOCKET_UNIT_PREFIXES.items():
+            if line.startswith(prefix):
+                errors.append(f"the socket unit must not carry `{line}`: {reason}")
+    return errors
+
+
+def embedded_block(install_sh: str, marker: str) -> str | None:
+    """Return one quoted heredoc embedded in `install.sh`, or None when absent."""
     lines = install_sh.splitlines(keepends=True)
-    marker = next(
-        (index for index, line in enumerate(lines) if INSTALLER_UNIT_MARKER in line),
+    index_found = next(
+        (index for index, line in enumerate(lines) if marker in line),
         None,
     )
-    if marker is None:
+    if index_found is None:
         return None
     body: list[str] = []
-    for line in lines[marker + 1 :]:
+    for line in lines[index_found + 1 :]:
         if line.rstrip("\n") == INSTALLER_UNIT_TERMINATOR:
             return "".join(body)
         body.append(line)
     return None
 
 
-def unit_parity_errors(canonical: str, install_sh: str) -> list[str]:
-    """Return why the standalone install path differs from the repository unit.
+def embedded_unit(install_sh: str) -> str | None:
+    """Return the unit `install.sh` writes standalone, or None when it is gone.
 
-    Two copies of one unit file is a duplication the house rules normally
-    delete; this one cannot be deleted, because the `curl | bash` install has
-    no repository beside it. It is therefore compared instead, and the first
-    line that differs is named so the fix is obvious.
+    The block is read out of the script rather than executed, so this check
+    needs no root, no systemd, and no machine to install onto.
     """
-    embedded = embedded_unit(install_sh)
+    return embedded_block(install_sh, INSTALLER_UNIT_MARKER)
+
+
+def parity_errors_for(
+    canonical: str,
+    install_sh: str,
+    marker: str,
+    label: str,
+) -> list[str]:
+    """Compare one canonical unit file against its embedded heredoc in `install.sh`."""
+    embedded = embedded_block(install_sh, marker)
     if embedded is None:
-        return [
-            f"no `{INSTALLER_UNIT_MARKER}` block: the standalone install path "
-            "cannot write a service unit"
-        ]
+        return [f"no `{marker}` block: the standalone install path cannot write {label}"]
     if embedded == canonical:
         return []
     expected = canonical.splitlines()
@@ -212,10 +244,30 @@ def unit_parity_errors(canonical: str, install_sh: str) -> list[str]:
         found = actual[index] if index < len(actual) else "<end of file>"
         if wanted != found:
             return [
-                f"the embedded unit differs from scripts/pingclair.service at "
+                f"the embedded {label} differs from {label} at "
                 f"line {index + 1}: expected {wanted!r}, found {found!r}"
             ]
-    return ["the embedded unit differs from scripts/pingclair.service"]
+    return [f"the embedded {label} differs from {label}"]
+
+
+def unit_parity_errors(canonical: str, install_sh: str) -> list[str]:
+    """Return why the standalone install path differs from the repository unit."""
+    return parity_errors_for(
+        canonical,
+        install_sh,
+        INSTALLER_UNIT_MARKER,
+        "scripts/pingclair.service",
+    )
+
+
+def socket_parity_errors(canonical: str, install_sh: str) -> list[str]:
+    """Return why the standalone install path differs from the repository socket unit."""
+    return parity_errors_for(
+        canonical,
+        install_sh,
+        INSTALLER_SOCKET_MARKER,
+        "scripts/pingclair.socket",
+    )
 
 
 def cargo_manifests() -> list[Path]:
@@ -235,13 +287,17 @@ def main() -> int:
         )
         if errors:
             failures[str(manifest.relative_to(ROOT))] = errors
+    installer_text = INSTALLER_PATH.read_text(encoding="utf-8")
     unit = SERVICE_UNIT_PATH.read_text(encoding="utf-8")
     unit_problems = unit_errors(unit)
     if unit_problems:
         failures[str(SERVICE_UNIT_PATH.relative_to(ROOT))] = unit_problems
-    parity_problems = unit_parity_errors(
-        unit,
-        INSTALLER_PATH.read_text(encoding="utf-8"),
+    socket_unit = SOCKET_UNIT_PATH.read_text(encoding="utf-8")
+    socket_problems = socket_unit_errors(socket_unit)
+    if socket_problems:
+        failures[str(SOCKET_UNIT_PATH.relative_to(ROOT))] = socket_problems
+    parity_problems = unit_parity_errors(unit, installer_text) + socket_parity_errors(
+        socket_unit, installer_text
     )
     if parity_problems:
         failures[str(INSTALLER_PATH.relative_to(ROOT))] = parity_problems

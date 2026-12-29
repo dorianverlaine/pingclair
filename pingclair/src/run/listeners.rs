@@ -58,10 +58,72 @@ fn should_enable_http3(
     !requires_proxy_protocol && explicit_h3.unwrap_or(http3_globally_enabled)
 }
 
+/// 🔌 Wraps a Pingora listening service with one pre-bound systemd descriptor
+/// so `Service::start_service` adopts it directly without re-binding.
+#[cfg(unix)]
+struct PreboundListeningService<A> {
+    inner: pingora_core::services::listening::Service<A>,
+    address: String,
+    listener: Option<std::net::TcpListener>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl<A: pingora_core::apps::ServerApp + Send + Sync + 'static> pingora_core::services::Service
+    for PreboundListeningService<A>
+{
+    async fn start_service(
+        &mut self,
+        _fds: Option<pingora_core::server::ListenFds>,
+        shutdown: pingora_core::server::ShutdownWatch,
+        listeners_per_fd: usize,
+    ) {
+        use std::os::fd::IntoRawFd;
+
+        let mut fds = pingora_core::server::Fds::new();
+        if self
+            .inner
+            .listen_addresses()
+            .is_some_and(|addrs| addrs.contains(&self.address))
+            && let Some(listener) = self.listener.take()
+        {
+            // 🔌 Pingora 0.9.1 takes ownership of this fd inside `listeners::l4::from_raw_fd`.
+            fds.add(self.address.clone(), listener.into_raw_fd());
+        }
+        self.inner
+            .start_service(
+                Some(Arc::new(parking_lot::Mutex::new(fds))),
+                shutdown,
+                listeners_per_fd,
+            )
+            .await;
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn threads(&self) -> Option<usize> {
+        self.inner.threads()
+    }
+
+    fn runtime_opts_override(
+        &self,
+        global: &pingora_core::server::RuntimeOpts,
+    ) -> Option<pingora_core::server::RuntimeOpts> {
+        self.inner.runtime_opts_override(global)
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        self.inner.listen_addresses()
+    }
+}
+
 /// 🛡️ Probes, configures and registers one Pingora service per address.
 pub(super) fn register(
     server: &mut pingora::server::Server,
     inputs: ListenerInputs<'_>,
+    inherited: &mut crate::systemd::InheritedSockets,
 ) -> anyhow::Result<BoundListeners> {
     let ListenerInputs {
         port_proxies,
@@ -146,7 +208,8 @@ pub(super) fn register(
                 );
             }
 
-            // 🛡️ Bind each address here before remaining startup steps run.
+            // 🛡️ Claim an inherited systemd socket when present; otherwise bind
+            // a probe socket before remaining startup steps run.
             //
             // 🤡 Without this probe, a taken port panics inside Pingora's
             // service runtime (`Failed to build listeners: … Address already in
@@ -154,14 +217,16 @@ pub(super) fn register(
             // `listener_reservations` until immediately before `server.run(...)`
             // so another process cannot steal the port during Layer 4, HTTP/3,
             // admin, or control-socket initialization. PROXY-protocol listeners
-            // drop the probe right here because their ingress binds `addr`
-            // directly a few lines below.
-            let probe = std::net::TcpListener::bind(addr)
-                .map_err(|error| anyhow::anyhow!("failed to bind {addr}: {error}"))?;
-            if internal_address.is_some() {
-                drop(probe);
-            } else {
-                listener_reservations.push(probe);
+            // hand their inherited or newly bound socket directly to `run_ingress`.
+            let inherited_public = inherited.take_tcp(addr)?;
+            if inherited_public.is_none() {
+                let probe = std::net::TcpListener::bind(addr)
+                    .map_err(|error| anyhow::anyhow!("failed to bind {addr}: {error}"))?;
+                if internal_address.is_some() {
+                    drop(probe);
+                } else {
+                    listener_reservations.push(probe);
+                }
             }
 
             // 🔐 Explicit TLS configuration supports HTTPS and H3 on non-standard ports.
@@ -216,7 +281,7 @@ pub(super) fn register(
                         tls_enabled = true;
                     }
                     Err(e) => {
-                        tracing::error!("❌ Failed to create TlsSettings for {}: {}", addr, e);
+                        anyhow::bail!("failed to create TlsSettings for {addr}: {e}");
                     }
                 }
 
@@ -281,9 +346,12 @@ pub(super) fn register(
                             .ok()
                     });
                 if let Some(socket_addr) = h3_address {
-                    let socket = pingclair_proxy::quic::bind_udp(socket_addr).map_err(|error| {
-                        anyhow::anyhow!("failed to bind HTTP/3 (UDP) on {addr}: {error}")
-                    })?;
+                    let socket = match inherited.take_udp(socket_addr)? {
+                        Some(socket) => socket,
+                        None => pingclair_proxy::quic::bind_udp(socket_addr).map_err(|error| {
+                            anyhow::anyhow!("failed to bind HTTP/3 (UDP) on {addr}: {error}")
+                        })?,
+                    };
                     https_ports.push((addr.clone(), socket_addr, socket));
                     http3_enabled = true;
                     proxy_logic.set_alt_svc(socket_addr.port(), h3_excluded_domains);
@@ -293,9 +361,12 @@ pub(super) fn register(
             }
 
             if let Some(internal_address) = internal_address {
-                let public_listener = std::net::TcpListener::bind(addr).map_err(|error| {
-                    anyhow::anyhow!("failed to bind PROXY protocol ingress on {addr}: {error}")
-                })?;
+                let public_listener = match inherited_public {
+                    Some(listener) => listener,
+                    None => std::net::TcpListener::bind(addr).map_err(|error| {
+                        anyhow::anyhow!("failed to bind PROXY protocol ingress on {addr}: {error}")
+                    })?,
+                };
                 let registry = proxy_logic.proxy_protocol_registry();
                 let trusted = proxy_logic.trusted_proxy_networks();
                 let blocked = blocked_client_networks.to_vec();
@@ -316,20 +387,40 @@ pub(super) fn register(
                         );
                     }
                 });
-            }
-            if let Some((reservation, _)) = internal_reservation {
-                listener_reservations.push(reservation);
-            }
+                if let Some((reservation, _)) = internal_reservation {
+                    listener_reservations.push(reservation);
+                }
+                tracing::info!(
+                    "   🌐 Server listening on {} (TLS: {}, HTTP/3: {})",
+                    addr,
+                    if tls_enabled { "enabled" } else { "disabled" },
+                    if http3_enabled { "enabled" } else { "disabled" }
+                );
+                server.add_service(service);
+            } else {
+                if let Some((reservation, _)) = internal_reservation {
+                    listener_reservations.push(reservation);
+                }
 
-            // Enhanced diagnostic logging for each binding
-            tracing::info!(
-                "   🌐 Server listening on {} (TLS: {}, HTTP/3: {})",
-                addr,
-                if tls_enabled { "enabled" } else { "disabled" },
-                if http3_enabled { "enabled" } else { "disabled" }
-            );
+                // Enhanced diagnostic logging for each binding
+                tracing::info!(
+                    "   🌐 Server listening on {} (TLS: {}, HTTP/3: {})",
+                    addr,
+                    if tls_enabled { "enabled" } else { "disabled" },
+                    if http3_enabled { "enabled" } else { "disabled" }
+                );
 
-            server.add_service(service);
+                #[cfg(unix)]
+                if let Some(listener) = inherited_public {
+                    server.add_service(PreboundListeningService {
+                        inner: service,
+                        address: service_address,
+                        listener: Some(listener),
+                    });
+                    continue;
+                }
+                server.add_service(service);
+            }
         }
     }
 

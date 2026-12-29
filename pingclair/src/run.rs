@@ -28,11 +28,11 @@
 //! `crate::fd_budget`, because neither is only a startup concern.
 
 use crate::certs::{eager_issuance_domains, h3_excluded_domains};
-use crate::listen::{bind_and_fold_listeners, can_bind_automatic_http_port};
+use crate::listen::{automatic_http_available_with_inherited, bind_and_fold_listeners};
 use crate::runtime_listeners::{
     RuntimeListeners, RuntimePublisherInputs, prepare_listener_policies,
 };
-use crate::systemd::notify_systemd_ready;
+use crate::systemd::{notify_systemd_ready, take_inherited_sockets};
 use parking_lot::RwLock;
 use pingclair_proxy::client_auth::PublishedListenerPolicy;
 use std::collections::HashMap;
@@ -173,6 +173,9 @@ pub(crate) fn run_server_with_adapter(
         );
     }
 
+    // 🔌 Consume systemd `LISTEN_FDS` descriptors harvested at the start of `main()`.
+    let mut inherited_sockets = take_inherited_sockets()?;
+
     // 🧮 Every Pingora knob is chosen deliberately; see `server_conf`.
     let (server_conf, grace_period_secs) = server_conf::build(&config);
 
@@ -204,10 +207,8 @@ pub(crate) fn run_server_with_adapter(
     // 🏗️ Startup and every later reload compile listener policy through this
     // same path. Trust files are read now; handshakes only load one published
     // generation and never parse configuration or PEM material.
-    let automatic_http_available = config.global.auto_https
-        != pingclair_core::config::AutoHttpsMode::Off
-        && config.servers.iter().any(|server| server.tls.is_some())
-        && can_bind_automatic_http_port(config.global.http_port);
+    let automatic_http_available =
+        automatic_http_available_with_inherited(&config, &inherited_sockets);
     // 🔌 Every site sits on its `bind` host, and one port is one socket: a
     // specific address that shares its port with a wildcard is served through
     // the wildcard from here on, so every listener
@@ -360,9 +361,10 @@ pub(crate) fn run_server_with_adapter(
             h3_excluded_domains: &h3_excluded_domains,
             bg_handle: &bg_handle,
         },
+        &mut inherited_sockets,
     )?;
 
-    crate::layer4::register(&mut server, &layer4)?;
+    crate::layer4::register(&mut server, &layer4, &mut inherited_sockets)?;
 
     // ⚠️ Every listener is known now, so this is the first point where the
     // descriptors the keepalive pools may hold can be compared with the limit.
@@ -447,7 +449,12 @@ pub(crate) fn run_server_with_adapter(
             publisher: Arc::clone(&config_publisher),
             policy: admin_policy,
         },
+        &mut inherited_sockets,
     )?;
+
+    // 🧹 Close any inherited descriptors no configured listener claimed before
+    // announcing readiness, so mismatched socket units cannot leak open ports.
+    inherited_sockets.close_unclaimed();
 
     // 🛑🔔 Claim every signal handler before the readiness announcement below.
     //

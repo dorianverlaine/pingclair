@@ -23,6 +23,7 @@ pub(super) struct AdminShared {
 pub(super) fn start(
     config: &pingclair_core::config::PingclairConfig,
     shared: AdminShared,
+    inherited: &mut crate::systemd::InheritedSockets,
 ) -> anyhow::Result<()> {
     if let Some(admin_config) = &config.admin
         && admin_config.enabled
@@ -55,8 +56,12 @@ pub(super) fn start(
         // this re-checks rather than panicking if one ever reaches here.
         let addr = pingclair_core::config::parse_listen_addr(&listen)
             .ok_or_else(|| anyhow::anyhow!("admin API address `{listen}` is not bindable"))?;
-        let admin_listener = std::net::TcpListener::bind(addr)
-            .map_err(|error| anyhow::anyhow!("failed to bind admin API on {listen}: {error}"))?;
+        let admin_listener = match inherited.take_tcp(&listen)? {
+            Some(listener) => listener,
+            None => std::net::TcpListener::bind(addr).map_err(|error| {
+                anyhow::anyhow!("failed to bind admin API on {listen}: {error}")
+            })?,
+        };
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("Failed to create admin runtime");
