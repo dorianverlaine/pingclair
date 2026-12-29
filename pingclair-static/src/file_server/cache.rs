@@ -224,7 +224,7 @@ impl FileServer {
                     &self.config.etag_file_extensions,
                     self.config.encode.gzip_level,
                 )
-                .await,
+                .await?,
             ));
         };
 
@@ -252,7 +252,7 @@ impl FileServer {
             &self.config.etag_file_extensions,
             self.config.encode.gzip_level,
         )
-        .await;
+        .await?;
         let _guard = self.meta_write.lock().unwrap_or_else(|e| e.into_inner());
         // Whoever published first wins; the double-check avoids rebuilding
         // the map after a concurrent miss already inserted the entry.
@@ -294,7 +294,7 @@ impl FileServer {
         size: u64,
         etag_file_extensions: &[String],
         gzip_level: u32,
-    ) -> FileMeta {
+    ) -> Result<FileMeta> {
         // 🧭 One place decides what a file's type is. This used to inline
         // exactly what `guess_mime_type` does, and the duplication is why
         // `mime.rs` carried a blanket `allow(dead_code)` — which then hid
@@ -310,7 +310,7 @@ impl FileServer {
         // mtime. Backends that supply neither mtime nor an ETag emit no tag
         // rather than inventing `"0-<size>"`.
         let supplied_etag = read_sidecar_etag(backend, file_path, etag_file_extensions)
-            .await
+            .await?
             .or_else(|| metadata.etag().and_then(parse_supplied_etag));
         let etags = if supplied_etag.is_some() || modified.is_some() {
             Some(EntityTags::derive(
@@ -326,7 +326,7 @@ impl FileServer {
         // 🛡️ Both values are the server's own ASCII, never file contents: the
         // media type comes from `mime_guess`'s static table (plus a fixed
         // charset suffix) and the date from `httpdate`'s fixed format.
-        FileMeta {
+        Ok(FileMeta {
             reservation: None,
             content_type: HeaderValue::try_from(mime_type)
                 .expect("a mime_guess media type is a valid header value"),
@@ -336,7 +336,7 @@ impl FileServer {
             content_length: HeaderValue::from(size),
             modified,
             accept_ranges: metadata.supports_ranges(),
-        }
+        })
     }
 
     // MARK: - Sidecar ETags
@@ -368,10 +368,10 @@ async fn read_sidecar_etag(
     backend: &dyn crate::filesystem::Filesystem,
     file_path: &Path,
     extensions: &[String],
-) -> Option<SidecarTag> {
+) -> Result<Option<SidecarTag>> {
     // 🕳️ The overwhelmingly common case: nothing configured, no syscall.
     if extensions.is_empty() {
-        return None;
+        return Ok(None);
     }
     for extension in extensions {
         let mut sidecar = file_path.as_os_str().to_owned();
@@ -381,8 +381,12 @@ async fn read_sidecar_etag(
         }
         sidecar.push(extension);
         let sidecar_path = PathBuf::from(sidecar);
-        let Ok(meta) = backend.stat(&sidecar_path).await else {
-            continue;
+        let meta = match backend.stat(&sidecar_path).await {
+            Ok(meta) => meta,
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
+            Err(_) => continue,
         };
         if !meta.is_file() {
             tracing::warn!(
@@ -400,19 +404,27 @@ async fn read_sidecar_etag(
             );
             continue;
         }
-        let Ok(opened) = backend
+        let opened = match backend
             .open(&sidecar_path, 0, Some(MAX_ETAG_SIDECAR_BYTES + 1))
             .await
-        else {
-            continue;
+        {
+            Ok(opened) => opened,
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
+            Err(_) => continue,
         };
         // 🛡️ Cap the read independently of `meta.len()` so a file growing
         // between `stat()` and reading cannot bypass the limit.
-        let Ok(buf) = opened
+        let buf = match opened
             .read_bounded((MAX_ETAG_SIDECAR_BYTES + 1) as usize)
             .await
-        else {
-            continue;
+        {
+            Ok(buf) => buf,
+            Err(err) if super::serve::is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
+            Err(_) => continue,
         };
         if buf.len() as u64 > MAX_ETAG_SIDECAR_BYTES {
             tracing::warn!(
@@ -437,14 +449,14 @@ async fn read_sidecar_etag(
         // build artifact take the file offline; emitting it would put an
         // invalid header on the wire.
         match parse_supplied_etag(trimmed) {
-            Some(tag) => return Some(tag),
+            Some(tag) => return Ok(Some(tag)),
             None => tracing::warn!(
                 sidecar = %sidecar_path.display(),
                 "🚫 Ignoring a sidecar ETag that is not a valid entity tag"
             ),
         }
     }
-    None
+    Ok(None)
 }
 
 impl FileServer {
@@ -719,7 +731,8 @@ mod meta_cache_tests {
             &[],
             5,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(
             header_text(cached.etags.as_ref().unwrap().for_coding(None)),
@@ -748,13 +761,15 @@ mod meta_cache_tests {
         let metadata = crate::filesystem::FsMetadata::from_std(&std::fs::metadata(&path).unwrap());
         let local = crate::filesystem::LocalFilesystem::new();
         let exts = vec!["etag".to_string()];
-        let derived =
-            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &[], 5).await;
+        let derived = FileServer::build_meta(&local, &path, &metadata, metadata.len(), &[], 5)
+            .await
+            .unwrap();
 
         // Normal quoted sidecar with surrounding whitespace.
         std::fs::write(&sidecar, b"  \"build-123\"  \n").unwrap();
-        let quoted =
-            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5).await;
+        let quoted = FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5)
+            .await
+            .unwrap();
         assert_eq!(
             header_text(quoted.etags.as_ref().unwrap().for_coding(None)),
             "\"build-123\""
@@ -762,8 +777,9 @@ mod meta_cache_tests {
 
         // Normal unquoted sidecar is quoted automatically.
         std::fs::write(&sidecar, b"build-456\n").unwrap();
-        let unquoted =
-            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5).await;
+        let unquoted = FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5)
+            .await
+            .unwrap();
         assert_eq!(
             header_text(unquoted.etags.as_ref().unwrap().for_coding(None)),
             "\"build-456\""
@@ -772,8 +788,9 @@ mod meta_cache_tests {
         // Oversized sidecar (> 4 KiB) is ignored and falls back to derived ETag.
         let oversized = format!("\"{}\"", "a".repeat(MAX_ETAG_SIDECAR_BYTES as usize));
         std::fs::write(&sidecar, oversized.as_bytes()).unwrap();
-        let fallback =
-            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5).await;
+        let fallback = FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5)
+            .await
+            .unwrap();
         assert_eq!(
             header_text(fallback.etags.as_ref().unwrap().for_coding(None)),
             header_text(derived.etags.as_ref().unwrap().for_coding(None))
@@ -783,7 +800,9 @@ mod meta_cache_tests {
         std::fs::remove_file(&sidecar).unwrap();
         std::fs::create_dir(&sidecar).unwrap();
         let dir_fallback =
-            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5).await;
+            FileServer::build_meta(&local, &path, &metadata, metadata.len(), &exts, 5)
+                .await
+                .unwrap();
         assert_eq!(
             header_text(dir_fallback.etags.as_ref().unwrap().for_coding(None)),
             header_text(derived.etags.as_ref().unwrap().for_coding(None))

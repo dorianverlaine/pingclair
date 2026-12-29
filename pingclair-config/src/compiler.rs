@@ -4129,7 +4129,7 @@ fn validate_matchers_under(handler: &HandlerConfig) -> CompileResult<()> {
 }
 
 /// 🗂️ Built-in filesystem backend modules supported by this build.
-const BUILTIN_FILESYSTEM_MODULES: &[&str] = &["local"];
+const BUILTIN_FILESYSTEM_MODULES: &[&str] = pingclair_core::config::BUILTIN_FILESYSTEM_MODULES;
 
 /// 🛡️ Validates every named backend declared under `global.filesystems`.
 fn validate_global_filesystems(
@@ -4139,76 +4139,8 @@ fn validate_global_filesystems(
     >,
 ) -> CompileResult<()> {
     for (name, cfg) in filesystems {
-        if name.is_empty()
-            || name.contains(char::is_whitespace)
-            || name.contains('{')
-            || name.contains('}')
-        {
-            return Err(CompileError::InvalidServer {
-                message: format!(
-                    "filesystem name `{name}` must be non-empty and contain no whitespace or braces"
-                ),
-            });
-        }
-        match cfg.module.as_str() {
-            "local" => {
-                if cfg.arguments.len() > 1 {
-                    return Err(CompileError::InvalidServer {
-                        message: format!(
-                            "filesystem `{name}` (module `local`) accepts at most 1 positional root argument, got {}",
-                            cfg.arguments.len()
-                        ),
-                    });
-                }
-                let mut root_option: Option<&str> = None;
-                for (key, values) in &cfg.options {
-                    match key.as_str() {
-                        "root" => {
-                            let [value] = values.as_slice() else {
-                                return Err(CompileError::InvalidServer {
-                                    message: format!(
-                                        "filesystem `{name}` option `root` requires exactly 1 argument, got {}",
-                                        values.len()
-                                    ),
-                                });
-                            };
-                            root_option = Some(value.as_str());
-                        }
-                        other => {
-                            return Err(CompileError::InvalidServer {
-                                message: format!(
-                                    "filesystem `{name}` (module `local`) does not recognize option `{other}`; valid options: `root`"
-                                ),
-                            });
-                        }
-                    }
-                }
-                if !cfg.arguments.is_empty() && root_option.is_some() {
-                    return Err(CompileError::InvalidServer {
-                        message: format!(
-                            "filesystem `{name}` (module `local`) sets `root` both positionally and inside the block; specify it once"
-                        ),
-                    });
-                }
-                if let Some(root) = cfg.arguments.first().map(String::as_str).or(root_option)
-                    && root.trim().is_empty()
-                {
-                    return Err(CompileError::InvalidServer {
-                        message: format!(
-                            "filesystem `{name}` (module `local`) root path must not be empty"
-                        ),
-                    });
-                }
-            }
-            other => {
-                return Err(CompileError::InvalidServer {
-                    message: format!(
-                        "filesystem `{name}` uses unknown module `{other}`; built-in modules in this build: {}",
-                        BUILTIN_FILESYSTEM_MODULES.join(", ")
-                    ),
-                });
-            }
-        }
+        pingclair_core::config::validate_filesystem_backend_config(name, cfg)
+            .map_err(|message| CompileError::InvalidServer { message })?;
     }
     Ok(())
 }

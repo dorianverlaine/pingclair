@@ -219,7 +219,7 @@ impl FileServer {
         // is what a conditional request compares against.
         if !self.config.precompressed.is_empty()
             && let Some((sidecar, metadata, encoding)) =
-                self.try_precompressed(file_path, accept_encoding).await
+                self.try_precompressed(file_path, accept_encoding).await?
         {
             let sidecar_meta = self.file_meta(&sidecar, &metadata).await?;
             return Ok(self.declared_etag(

@@ -94,6 +94,10 @@ mod canonical_redirect;
 #[path = "h3_end_to_end/preconditions.rs"]
 mod preconditions;
 
+// ☁️ Read-only S3 `filesystem` backend parity over QUIC/H3.
+#[path = "h3_end_to_end/s3_filesystem.rs"]
+mod s3_filesystem;
+
 // 🛑 `GOAWAY` and the running request during a graceful stop.
 #[path = "h3_end_to_end/goaway.rs"]
 mod goaway;

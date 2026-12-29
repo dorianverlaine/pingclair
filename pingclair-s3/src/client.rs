@@ -174,6 +174,10 @@ pub enum S3Error {
     PreconditionFailed,
     #[error("S3 object not found (HTTP 404)")]
     NotFound,
+    #[error("S3 byte range not satisfiable (HTTP 416)")]
+    RangeNotSatisfiable,
+    #[error("S3 response body truncated from {target}")]
+    IncompleteBody { target: String },
     #[error("S3 transport error for {target}: {message}")]
     Transport { target: String, message: String },
     #[error("S3 request to {target} timed out")]
@@ -207,6 +211,7 @@ pub struct HeadObjectOutput {
     pub content_length: Option<u64>,
     pub etag: Option<String>,
     pub content_type: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 /// 📦 Buffered object payload returned by [`S3Client::get_object`].
@@ -215,6 +220,7 @@ pub struct GetObjectOutput {
     pub body: Vec<u8>,
     pub etag: Option<String>,
     pub content_type: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 /// 🌊 Streaming object response returned by [`S3Client::get_object_stream`].
@@ -223,13 +229,63 @@ pub struct GetObjectStreamOutput {
     pub content_length: Option<u64>,
     pub etag: Option<String>,
     pub content_type: Option<String>,
+    pub last_modified: Option<String>,
     pub body: Incoming,
+    pub target: String,
+}
+
+impl GetObjectStreamOutput {
+    /// 🌊 Reads the next non-empty data frame from the response body, ignoring
+    /// empty data frames and trailers.
+    pub async fn next_data_chunk(&mut self) -> Result<Option<Bytes>, S3Error> {
+        loop {
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Ok(Some(data));
+                    }
+                }
+                Some(Err(err)) => {
+                    if is_incomplete_body_error(&err) {
+                        return Err(S3Error::IncompleteBody {
+                            target: self.target.clone(),
+                        });
+                    }
+                    return Err(S3Error::Transport {
+                        target: self.target.clone(),
+                        message: err.to_string(),
+                    });
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+/// Checks whether a Hyper body read error represents a truncated HTTP body.
+fn is_incomplete_body_error(err: &hyper::Error) -> bool {
+    if err.is_incomplete_message() {
+        return true;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// 📄 One bounded page returned by [`S3Client::list_objects_v2`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListObjectsPage {
     pub keys: Vec<String>,
+    pub common_prefixes: Vec<String>,
     pub next_continuation_token: Option<String>,
 }
 
@@ -275,9 +331,9 @@ impl S3Client {
     /// Builds a validated S3 client using an explicit rustls crypto provider.
     pub fn new(config: S3ClientConfig) -> Result<Self, S3Error> {
         let bucket = config.bucket.trim().to_string();
-        if bucket.is_empty() || bucket.contains('/') || bucket.contains('\\') {
+        if !is_valid_bucket_name(&bucket) {
             return Err(S3Error::Config(
-                "bucket must be a non-empty name without slashes".into(),
+                "bucket must be a non-empty ASCII name without slashes, query/fragment delimiters, or whitespace".into(),
             ));
         }
 
@@ -341,6 +397,11 @@ impl S3Client {
         })
     }
 
+    /// Returns the configured per-request/frame timeout budget.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// 🔎 Checks whether an object exists and returns its headers.
     pub async fn head_object(&self, key: &str) -> Result<Option<HeadObjectOutput>, S3Error> {
         let (canonical_uri, uri, target) = self.object_target(key, &[])?;
@@ -360,6 +421,7 @@ impl S3Client {
                 content_length: parse_content_length(resp.headers()),
                 etag: header_string(resp.headers(), http::header::ETAG),
                 content_type: header_string(resp.headers(), http::header::CONTENT_TYPE),
+                last_modified: header_string(resp.headers(), http::header::LAST_MODIFIED),
             })),
             StatusCode::NOT_FOUND => Ok(None),
             _ => Err(self.read_error_response(resp, target).await),
@@ -388,6 +450,7 @@ impl S3Client {
             StatusCode::OK => {
                 let etag = header_string(resp.headers(), http::header::ETAG);
                 let content_type = header_string(resp.headers(), http::header::CONTENT_TYPE);
+                let last_modified = header_string(resp.headers(), http::header::LAST_MODIFIED);
                 if let Some(len) = parse_content_length(resp.headers())
                     && len > max_bytes as u64
                 {
@@ -399,6 +462,7 @@ impl S3Client {
                     body,
                     etag,
                     content_type,
+                    last_modified,
                 }))
             }
             StatusCode::NOT_FOUND => Ok(None),
@@ -411,6 +475,29 @@ impl S3Client {
         &self,
         key: &str,
     ) -> Result<Option<GetObjectStreamOutput>, S3Error> {
+        self.get_object_stream_range(key, None).await
+    }
+
+    /// 🌊 Opens an object (or a signed byte range `Some((offset, maybe_len))`)
+    /// as a streaming HTTP response body.
+    ///
+    /// When a range is requested and the endpoint ignores `Range` by answering
+    /// `200 OK`, only an aligned `offset == 0` response whose declared length
+    /// matches `maybe_len` (when bounded) is accepted; any unaligned or
+    /// oversized `200 OK` fails closed so wrong bytes cannot be spliced.
+    pub async fn get_object_stream_range(
+        &self,
+        key: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<Option<GetObjectStreamOutput>, S3Error> {
+        let range_header = match range {
+            None => None,
+            Some((offset, maybe_len)) => Some(format_byte_range_header(offset, maybe_len)?),
+        };
+        let extra: Vec<(&str, &str)> = match range_header.as_deref() {
+            Some(value) => vec![("range", value)],
+            None => Vec::new(),
+        };
         let (canonical_uri, uri, target) = self.object_target(key, &[])?;
         let resp = self
             .send_signed(
@@ -420,22 +507,65 @@ impl S3Client {
                 uri,
                 &target,
                 Bytes::new(),
-                &[],
+                &extra,
             )
             .await?;
-        match resp.status() {
-            StatusCode::OK => {
+        let status = resp.status();
+        match (range, status) {
+            (_, StatusCode::NOT_FOUND) => Ok(None),
+            (Some(_), StatusCode::RANGE_NOT_SATISFIABLE) => Err(S3Error::RangeNotSatisfiable),
+            (None, StatusCode::OK) => {
                 let content_length = parse_content_length(resp.headers());
                 let etag = header_string(resp.headers(), http::header::ETAG);
                 let content_type = header_string(resp.headers(), http::header::CONTENT_TYPE);
+                let last_modified = header_string(resp.headers(), http::header::LAST_MODIFIED);
                 Ok(Some(GetObjectStreamOutput {
                     content_length,
                     etag,
                     content_type,
+                    last_modified,
                     body: resp.into_body(),
+                    target,
                 }))
             }
-            StatusCode::NOT_FOUND => Ok(None),
+            (Some((offset, maybe_len)), StatusCode::PARTIAL_CONTENT) => {
+                if let Some(raw_cr) = header_string(resp.headers(), http::header::CONTENT_RANGE) {
+                    validate_content_range(&raw_cr, offset, maybe_len, &target)?;
+                }
+                let content_length = parse_content_length(resp.headers());
+                let etag = header_string(resp.headers(), http::header::ETAG);
+                let content_type = header_string(resp.headers(), http::header::CONTENT_TYPE);
+                let last_modified = header_string(resp.headers(), http::header::LAST_MODIFIED);
+                Ok(Some(GetObjectStreamOutput {
+                    content_length,
+                    etag,
+                    content_type,
+                    last_modified,
+                    body: resp.into_body(),
+                    target,
+                }))
+            }
+            (Some((offset, maybe_len)), StatusCode::OK) => {
+                let content_length = parse_content_length(resp.headers());
+                if offset == 0 && (maybe_len.is_none() || content_length == maybe_len) {
+                    let etag = header_string(resp.headers(), http::header::ETAG);
+                    let content_type = header_string(resp.headers(), http::header::CONTENT_TYPE);
+                    let last_modified = header_string(resp.headers(), http::header::LAST_MODIFIED);
+                    Ok(Some(GetObjectStreamOutput {
+                        content_length,
+                        etag,
+                        content_type,
+                        last_modified,
+                        body: resp.into_body(),
+                        target,
+                    }))
+                } else {
+                    Err(S3Error::Transport {
+                        target,
+                        message: "S3 endpoint ignored Range header and returned HTTP 200".into(),
+                    })
+                }
+            }
             _ => Err(self.read_error_response(resp, target).await),
         }
     }
@@ -500,11 +630,27 @@ impl S3Client {
         max_keys: u16,
         continuation_token: Option<&str>,
     ) -> Result<ListObjectsPage, S3Error> {
+        self.list_objects_v2_delimited(prefix, None, max_keys, continuation_token)
+            .await
+    }
+
+    /// 📄 Lists one bounded `ListObjectsV2` page for `prefix` with an optional
+    /// hierarchy delimiter (such as `Some("/")`) to populate `common_prefixes`.
+    pub async fn list_objects_v2_delimited(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        max_keys: u16,
+        continuation_token: Option<&str>,
+    ) -> Result<ListObjectsPage, S3Error> {
         let clamped = max_keys.clamp(1, 1000);
         let max_keys_str = clamped.to_string();
         let mut query: Vec<(&str, &str)> = vec![("list-type", "2"), ("max-keys", &max_keys_str)];
         if !prefix.is_empty() {
             query.push(("prefix", prefix));
+        }
+        if let Some(delim) = delimiter.filter(|d| !d.is_empty()) {
+            query.push(("delimiter", delim));
         }
         if let Some(token) = continuation_token {
             query.push(("continuation-token", token));
@@ -878,6 +1024,78 @@ fn parse_content_length(headers: &http::HeaderMap) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
+fn is_valid_bucket_name(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && bucket.is_ascii()
+        && !bucket.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '/' | '\\' | '?' | '#' | '@' | ':' | '%')
+        })
+}
+
+fn validate_content_range(
+    raw: &str,
+    expected_start: u64,
+    expected_len: Option<u64>,
+    target: &str,
+) -> Result<(), S3Error> {
+    let spec = raw
+        .trim()
+        .strip_prefix("bytes ")
+        .ok_or_else(|| S3Error::Transport {
+            target: target.to_string(),
+            message: "S3 206 response carried invalid Content-Range unit".into(),
+        })?;
+    let (range_part, _total) = spec.split_once('/').ok_or_else(|| S3Error::Transport {
+        target: target.to_string(),
+        message: "S3 206 response carried malformed Content-Range".into(),
+    })?;
+    let (start_s, end_s) = range_part
+        .split_once('-')
+        .ok_or_else(|| S3Error::Transport {
+            target: target.to_string(),
+            message: "S3 206 response carried malformed Content-Range bounds".into(),
+        })?;
+    let start = start_s.parse::<u64>().map_err(|_| S3Error::Transport {
+        target: target.to_string(),
+        message: "S3 206 response carried invalid Content-Range start".into(),
+    })?;
+    let end = end_s.parse::<u64>().map_err(|_| S3Error::Transport {
+        target: target.to_string(),
+        message: "S3 206 response carried invalid Content-Range end".into(),
+    })?;
+    if start != expected_start || end < start {
+        return Err(S3Error::Transport {
+            target: target.to_string(),
+            message: "S3 206 response Content-Range start did not match requested Range".into(),
+        });
+    }
+    if let Some(len) = expected_len {
+        let max_end = expected_start.saturating_add(len.saturating_sub(1));
+        if end > max_end {
+            return Err(S3Error::Transport {
+                target: target.to_string(),
+                message: "S3 206 response Content-Range exceeded requested Range".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn format_byte_range_header(offset: u64, maybe_len: Option<u64>) -> Result<String, S3Error> {
+    match maybe_len {
+        Some(0) => Err(S3Error::Config("zero-length byte range".into())),
+        Some(len) => {
+            let end = offset
+                .checked_add(len - 1)
+                .ok_or_else(|| S3Error::Config("byte range overflows u64".into()))?;
+            Ok(format!("bytes={offset}-{end}"))
+        }
+        None => Ok(format!("bytes={offset}-")),
+    }
+}
+
 fn header_string(headers: &http::HeaderMap, name: http::header::HeaderName) -> Option<String> {
     headers
         .get(name)
@@ -919,6 +1137,18 @@ mod tests {
     }
 
     #[test]
+    fn formats_and_validates_byte_range_headers() {
+        assert_eq!(format_byte_range_header(0, Some(10)).unwrap(), "bytes=0-9");
+        assert_eq!(
+            format_byte_range_header(100, Some(1)).unwrap(),
+            "bytes=100-100"
+        );
+        assert_eq!(format_byte_range_header(42, None).unwrap(), "bytes=42-");
+        assert!(format_byte_range_header(0, Some(0)).is_err());
+        assert!(format_byte_range_header(u64::MAX, Some(2)).is_err());
+    }
+
+    #[test]
     fn refuses_non_loopback_http_without_insecure_and_refuses_userinfo() {
         let creds = S3Credentials {
             access_key_id: MaskedSecret::new("k"),
@@ -950,5 +1180,22 @@ mod tests {
         })
         .expect_err("userinfo must be refused");
         assert!(err.to_string().contains("userinfo"));
+    }
+
+    #[test]
+    fn refuses_unsafe_bucket_names_and_mismatched_content_range() {
+        assert!(!is_valid_bucket_name("attacker.example?"));
+        assert!(!is_valid_bucket_name("bucket#frag"));
+        assert!(!is_valid_bucket_name("user@bucket"));
+        assert!(!is_valid_bucket_name("bucket:443"));
+        assert!(!is_valid_bucket_name("bucket%2f"));
+        assert!(!is_valid_bucket_name("bucket name"));
+        assert!(is_valid_bucket_name("my.valid-bucket_1"));
+
+        assert!(validate_content_range("bytes 10-19/100", 10, Some(10), "t").is_ok());
+        assert!(validate_content_range("bytes 0-5/6", 0, Some(10), "t").is_ok());
+        assert!(validate_content_range("bytes 0-9/100", 50, Some(10), "t").is_err());
+        assert!(validate_content_range("bytes 10-25/100", 10, Some(10), "t").is_err());
+        assert!(validate_content_range("items 10-19/100", 10, Some(10), "t").is_err());
     }
 }

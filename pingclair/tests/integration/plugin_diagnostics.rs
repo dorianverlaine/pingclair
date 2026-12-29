@@ -94,6 +94,16 @@ fn cli_list_modules_packages_reads_registry_packages() {
     );
     assert!(
         text.contains(
+            "pingclair.filesystems.s3 pingclair caddy_module=github.com/sagikazarmark/caddy-fs-s3"
+        ),
+        "expected s3 filesystem package_url and caddy_module in --packages output: {text}"
+    );
+    assert!(
+        text.contains("pingclair.filesystems.local pingclair\n"),
+        "expected local filesystem package in --packages output: {text}"
+    );
+    assert!(
+        text.contains(
             "pingclair.matchers.maxmind_geolocation pingclair caddy_module=github.com/porech/caddy-maxmind-geolocation"
         ),
         "expected maxmind_geolocation matcher package_url and caddy_module in --packages output: {text}"
@@ -194,6 +204,10 @@ fn cli_list_modules_packages_reads_registry_packages() {
         (
             "pingclair.ip_sources.cloudflare",
             "github.com/WeidiDeng/caddy-cloudflare-ip",
+        ),
+        (
+            "pingclair.filesystems.s3",
+            "github.com/sagikazarmark/caddy-fs-s3",
         ),
         (
             "pingclair.matchers.maxmind_geolocation",

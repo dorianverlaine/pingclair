@@ -189,6 +189,9 @@ impl FileServer {
         // Check metadata through the configured filesystem backend.
         let mut metadata = match self.config.backend.stat(&file_path).await {
             Ok(m) => m,
+            Err(err) if is_backend_failure(err.kind()) => {
+                return Err(pingclair_core::Error::Io(err));
+            }
             Err(_) => return Ok(None),
         };
 
@@ -246,7 +249,7 @@ impl FileServer {
                 vary_accept = true;
                 let preference = negotiate::PagePreference::from_headers(request.headers);
                 let twin = if preference.prefers_markdown() {
-                    self.markdown_twin(&file_path, metadata.is_dir()).await
+                    self.markdown_twin(&file_path, metadata.is_dir()).await?
                 } else {
                     None
                 };
@@ -311,12 +314,16 @@ impl FileServer {
                 }
                 // 📄 A regular file, not merely something that exists. Reusing
                 // the stat result avoids a second `stat` call when selected.
-                if let Ok(index_meta) = self.config.backend.stat(&index_path).await
-                    && index_meta.is_file()
-                {
-                    file_path = index_path;
-                    found_metadata = Some(index_meta);
-                    break;
+                match self.config.backend.stat(&index_path).await {
+                    Ok(index_meta) if index_meta.is_file() => {
+                        file_path = index_path;
+                        found_metadata = Some(index_meta);
+                        break;
+                    }
+                    Err(err) if is_backend_failure(err.kind()) => {
+                        return Err(pingclair_core::Error::Io(err));
+                    }
+                    Ok(_) | Err(_) => {}
                 }
             }
 
@@ -422,7 +429,7 @@ impl FileServer {
         // compression is never a range target — a compressed stream cannot
         // start at an arbitrary offset — so it stays out of this decision.
         let range_sidecar = if range.is_some() && !self.config.precompressed.is_empty() {
-            self.try_precompressed(&file_path, accept_encoding).await
+            self.try_precompressed(&file_path, accept_encoding).await?
         } else {
             None
         };
@@ -529,7 +536,7 @@ impl FileServer {
             // One whose range was satisfied over identity bytes must not
             // switch representations.
             None if range.is_none() && !self.config.precompressed.is_empty() => {
-                self.try_precompressed(&file_path, accept_encoding).await
+                self.try_precompressed(&file_path, accept_encoding).await?
             }
             None => None,
         };
@@ -583,7 +590,8 @@ impl FileServer {
                 return Ok(Some(ServedResponse::Stream(stream)));
             }
             let Some(precompressed_content) =
-                Self::read_precompressed(self.config.backend.as_ref(), &sidecar, sidecar_len).await
+                Self::read_precompressed(self.config.backend.as_ref(), &sidecar, sidecar_len)
+                    .await?
             else {
                 return Ok(None);
             };
@@ -820,7 +828,7 @@ impl FileServer {
         &self,
         file_path: &std::path::Path,
         is_dir: bool,
-    ) -> Option<(PathBuf, crate::filesystem::FsMetadata)> {
+    ) -> Result<Option<(PathBuf, crate::filesystem::FsMetadata)>> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if is_dir {
             candidates.push(file_path.join("index.md"));
@@ -836,13 +844,17 @@ impl FileServer {
             if self.config.hide.hides(&candidate) {
                 continue;
             }
-            if let Ok(metadata) = self.config.backend.stat(&candidate).await
-                && metadata.is_file()
-            {
-                return Some((candidate, metadata));
+            match self.config.backend.stat(&candidate).await {
+                Ok(metadata) if metadata.is_file() => {
+                    return Ok(Some((candidate, metadata)));
+                }
+                Err(err) if is_backend_failure(err.kind()) => {
+                    return Err(pingclair_core::Error::Io(err));
+                }
+                Ok(_) | Err(_) => {}
             }
         }
-        None
+        Ok(None)
     }
 
     /// Serve a file request, always buffered.
@@ -1036,6 +1048,15 @@ pub(super) enum RangeDecision {
     Unsatisfiable,
     /// Serve the whole file with `200`, as if no `Range` had been sent.
     Ignored,
+}
+
+/// 🔌 Distinguishes genuine absence from backend failures that must fail
+/// closed instead of appearing as `404` or falling through `pass_thru`.
+pub(super) fn is_backend_failure(kind: std::io::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 #[cfg(test)]

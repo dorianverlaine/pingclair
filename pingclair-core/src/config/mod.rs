@@ -6,6 +6,7 @@
 mod address_policy;
 mod bind;
 mod domain;
+mod filesystem;
 mod ip_ranges;
 mod jwt;
 mod layer4;
@@ -28,6 +29,10 @@ pub use domain::{
     normalize_cors_origin, normalize_domain_host, normalize_domain_pattern,
     normalize_host_matcher_entry, normalize_host_or_hostport, normalize_site_name,
     normalize_strict_domain_host,
+};
+pub use filesystem::{
+    BUILTIN_FILESYSTEM_MODULES, ValidatedFilesystemBackend, ValidatedS3FilesystemConfig,
+    validate_filesystem_backend_config,
 };
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
 pub use jwt::{CompiledJwtSpec, build_jwt_verifier_spec};

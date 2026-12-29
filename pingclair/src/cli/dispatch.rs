@@ -237,7 +237,8 @@ const FEATURES: [&str; 3] = ["http/1.1", "http/2", "http/3"];
 
 /// 🔌 Native Pingclair capabilities outside `http.handlers.*` that correspond
 /// to third-party Caddy modules in the adapter's diagnostic table.
-const NATIVE_PLUGIN_CAPABILITIES: [&str; 7] = [
+const NATIVE_PLUGIN_CAPABILITIES: [&str; 8] = [
+    "pingclair.filesystems.s3",
     "pingclair.geoip2",
     "pingclair.layer4",
     "pingclair.ip_sources.cloudflare",
@@ -248,7 +249,10 @@ const NATIVE_PLUGIN_CAPABILITIES: [&str; 7] = [
 ];
 
 /// 🛠️ Native Pingclair capabilities with no Caddy plugin counterpart.
-const PINGCLAIR_EXTRA_MODULES: [&str; 1] = ["pingclair.dns.providers.exec"];
+const PINGCLAIR_EXTRA_MODULES: [&str; 2] = [
+    "pingclair.dns.providers.exec",
+    "pingclair.filesystems.local",
+];
 
 /// 🧩 Every name `list-modules` prints, in the sorted order it prints them.
 ///
@@ -320,6 +324,7 @@ const MODULE_PACKAGE: &str = "pingclair";
 
 fn caddy_module(id: &str) -> Option<&'static str> {
     let registry_key = match id {
+        "pingclair.filesystems.s3" => Some("filesystem s3"),
         "pingclair.geoip2" => Some("geoip2"),
         "pingclair.handlers.geoip2_vars" => Some("geoip2_vars"),
         "pingclair.handlers.jwt" => Some("jwt"),
