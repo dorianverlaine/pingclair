@@ -78,7 +78,7 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Admin API address
+        /// Admin API address (`host:port` or `http://host:port`)
         #[arg(long, default_value = "127.0.0.1:2019")]
         address: String,
     },
@@ -92,7 +92,7 @@ pub(crate) enum Commands {
 
     /// Stop the running server through the Admin API, like `caddy stop`
     Stop {
-        /// Admin API address
+        /// Admin API address (`host:port` or `http://host:port`)
         #[arg(long, default_value = "127.0.0.1:2019")]
         address: String,
     },

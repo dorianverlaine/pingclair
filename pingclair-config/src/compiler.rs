@@ -2902,6 +2902,44 @@ fn validate_map_handler(handler: &HandlerConfig) -> CompileResult<()> {
     }
 }
 
+/// 🛡️ Validates FastCGI `split` extensions so both Caddyfile and JSON configs
+/// enforce the same rules.
+///
+/// Matching is byte-wise ASCII case-insensitive (`split_position` / `first_split`),
+/// and `php_fastcgi` turns each entry into a `*{extension}` path matcher.
+pub(crate) fn validate_fastcgi_split_path(split_path: &[String]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for split in split_path {
+        if !split.is_ascii() {
+            return Err(format!(
+                "split path `{split}` contains non-ASCII characters"
+            ));
+        }
+        if !split.starts_with('.')
+            || split.len() < 2
+            || split.contains("..")
+            || split.ends_with('.')
+        {
+            return Err(format!(
+                "split path `{split}` must start with `.`, be at least 2 characters, and not contain `..` or end with `.`"
+            ));
+        }
+        if split.bytes().any(|byte| {
+            matches!(byte, b'/' | b'\\' | b'*' | b'?')
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+        }) {
+            return Err(format!(
+                "split path `{split}` must not contain `/`, `\\`, `*`, `?`, whitespace, or control characters"
+            ));
+        }
+        if !seen.insert(split.to_ascii_lowercase()) {
+            return Err(format!("duplicate split path `{split}`"));
+        }
+    }
+    Ok(())
+}
+
 /// 🔤 Validates the map's destinations, defaults, and mapping rows.
 fn validate_map_config(config: &pingclair_core::config::MapConfig) -> CompileResult<()> {
     if config.source.trim().is_empty() {
@@ -3781,10 +3819,15 @@ fn validate_proxy_protection_handler(handler: &HandlerConfig) -> CompileResult<(
                 }
             }
 
-            if proxy.fastcgi.is_some() && proxy.proxy_protocol.is_some() {
-                return Err(CompileError::InvalidRoute {
-                    message: "fastcgi transport does not support proxy_protocol".to_string(),
-                });
+            if let Some(fastcgi) = &proxy.fastcgi {
+                if proxy.proxy_protocol.is_some() {
+                    return Err(CompileError::InvalidRoute {
+                        message: "fastcgi transport does not support proxy_protocol".to_string(),
+                    });
+                }
+                if let Err(message) = validate_fastcgi_split_path(&fastcgi.split_path) {
+                    return Err(CompileError::InvalidRoute { message });
+                }
             }
 
             let overload = &proxy.overload;

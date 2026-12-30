@@ -448,7 +448,7 @@ pub fn adapt_restricted(directives: Vec<Directive>) -> Result<Ast, AdapterError>
 
 /// 🏗️ Adapts already-expanded and single-site-coalesced directives into a
 /// typed AST, shared between normal compilation and `adapt --report`.
-pub(super) fn adapt_coalesced(expanded: Vec<Directive>) -> Result<Ast, AdapterError> {
+pub(crate) fn adapt_coalesced(expanded: Vec<Directive>) -> Result<Ast, AdapterError> {
     // Pass 2: Convert to typed AST
     let mut ast = Ast::default();
 

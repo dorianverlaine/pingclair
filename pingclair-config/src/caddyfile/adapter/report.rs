@@ -28,7 +28,11 @@ use pingclair_core::config::PingclairConfig;
 
 use super::registry::{self, DirectiveScope, ModuleStatus, PluginDiagnosticEntry, Support};
 use crate::FullCompileError;
-use crate::caddyfile::parser::caddy_ast::Directive;
+use crate::caddyfile::parser::caddy_ast::{Directive, TokenRun};
+
+/// Placeholder path substituted into `@matcher` definitions solely while
+/// probing a stripped AST copy for non-plugin compile errors.
+const STRIPPED_MATCHER_PATH: &str = "/__pingclair_report_stripped__";
 
 /// 📊 One distinct third-party module entry observed in a configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +229,12 @@ impl FindingCollector {
             .iter()
             .any(|finding| finding.entry.name == name)
     }
+
+    fn has_blocking_finding(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| finding.entry.support == Support::Plugin)
+    }
 }
 
 /// 🔎 Parses and expands one source through the shared adapter preprocessor,
@@ -270,13 +280,23 @@ pub fn report_source(
     };
 
     let (adapted, other_error) = match prep {
-        Ok(coalesced) => match adapt_and_validate_coalesced(coalesced) {
-            Ok(config) => (Some(config), None),
-            Err(error) => {
-                let error = wrap_in_file(name, error);
-                classify_compile_error(error, &collector)
+        Ok(coalesced) => {
+            let backup = collector.has_blocking_finding().then(|| coalesced.clone());
+            match adapt_and_validate_coalesced(coalesced) {
+                Ok(config) => (Some(config), None),
+                Err(error) => {
+                    let error = wrap_in_file(name, error);
+                    if is_suppressed_plugin_error(&error, &collector) {
+                        match backup {
+                            Some(coalesced) => probe_non_plugin_error(coalesced, name, &collector),
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, Some(error.to_string()))
+                    }
+                }
             }
-        },
+        }
         Err(msg) if msg.is_empty() => (None, None),
         Err(msg) => (None, Some(msg)),
     };
@@ -291,21 +311,34 @@ pub fn report_source(
 fn adapt_and_validate_coalesced(
     coalesced: Vec<Directive>,
 ) -> Result<PingclairConfig, FullCompileError> {
-    let ast = super::adapt_coalesced(coalesced)
-        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Adapt(error)))?;
-    let analyzed = crate::caddyfile::parser::SemanticAnalyzer::new()
-        .analyze(ast)
-        .map_err(|error| FullCompileError::Analyze(crate::AnalyzeError::Semantic(error)))?;
-    let config = crate::compile_ast(&analyzed)?;
+    let config = crate::compile_coalesced_unvalidated(coalesced)?;
     crate::compiler::validate_config(&config)?;
     Ok(config)
+}
+
+fn probe_non_plugin_error(
+    mut coalesced: Vec<Directive>,
+    name: Option<&Path>,
+    collector: &FindingCollector,
+) -> (Option<PingclairConfig>, Option<String>) {
+    if !strip_blocking_plugins_top_level(&mut coalesced) {
+        return (None, None);
+    }
+    match adapt_and_validate_coalesced(coalesced) {
+        Ok(_) => (None, None),
+        Err(error) => classify_compile_error(wrap_in_file(name, error), collector),
+    }
+}
+
+fn is_suppressed_plugin_error(error: &FullCompileError, collector: &FindingCollector) -> bool {
+    is_plugin_error(error) || is_covered_sub_option_error(error, collector)
 }
 
 fn classify_compile_error(
     error: FullCompileError,
     collector: &FindingCollector,
 ) -> (Option<PingclairConfig>, Option<String>) {
-    if is_plugin_error(&error) || is_covered_sub_option_error(&error, collector) {
+    if is_suppressed_plugin_error(&error, collector) {
         return (None, None);
     }
     (None, Some(error.to_string()))
@@ -344,7 +377,14 @@ pub fn report_files(
 
     let (adapted, other_error) = match crate::compile_multiple_files(paths) {
         Ok(config) => (Some(config), None),
-        Err(error) => classify_compile_error(error, &collector),
+        Err(error) if is_suppressed_plugin_error(&error, &collector) => {
+            if collector.has_blocking_finding() {
+                probe_non_plugin_files_error(paths, &collector)
+            } else {
+                (None, None)
+            }
+        }
+        Err(error) => (None, Some(error.to_string())),
     };
 
     Ok(PluginDiagnosticReport {
@@ -352,6 +392,51 @@ pub fn report_files(
         adapted,
         other_error,
     })
+}
+
+fn probe_non_plugin_files_error(
+    paths: &[impl AsRef<Path>],
+    collector: &FindingCollector,
+) -> (Option<PingclairConfig>, Option<String>) {
+    let mut stripped_any = false;
+    let mut configs = Vec::with_capacity(paths.len());
+    let mut discard = FindingCollector::default();
+    for path in paths {
+        let path = path.as_ref();
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) => return (None, Some(error.to_string())),
+        };
+        if path.extension().is_some_and(|ext| ext == "json") {
+            match crate::compile_source_unvalidated(&source, path) {
+                Ok(config) => configs.push((path.to_path_buf(), config)),
+                Err(error) => return classify_compile_error(error, collector),
+            }
+            continue;
+        }
+        let mut coalesced = match preprocess_source(&source, path.parent(), &mut discard) {
+            Ok(Ok(coalesced)) => coalesced,
+            Ok(Err(_)) => return (None, None),
+            Err(error) => {
+                return classify_compile_error(wrap_in_file(Some(path), error), collector);
+            }
+        };
+        stripped_any |= strip_blocking_plugins_top_level(&mut coalesced);
+        match crate::compile_coalesced_unvalidated(coalesced) {
+            Ok(config) => configs.push((path.to_path_buf(), config)),
+            Err(error) => {
+                return classify_compile_error(wrap_in_file(Some(path), error), collector);
+            }
+        }
+    }
+
+    if !stripped_any {
+        return (None, None);
+    }
+    match crate::merge_configs(configs, true) {
+        Ok(_) => (None, None),
+        Err(error) => classify_compile_error(error, collector),
+    }
 }
 
 fn wrap_in_file(name: Option<&Path>, error: FullCompileError) -> FullCompileError {
@@ -606,25 +691,255 @@ fn record_matcher_name(name: &str, collector: &mut FindingCollector) {
     }
 }
 
+fn is_transform_format(sub: &Directive) -> bool {
+    let is_direct_transform = sub.args.first().map(String::as_str) == Some("transform");
+    let is_wrapped_transform = sub.args.first().map(String::as_str) == Some("filter")
+        && sub.block.as_ref().is_some_and(|block| {
+            block.directives.iter().any(|inner| {
+                inner.name == "wrap" && inner.args.first().map(String::as_str) == Some("transform")
+            })
+        });
+    is_direct_transform || is_wrapped_transform
+}
+
 fn walk_log_block(directives: &[Directive], collector: &mut FindingCollector) {
     for sub in directives {
         if sub.name != "format" {
             continue;
         }
-        let is_direct_transform = sub.args.first().map(String::as_str) == Some("transform");
-        let is_wrapped_transform = sub.args.first().map(String::as_str) == Some("filter")
-            && sub.block.as_ref().is_some_and(|block| {
-                block.directives.iter().any(|inner| {
-                    inner.name == "wrap"
-                        && inner.args.first().map(String::as_str) == Some("transform")
-                })
-            });
-        if (is_direct_transform || is_wrapped_transform)
+        if is_transform_format(sub)
             && let Some(entry) = registry::sub_option("format transform")
         {
             collector.record(*entry);
         }
     }
+}
+
+fn is_blocking_sub_option(key: &str) -> bool {
+    registry::sub_option(key).is_some_and(|entry| entry.support == Support::Plugin)
+}
+
+fn is_blocking_global_option(name: &str) -> bool {
+    if let Some(spec) = registry::global_option(name) {
+        return spec.support == Support::Plugin;
+    }
+    registry::plugin_anywhere(name).is_some_and(|spec| spec.support == Support::Plugin)
+}
+
+fn is_blocking_site_directive(name: &str) -> bool {
+    if let Some(spec) = registry::directive(name) {
+        return spec.support == Support::Plugin;
+    }
+    registry::plugin_anywhere(name).is_some_and(|spec| spec.support == Support::Plugin)
+}
+
+fn is_blocking_matcher_name(name: &str) -> bool {
+    registry::matcher(name)
+        .or_else(|| registry::plugin_anywhere(name))
+        .or_else(|| registry::global_option(name))
+        .or_else(|| registry::directive(name))
+        .is_some_and(|spec| spec.support == Support::Plugin)
+}
+
+fn strip_blocking_plugins_top_level(directives: &mut [Directive]) -> bool {
+    let mut stripped = false;
+    for directive in directives {
+        if directive.name.is_empty() || directive.name == "global" || directive.name == "options" {
+            if let Some(block) = &mut directive.block {
+                stripped |= strip_blocking_plugins_global(&mut block.directives);
+            }
+        } else if let Some(block) = &mut directive.block {
+            stripped |= strip_blocking_plugins_site(&mut block.directives);
+        }
+    }
+    stripped
+}
+
+fn strip_blocking_plugins_global(directives: &mut Vec<Directive>) -> bool {
+    let mut stripped = false;
+    directives.retain_mut(|sub| {
+        if sub.name == "servers" {
+            if let Some(block) = &mut sub.block {
+                stripped |= strip_blocking_plugins_global(&mut block.directives);
+            }
+            return true;
+        }
+        if is_blocking_global_option(&sub.name) {
+            stripped = true;
+            return false;
+        }
+        let drop_sub = match sub.name.as_str() {
+            "trusted_proxies" if sub.args.first().map(String::as_str) == Some("cloudflare") => {
+                is_blocking_sub_option("trusted_proxies cloudflare")
+            }
+            "filesystem" if sub.args.get(1).map(String::as_str) == Some("s3") => {
+                is_blocking_sub_option("filesystem s3")
+            }
+            "storage" => match sub.args.first().map(String::as_str) {
+                Some("s3") => is_blocking_sub_option("storage s3"),
+                Some("redis") => is_blocking_sub_option("storage redis"),
+                _ => false,
+            },
+            "dns" | "acme_dns" => dns_sub_option_key(sub.args.first().map(String::as_str))
+                .is_some_and(is_blocking_sub_option),
+            "log" => {
+                if let Some(block) = &mut sub.block {
+                    stripped |= strip_blocking_plugins_log(&mut block.directives);
+                }
+                false
+            }
+            _ => false,
+        };
+        if drop_sub {
+            stripped = true;
+            return false;
+        }
+        true
+    });
+    stripped
+}
+
+fn strip_blocking_plugins_site(directives: &mut Vec<Directive>) -> bool {
+    let mut stripped = false;
+    directives.retain_mut(|sub| {
+        if sub.name.starts_with('@') {
+            stripped |= strip_blocking_matcher_definition(sub);
+            return true;
+        }
+        if is_blocking_site_directive(&sub.name) {
+            stripped = true;
+            return false;
+        }
+        match sub.name.as_str() {
+            "route" | "handle" | "handle_path" => {
+                if let Some(block) = &mut sub.block {
+                    stripped |= strip_blocking_plugins_site(&mut block.directives);
+                }
+            }
+            "handle_errors" => {
+                if let Some(block) = &mut sub.block {
+                    let inner_stripped = strip_blocking_plugins_site(&mut block.directives);
+                    stripped |= inner_stripped;
+                    // `adapt_handle_errors` refuses an empty block, so drop it only
+                    // when stripping removed its last directive.
+                    if inner_stripped && block.directives.is_empty() {
+                        return false;
+                    }
+                }
+            }
+            "intercept" | "reverse_proxy" => {
+                if let Some(block) = &mut sub.block {
+                    block.directives.retain_mut(|inner| {
+                        if inner.name == "handle_response"
+                            && let Some(hr_block) = &mut inner.block
+                        {
+                            let inner_stripped =
+                                strip_blocking_plugins_site(&mut hr_block.directives);
+                            stripped |= inner_stripped;
+                            // `parse_handle_response` refuses an empty block, so drop it only
+                            // when stripping removed its last directive.
+                            if inner_stripped && hr_block.directives.is_empty() {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+            "tls" => {
+                if let Some(block) = &mut sub.block {
+                    block.directives.retain(|inner| {
+                        if inner.name == "dns"
+                            && dns_sub_option_key(inner.args.first().map(String::as_str))
+                                .is_some_and(is_blocking_sub_option)
+                        {
+                            stripped = true;
+                            return false;
+                        }
+                        true
+                    });
+                }
+            }
+            "log" => {
+                if let Some(block) = &mut sub.block {
+                    stripped |= strip_blocking_plugins_log(&mut block.directives);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    stripped
+}
+
+fn strip_blocking_matcher_definition(d: &mut Directive) -> bool {
+    let mut stripped = false;
+    if let Some(block) = &mut d.block {
+        for sub in &mut block.directives {
+            stripped |= strip_blocking_single_matcher(sub);
+        }
+    } else if let Some(first) = d.args.first().map(String::as_str) {
+        if first == "not" {
+            if d.args
+                .get(1)
+                .is_some_and(|inner| is_blocking_matcher_name(inner))
+            {
+                d.args = vec!["not".into(), "path".into(), STRIPPED_MATCHER_PATH.into()];
+                d.tokens = TokenRun::synthetic();
+                stripped = true;
+            }
+        } else if is_blocking_matcher_name(first) {
+            d.args = vec!["path".into(), STRIPPED_MATCHER_PATH.into()];
+            d.tokens = TokenRun::synthetic();
+            stripped = true;
+        }
+    }
+    stripped
+}
+
+fn strip_blocking_single_matcher(d: &mut Directive) -> bool {
+    if d.name == "not" {
+        if let Some(block) = &mut d.block {
+            let mut stripped = false;
+            for inner in &mut block.directives {
+                stripped |= strip_blocking_single_matcher(inner);
+            }
+            return stripped;
+        } else if d
+            .args
+            .first()
+            .is_some_and(|inner| is_blocking_matcher_name(inner))
+        {
+            d.args = vec!["path".into(), STRIPPED_MATCHER_PATH.into()];
+            d.tokens = TokenRun::synthetic();
+            return true;
+        }
+        return false;
+    }
+
+    if is_blocking_matcher_name(&d.name) {
+        d.name = "path".into();
+        d.args = vec![STRIPPED_MATCHER_PATH.into()];
+        d.block = None;
+        d.tokens = TokenRun::synthetic();
+        return true;
+    }
+    false
+}
+
+fn strip_blocking_plugins_log(directives: &mut Vec<Directive>) -> bool {
+    let mut stripped = false;
+    directives.retain(|sub| {
+        if sub.name == "format"
+            && is_transform_format(sub)
+            && is_blocking_sub_option("format transform")
+        {
+            stripped = true;
+            return false;
+        }
+        true
+    });
+    stripped
 }
 
 #[cfg(test)]
@@ -744,73 +1059,80 @@ example.com {
 
     #[test]
     fn report_walker_pins_every_documented_nested_scope() {
-        let source = r#"
-{
+        let mmdb = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pingclair-core/tests/fixtures/combined_primary.mmdb");
+        let mmdb = mmdb.to_string_lossy();
+        let source = format!(
+            r#"
+{{
     filesystem assets s3 my-bucket
     storage s3 certs
     dns ovh token
-    geoip2 {
-        db_path /tmp/GeoLite2.mmdb
-    }
-    servers :443 {
+    geoip2 {{
+        db_path "{mmdb}"
+    }}
+    servers :443 {{
         trusted_proxies cloudflare
-    }
-    log {
-        format transform "{common_log}"
-    }
-}
+    }}
+    log access {{
+        format transform "{{common_log}}"
+    }}
+}}
 
-example.com {
-    tls {
+example.com {{
+    tls {{
         dns cloudflare cf-token
-    }
-    @geo {
-        not {
-            maxmind_geolocation {
-                db_path /tmp/GeoLite2.mmdb
+    }}
+    @geo {{
+        not {{
+            maxmind_geolocation {{
+                db_path "{mmdb}"
                 allow_countries US
-            }
-        }
-    }
-    @inline {
-        not {
-            maxmind_geolocation {
-                db_path /tmp/GeoLite2.mmdb
+            }}
+        }}
+    }}
+    @inline {{
+        not {{
+            maxmind_geolocation {{
+                db_path "{mmdb}"
                 allow_countries US
-            }
-        }
-    }
-    route {
-        handle @geo {
-            jwt {
+            }}
+        }}
+    }}
+    route {{
+        handle @geo {{
+            jwt {{
                 jwks_url https://id.example.com/.well-known/jwks.json
-            }
-        }
-        handle_path /legacy/* {
+                issuer https://id.example.com
+                audience https://example.com
+            }}
+        }}
+        handle_path /legacy/* {{
             replace "old" "new"
-        }
-    }
-    handle_errors {
+        }}
+    }}
+    handle_errors {{
         webhook
-    }
-    reverse_proxy 127.0.0.1:8080 {
-        handle_response {
+    }}
+    reverse_proxy 127.0.0.1:8080 {{
+        handle_response {{
             vulcain
-        }
-    }
-    intercept {
+        }}
+    }}
+    intercept {{
         @500 status 500
-        handle_response @500 {
+        handle_response @500 {{
             s3browser
-        }
-    }
-    log {
-        format transform "{common_log}"
-    }
+        }}
+    }}
+    log {{
+        format transform "{{common_log}}"
+    }}
     respond @inline 403
-}
-"#;
-        let report = report_source(source, None).expect("report walks every documented scope");
+}}
+"#
+        );
+        let report = report_source(&source, None).expect("report walks every documented scope");
         let rendered = report.render();
         for expected in [
             "github.com/sagikazarmark/caddy-fs-s3",
@@ -864,6 +1186,125 @@ example.com {
         assert!(
             rendered.contains("github.com/caddyserver/transform-encoder"),
             "expected wrapped format transform in report:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn report_surfaces_unknown_directive_after_blocking_plugin() {
+        let source = r#"
+example.com {
+    coraza_waf {
+        load_owasp_crs
+    }
+    totally_unknown_directive
+    respond 200
+}
+"#;
+        let report = report_source(source, None).expect("report parses");
+        assert_eq!(report.refused_count(), 1);
+        assert_eq!(report.blocking_count(), 1);
+        assert!(report.adapted.is_none());
+        let other_error = report
+            .other_error
+            .as_deref()
+            .expect("unknown directive must still be reported");
+        assert!(
+            other_error.contains("totally_unknown_directive"),
+            "unexpected other_error: {other_error}"
+        );
+        let rendered = report.render();
+        assert!(rendered.contains("coraza_waf"), "{rendered}");
+        assert!(rendered.contains("totally_unknown_directive"), "{rendered}");
+        assert!(rendered.contains("also:"), "{rendered}");
+    }
+
+    #[test]
+    fn report_surfaces_unknown_directive_after_global_and_matcher_plugins() {
+        let source = r#"
+{
+    tailscale
+    dns ovh token
+}
+
+example.com {
+    @blocked {
+        not {
+            coraza_waf {
+                load_owasp_crs
+            }
+        }
+    }
+    respond @blocked 403
+    bogus_after_matcher
+}
+"#;
+        let report = report_source(source, None).expect("report parses");
+        assert_eq!(report.blocking_count(), 3);
+        let other_error = report
+            .other_error
+            .as_deref()
+            .expect("unknown directive after global and matcher plugins must be reported");
+        assert!(
+            other_error.contains("bogus_after_matcher"),
+            "unexpected other_error: {other_error}"
+        );
+    }
+
+    #[test]
+    fn report_files_surfaces_unknown_directive_in_another_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin_file = dir.path().join("01-plugin.Caddyfile");
+        let typo_file = dir.path().join("02-typo.Caddyfile");
+        std::fs::write(
+            &plugin_file,
+            "one.example.com {\n    s3browser\n    respond 200\n}\n",
+        )
+        .expect("write plugin file");
+        std::fs::write(
+            &typo_file,
+            "two.example.com {\n    typo_directive_in_second_file\n    respond 200\n}\n",
+        )
+        .expect("write typo file");
+
+        let report = report_files(&[plugin_file, typo_file]).expect("report_files succeeds");
+        assert_eq!(report.native_count(), 1);
+        assert_eq!(report.blocking_count(), 1);
+        assert!(report.adapted.is_none());
+        let other_error = report
+            .other_error
+            .as_deref()
+            .expect("non-plugin error in second file must be reported");
+        assert!(
+            other_error.contains("typo_directive_in_second_file"),
+            "unexpected other_error: {other_error}"
+        );
+    }
+
+    #[test]
+    fn report_surfaces_validate_config_error_behind_blocking_plugin() {
+        let source = r#"
+{
+    geoip2 {
+        db_path /nonexistent/pingclair-missing.mmdb
+    }
+}
+
+example.com {
+    coraza_waf {
+        load_owasp_crs
+    }
+    respond 200
+}
+"#;
+        let report = report_source(source, None).expect("report parses");
+        assert_eq!(report.blocking_count(), 1);
+        let other_error = report
+            .other_error
+            .as_deref()
+            .expect("validate_config error behind blocking plugin must be reported");
+        assert!(
+            other_error.contains("pingclair-missing.mmdb"),
+            "unexpected other_error: {other_error}"
         );
     }
 }

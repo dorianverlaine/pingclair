@@ -6441,6 +6441,96 @@ mod php_fastcgi_tests {
         assert!(error.contains("non-ASCII"), "got {error}");
     }
 
+    /// 🚫 FastCGI `split` refuses malformed and duplicate extensions in both
+    /// `php_fastcgi` and `transport fastcgi`, as well as direct JSON configs.
+    #[test]
+    fn fastcgi_split_path_refuses_malformed_and_duplicate_extensions() {
+        let invalid_cases = [
+            ("php", "must start with `.`"),
+            (".", "at least 2"),
+            ("..", "not contain `..`"),
+            ("...", "not contain `..`"),
+            (".php.", "end with `.`"),
+            (".inc..php", "not contain `..`"),
+            (".php/x", "must not contain"),
+            (".php\\x", "must not contain"),
+            (".php*", "must not contain"),
+            (".php?", "must not contain"),
+            ("\".php 5\"", "must not contain"),
+            (".php .php", "duplicate"),
+            (".php .PHP", "duplicate"),
+        ];
+        for (args, expected) in invalid_cases {
+            let php_cfg = format!(
+                "example.com {{\n\tphp_fastcgi localhost:9000 {{\n\t\tsplit {args}\n\t}}\n}}"
+            );
+            let err = compile(&php_cfg)
+                .expect_err(&format!("php_fastcgi split `{args}` must fail"))
+                .to_string();
+            assert!(err.contains("php_fastcgi split"), "got {err}");
+            assert!(
+                err.contains(expected),
+                "php_fastcgi split `{args}` gave `{err}`, expected `{expected}`"
+            );
+
+            let proxy_cfg = format!(
+                "example.com {{\n\treverse_proxy localhost:9000 {{\n\t\ttransport fastcgi {{\n\t\t\tsplit {args}\n\t\t}}\n\t}}\n}}"
+            );
+            let err = compile(&proxy_cfg)
+                .expect_err(&format!("transport fastcgi split `{args}` must fail"))
+                .to_string();
+            assert!(err.contains("transport fastcgi split"), "got {err}");
+            assert!(
+                err.contains(expected),
+                "transport fastcgi split `{args}` gave `{err}`, expected `{expected}`"
+            );
+        }
+
+        // Control characters and whitespace that the Caddyfile lexer splits on
+        // are still rejected by the shared validator (including via JSON).
+        for raw in [".php\t", ".php\r", ".php\n", ".php\0", ".php 5"] {
+            let err = crate::compiler::validate_fastcgi_split_path(&[raw.to_string()])
+                .expect_err(&format!("raw split `{raw:?}` must fail"));
+            assert!(err.contains("must not contain"), "got {err}");
+        }
+
+        // An invalid `split` line overridden by a later valid line must still fail.
+        let overridden =
+            "example.com {\n\tphp_fastcgi localhost:9000 {\n\t\tsplit php\n\t\tsplit .php\n\t}\n}";
+        assert!(compile(overridden).is_err());
+
+        // Legitimate compound and multiple extensions continue to compile.
+        let ok = compile(
+            "example.com {\n\tphp_fastcgi localhost:9000 {\n\t\tsplit .php .php5 .inc.php .phtml\n\t}\n}",
+        )
+        .expect("valid split extensions compile");
+        assert_eq!(ok.servers.len(), 1);
+
+        // JSON configs going straight to `validate_config` hit the same rules.
+        let json_config: pingclair_core::config::PingclairConfig =
+            serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "listen": [":80"],
+                    "routes": [{
+                        "path": "/*",
+                        "handler": {
+                            "type": "reverse_proxy",
+                            "upstreams": ["127.0.0.1:9000"],
+                            "fastcgi": {
+                                "split_path": [".php", ".PHP"]
+                            }
+                        }
+                    }]
+                }]
+            }))
+            .expect("json config deserializes");
+        let err = crate::compiler::validate_config(&json_config)
+            .expect_err("duplicate split_path in JSON must fail")
+            .to_string();
+        assert!(err.contains("duplicate"), "got {err}");
+    }
+
     /// 🧭 `handle_response` accepts the root/rewrite/file_server shape the
     /// `php_fastcgi` error-page fixture uses.
     #[test]

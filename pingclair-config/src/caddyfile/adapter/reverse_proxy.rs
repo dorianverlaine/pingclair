@@ -299,6 +299,10 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                                                     0,
                                                 ));
                                             }
+                                            validate_fastcgi_split_path(
+                                                "transport fastcgi split",
+                                                &t_sub.args,
+                                            )?;
                                             fastcgi.split_path = t_sub.args.clone();
                                         }
                                         "env" => match t_sub.args.as_slice() {
@@ -341,7 +345,6 @@ pub(super) fn adapt_reverse_proxy(d: Directive) -> Result<Handler, AdapterError>
                                     }
                                 }
                             }
-                            validate_fastcgi_split_path(&fastcgi.split_path)?;
                             proxy.fastcgi = Some(fastcgi);
                         }
                         other => {
@@ -1898,19 +1901,14 @@ fn parse_handle_response(
     })
 }
 
-/// 🛡️ Refuses non-ASCII split delimiters.
-///
-/// Matching is byte-wise ASCII case-insensitive, exactly like the upstream
-/// transport; a Unicode delimiter would silently never match, so it is
-/// refused rather than stored.
-pub(super) fn validate_fastcgi_split_path(split_path: &[String]) -> Result<(), AdapterError> {
-    if let Some(non_ascii) = split_path.iter().find(|split| !split.is_ascii()) {
-        return Err(AdapterError::InvalidArgument(
-            "transport fastcgi split".into(),
-            format!("split path `{non_ascii}` contains non-ASCII characters"),
-        ));
-    }
-    Ok(())
+/// 🛡️ Validates FastCGI `split` extensions using the same shared rules as
+/// `validate_config` so Caddyfile and JSON configs cannot diverge.
+pub(super) fn validate_fastcgi_split_path(
+    context: &str,
+    split_path: &[String],
+) -> Result<(), AdapterError> {
+    crate::compiler::validate_fastcgi_split_path(split_path)
+        .map_err(|message| AdapterError::InvalidArgument(context.into(), message))
 }
 
 /// 🧭 Adapts one directive that may appear inside a `handle_response` block
