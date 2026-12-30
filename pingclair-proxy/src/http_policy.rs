@@ -438,9 +438,7 @@ pub fn evaluate_response_handlers(
                 for (name, value) in headers {
                     response_headers.insert(name.clone(), value.clone());
                 }
-                for name in &outcome.header_remove {
-                    response_headers.remove(name);
-                }
+                remove_matching_btreemap_headers(&mut response_headers, &outcome.header_remove);
                 outcome.replacement = Some(InterceptedResponse {
                     status: respond_status(*status, None),
                     headers: response_headers,
@@ -484,9 +482,7 @@ pub fn evaluate_response_handlers(
                     "Content-Type".into(),
                     crate::metrics::SCRAPE_CONTENT_TYPE.into(),
                 );
-                for name in &outcome.header_remove {
-                    response_headers.remove(name);
-                }
+                remove_matching_btreemap_headers(&mut response_headers, &outcome.header_remove);
                 outcome.replacement = Some(InterceptedResponse {
                     status: 200,
                     headers: response_headers,
@@ -594,27 +590,149 @@ pub(crate) fn response_matcher_matches(
     status_ok && headers_ok
 }
 
+/// 🔍 Matches Caddy-style header patterns (`*`, `prefix*`, `*suffix`, `*sub*`, or exact).
+///
+/// Any other `*` layout (such as `a*b*c`, `*a*b*`, or `**`) fails closed by returning `false`.
+fn wildcard_match_bytes(pattern: &[u8], value: &[u8], ignore_ascii_case: bool) -> bool {
+    let eq = |a: &[u8], b: &[u8]| {
+        if ignore_ascii_case {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if pattern == b"*" {
+        return true;
+    }
+    if let Some(rest) = pattern.strip_prefix(b"*") {
+        if let Some(sub) = rest.strip_suffix(b"*") {
+            return !sub.is_empty()
+                && !sub.contains(&b'*')
+                && value.windows(sub.len()).any(|w| eq(w, sub));
+        }
+        return !rest.contains(&b'*')
+            && value.len() >= rest.len()
+            && eq(&value[value.len() - rest.len()..], rest);
+    }
+    if let Some(prefix) = pattern.strip_suffix(b"*") {
+        return !prefix.contains(&b'*')
+            && value.len() >= prefix.len()
+            && eq(&value[..prefix.len()], prefix);
+    }
+    !pattern.contains(&b'*') && eq(pattern, value)
+}
+
 /// 🔍 Matches Caddy-style header value patterns (`*`, `prefix*`, `*suffix`, `*sub*`, or exact).
 ///
 /// Any other `*` layout (such as `a*b*c`, `*a*b*`, or `**`) fails closed by returning `false`.
 fn wildcard_header_match(pattern: &str, value: &str) -> bool {
-    let p = pattern.as_bytes();
-    let v = value.as_bytes();
-    if p == b"*" {
-        return true;
+    wildcard_match_bytes(pattern.as_bytes(), value.as_bytes(), false)
+}
+
+/// 🔍 Matches Caddy-style header name patterns ASCII case-insensitively.
+///
+/// Supports `*`, `prefix*`, `*suffix`, `*sub*`, and exact names; any other
+/// wildcard layout fails closed by returning `false`.
+pub(crate) fn header_name_matches_pattern(pattern: &str, name: &str) -> bool {
+    wildcard_match_bytes(pattern.as_bytes(), name.as_bytes(), true)
+}
+
+/// 🧹 Reports whether a response-header deletion pattern removes `name`.
+///
+/// Pseudo-headers (`:`-prefixed) are never removed. Wildcard patterns also
+/// preserve `Content-Length` and `Transfer-Encoding` so `header -*` and
+/// `header_down -*` keep message framing valid across H1/H2/H3.
+pub(crate) fn response_header_removed_by(pattern: &str, name: &[u8]) -> bool {
+    if name.starts_with(b":") {
+        return false;
     }
-    if let Some(rest) = p.strip_prefix(b"*") {
-        if let Some(sub) = rest.strip_suffix(b"*") {
-            return !sub.is_empty()
-                && !sub.contains(&b'*')
-                && v.windows(sub.len()).any(|w| w == sub);
+    if !pattern.contains('*') {
+        return name.eq_ignore_ascii_case(pattern.as_bytes());
+    }
+    if name.eq_ignore_ascii_case(b"content-length")
+        || name.eq_ignore_ascii_case(b"transfer-encoding")
+    {
+        return false;
+    }
+    wildcard_match_bytes(pattern.as_bytes(), name, true)
+}
+
+/// 🧹 Removes matching request headers, preserving framing fields on wildcards.
+///
+/// Wildcard patterns preserve `Host`, `Content-Length`, and
+/// `Transfer-Encoding` so `header_up -*` matches Caddy's `net/http` behavior
+/// without breaking outbound request framing.
+pub(crate) fn remove_matching_request_headers(
+    header: &mut pingora_http::RequestHeader,
+    patterns: &[String],
+) {
+    for pattern in patterns {
+        if !pattern.contains('*') {
+            let _ = header.remove_header(pattern.as_str());
+            continue;
         }
-        return !rest.contains(&b'*') && v.ends_with(rest);
+        let matched: Vec<http::header::HeaderName> = header
+            .headers
+            .keys()
+            .filter(|name| {
+                let lower = name.as_str();
+                !matches!(lower, "host" | "content-length" | "transfer-encoding")
+                    && header_name_matches_pattern(pattern, lower)
+            })
+            .cloned()
+            .collect();
+        for name in matched {
+            let _ = header.remove_header(&name);
+        }
     }
-    if let Some(prefix) = p.strip_suffix(b"*") {
-        return !prefix.contains(&b'*') && v.starts_with(prefix);
+}
+
+/// 🧹 Removes matching Pingora response headers using [`response_header_removed_by`].
+pub(crate) fn remove_matching_response_headers(
+    response: &mut ResponseHeader,
+    patterns: &[impl AsRef<str>],
+) {
+    for pattern in patterns {
+        let pattern = pattern.as_ref();
+        if !pattern.contains('*') {
+            let _ = response.remove_header(pattern);
+            continue;
+        }
+        let matched: Vec<http::header::HeaderName> = response
+            .headers
+            .keys()
+            .filter(|name| response_header_removed_by(pattern, name.as_str().as_bytes()))
+            .cloned()
+            .collect();
+        for name in matched {
+            let _ = response.remove_header(&name);
+        }
     }
-    !p.contains(&b'*') && p == v
+}
+
+/// 🧹 Removes matching `http::HeaderMap` response headers using [`response_header_removed_by`].
+pub(crate) fn remove_matching_header_map(headers: &mut HeaderMap, patterns: &[String]) {
+    for pattern in patterns {
+        if !pattern.contains('*') {
+            headers.remove(pattern.as_str());
+            continue;
+        }
+        let matched: Vec<http::header::HeaderName> = headers
+            .keys()
+            .filter(|name| response_header_removed_by(pattern, name.as_str().as_bytes()))
+            .cloned()
+            .collect();
+        for name in matched {
+            headers.remove(&name);
+        }
+    }
+}
+
+/// 🧹 Removes matching response headers from a `BTreeMap<String, String>`.
+fn remove_matching_btreemap_headers(headers: &mut BTreeMap<String, String>, patterns: &[String]) {
+    for pattern in patterns {
+        headers.retain(|name, _| !response_header_removed_by(pattern, name.as_bytes()));
+    }
 }
 
 /// 🧾 Collects the upstream headers a `copy_response_headers` entry wants on
@@ -742,6 +860,98 @@ mod response_interception_tests {
         assert!(!wildcard_header_match("a*b*", "axbc"));
         assert!(!wildcard_header_match("*a*b", "xayb"));
         assert!(!wildcard_header_match("**", "anything"));
+    }
+
+    #[test]
+    fn wildcard_header_name_deletion_supports_caddy_shapes_and_preserves_framing() {
+        assert!(header_name_matches_pattern("*", "x-secret-one"));
+        assert!(header_name_matches_pattern("X-Secret-*", "x-secret-one"));
+        assert!(header_name_matches_pattern("*-Secret", "x-my-secret"));
+        assert!(header_name_matches_pattern("*Secret*", "x-my-secret-two"));
+        assert!(header_name_matches_pattern("X-Exact", "x-exact"));
+        assert!(!header_name_matches_pattern("X-Secret-*", "x-other-one"));
+        assert!(!header_name_matches_pattern("**", "x-secret-one"));
+        assert!(!header_name_matches_pattern("X*Mid*End", "x-mid-end"));
+        assert!(!header_name_matches_pattern("X*End", "x-end"));
+
+        // Pseudo-headers are never removed; framing headers survive wildcards
+        // while remaining removable by exact name.
+        assert!(!response_header_removed_by("*", b":status"));
+        assert!(!response_header_removed_by(":*", b":method"));
+        assert!(!response_header_removed_by("*", b"content-length"));
+        assert!(!response_header_removed_by("Content-*", b"content-length"));
+        assert!(!response_header_removed_by("*", b"transfer-encoding"));
+        assert!(response_header_removed_by("Content-*", b"content-type"));
+        assert!(response_header_removed_by(
+            "Content-Length",
+            b"content-length"
+        ));
+
+        let mut req = pingora_http::RequestHeader::build("POST", b"/upload", None).unwrap();
+        req.insert_header("Host", "example.test").unwrap();
+        req.insert_header("Content-Length", "12").unwrap();
+        req.insert_header("Transfer-Encoding", "chunked").unwrap();
+        req.insert_header("X-Up-Secret-One", "1").unwrap();
+        req.insert_header("X-My-Secret", "2").unwrap();
+        req.insert_header("X-Has-Secret-Mid", "3").unwrap();
+        req.insert_header("X-Keep", "4").unwrap();
+        remove_matching_request_headers(
+            &mut req,
+            &[
+                "X-Up-Secret-*".to_string(),
+                "*-Secret".to_string(),
+                "*Secret*".to_string(),
+                "X*K*p".to_string(),
+            ],
+        );
+        assert!(req.headers.get("x-up-secret-one").is_none());
+        assert!(req.headers.get("x-my-secret").is_none());
+        assert!(req.headers.get("x-has-secret-mid").is_none());
+        assert_eq!(req.headers.get("x-keep").unwrap(), "4");
+        remove_matching_request_headers(&mut req, &["*".to_string()]);
+        assert!(req.headers.get("x-keep").is_none());
+        assert_eq!(req.headers.get("host").unwrap(), "example.test");
+        assert_eq!(req.headers.get("content-length").unwrap(), "12");
+        assert_eq!(req.headers.get("transfer-encoding").unwrap(), "chunked");
+        remove_matching_request_headers(&mut req, &["Host".to_string()]);
+        assert!(req.headers.get("host").is_none());
+
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("Content-Length", "5").unwrap();
+        resp.insert_header("Content-Type", "text/plain").unwrap();
+        resp.insert_header("X-Secret-One", "1").unwrap();
+        resp.insert_header("X-Server-Tag", "2").unwrap();
+        let mut policy = ResponseHeaderPolicy::default();
+        policy.remove("*");
+        assert!(policy.suppresses_server());
+        assert!(policy.suppresses_via());
+        let request_id = http::HeaderValue::from_static("req-1");
+        policy
+            .apply_pingora(&mut resp, &request_id, Some(http::Version::HTTP_11))
+            .unwrap();
+        assert!(resp.headers.get("x-secret-one").is_none());
+        assert!(resp.headers.get("content-type").is_none());
+        assert!(resp.headers.get("server").is_none());
+        assert!(resp.headers.get("via").is_none());
+        assert_eq!(resp.headers.get("content-length").unwrap(), "5");
+
+        let mut map = BTreeMap::from([
+            ("X-Secret-One".to_string(), "1".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Content-Length".to_string(), "5".to_string()),
+        ]);
+        remove_matching_btreemap_headers(&mut map, &["*".to_string()]);
+        assert_eq!(
+            map,
+            BTreeMap::from([("Content-Length".to_string(), "5".to_string())])
+        );
+
+        let mut hmap = HeaderMap::new();
+        hmap.insert("x-secret-one", "1".parse().unwrap());
+        hmap.insert("content-length", "5".parse().unwrap());
+        remove_matching_header_map(&mut hmap, &["X-Secret-*".to_string()]);
+        assert!(hmap.get("x-secret-one").is_none());
+        assert_eq!(hmap.get("content-length").unwrap(), "5");
     }
 
     #[test]
@@ -1367,10 +1577,10 @@ impl ResponseHeaderPolicy {
     /// 🧹 Removes a downstream header after every set and append mutation.
     pub(crate) fn remove(&mut self, name: impl AsRef<str>) {
         let name = name.as_ref().to_ascii_lowercase();
-        if name == "server" {
+        if header_name_matches_pattern(&name, "server") {
             self.suppress_server = true;
         }
-        if name == "via" {
+        if header_name_matches_pattern(&name, "via") {
             self.suppress_via = true;
         }
         if !self.remove.iter().any(|existing| existing == &name) {
@@ -1723,9 +1933,7 @@ impl ResponseHeaderPolicy {
                 let _ = response.insert_header(name.clone(), value.as_str());
             }
         }
-        for name in &self.remove {
-            let _ = response.remove_header(name);
-        }
+        remove_matching_response_headers(response, &self.remove);
         match content_length_verdict(
             written_length.as_deref(),
             response

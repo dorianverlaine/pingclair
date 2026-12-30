@@ -616,3 +616,253 @@ fn access_control_normalizes_and_fails_closed_on_idn_referers() {
     assert!(invalid_policy.invalid);
     assert!(!invalid_policy.allows("127.0.0.1", &http::HeaderMap::new()));
 }
+
+#[test]
+fn wildcard_request_header_ops_delete_matching_headers_and_preserve_framing() {
+    let proxy = PingclairProxy::new();
+    let ctx = RequestContext::default();
+    let mut target = pingora_http::RequestHeader::build("POST", b"/hdr-up", None).unwrap();
+    target.insert_header("Host", "example.test").unwrap();
+    target.insert_header("Content-Length", "4").unwrap();
+    target
+        .insert_header("Transfer-Encoding", "chunked")
+        .unwrap();
+    target.insert_header("X-Up-Secret-One", "1").unwrap();
+    target.insert_header("X-Tail-Secret", "2").unwrap();
+    target.insert_header("X-Mid-Secret-Val", "3").unwrap();
+    target.insert_header("X-Other", "keep").unwrap();
+    let source = target.clone();
+    let remove = vec![
+        "X-Up-Secret-*".to_string(),
+        "*-Secret".to_string(),
+        "*Secret*".to_string(),
+    ];
+
+    proxy
+        .apply_request_header_ops(
+            &mut target,
+            &source,
+            &ctx,
+            0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &remove,
+            &[],
+        )
+        .unwrap();
+
+    assert!(target.headers.get("x-up-secret-one").is_none());
+    assert!(target.headers.get("x-tail-secret").is_none());
+    assert!(target.headers.get("x-mid-secret-val").is_none());
+    assert_eq!(target.headers.get("x-other").unwrap(), "keep");
+
+    proxy
+        .apply_request_header_ops(
+            &mut target,
+            &source,
+            &ctx,
+            0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &["*".to_string()],
+            &[],
+        )
+        .unwrap();
+    assert!(target.headers.get("x-other").is_none());
+    assert_eq!(target.headers.get("host").unwrap(), "example.test");
+    assert_eq!(target.headers.get("content-length").unwrap(), "4");
+    assert_eq!(target.headers.get("transfer-encoding").unwrap(), "chunked");
+}
+
+#[tokio::test]
+async fn upstream_5xx_error_route_populates_err_status_code() {
+    let config = ServerConfig {
+        name: Some("err.example".to_string()),
+        routes: vec![pingclair_core::config::RouteConfig {
+            path: "/up502".to_string(),
+            handler: HandlerConfig::ReverseProxy(Box::new(ReverseProxyConfig {
+                upstreams: vec!["http://127.0.0.1:18601".to_string()],
+                ..Default::default()
+            })),
+            methods: None,
+            matcher: None,
+        }],
+        error_routes: vec![pingclair_core::config::ErrorRouteConfig {
+            codes: vec![],
+            hundreds: vec![5],
+            handlers: vec![pingclair_core::config::HandlerElement {
+                matcher: None,
+                handler: HandlerConfig::ReverseProxy(Box::new(ReverseProxyConfig {
+                    upstreams: vec!["http://127.0.0.1:18602".to_string()],
+                    headers_up: BTreeMap::from([(
+                        "X-Err-Code".to_string(),
+                        pingclair_core::config::ConfigText::Template(
+                            "{err.status_code}".to_string(),
+                        ),
+                    )]),
+                    ..Default::default()
+                })),
+            }],
+        }],
+        ..ServerConfig::default()
+    };
+    let proxy = PingclairProxy::new();
+    let state = Arc::new(ProxyState::new(config));
+    let (mut client, server) = tokio::io::duplex(4096);
+    {
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(b"GET /up502 HTTP/1.1\r\nHost: err.example\r\n\r\n")
+            .await
+            .unwrap();
+    }
+    drop(client);
+    let mut session = pingora_proxy::Session::new_h1(Box::new(server));
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = RequestContext {
+        state: Some(state),
+        route_index: Some(0),
+        ..RequestContext::default()
+    };
+    let mut resp = ResponseHeader::build(502, None).unwrap();
+
+    let err = proxy
+        .upstream_response_filter(&mut session, &mut resp, &mut ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.etype(), &pingora_core::ErrorType::HTTPStatus(502));
+    assert!(ctx.error_proxy_retry);
+    assert_eq!(ctx.request_vars.get("err.status_code"), Some("502"));
+    assert_eq!(ctx.request_vars.get("err.status_text"), Some("Bad Gateway"));
+    assert_eq!(ctx.request_vars.get("err.message"), Some(""));
+
+    let mut err_req = pingora_http::RequestHeader::build("GET", b"/up502", None).unwrap();
+    proxy
+        .upstream_request_filter(&mut session, &mut err_req, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(err_req.headers.get("x-err-code").unwrap(), "502");
+}
+
+#[tokio::test]
+async fn proxied_205_drops_fixed_and_chunked_bodies_and_keeps_upstream_pool_clean() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let conns_clone = Arc::clone(&upstream_conns);
+
+    let upstream_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            conns_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let n = match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let hit = hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply: &[u8] = if req.starts_with("GET /205-fixed ") {
+                    b"HTTP/1.1 205 Reset Content\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\nillegal-205-body"
+                } else if req.starts_with("GET /205-chunked ") {
+                    b"HTTP/1.1 205 Reset Content\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nD\r\nillegal-chunk\r\n0\r\n\r\n"
+                } else if req.starts_with("GET /ok ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                } else {
+                    panic!("unexpected upstream request #{hit}: {req}");
+                };
+                sock.write_all(reply).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        }
+    });
+
+    let proxy = PingclairProxy::new();
+    proxy.add_server(ServerConfig {
+        name: None,
+        encodings: vec![pingclair_core::config::Encoding::Gzip],
+        routes: vec![pingclair_core::config::RouteConfig {
+            path: "/*".to_string(),
+            handler: HandlerConfig::ReverseProxy(Box::new(ReverseProxyConfig {
+                upstreams: vec![format!("http://{upstream_addr}")],
+                ..Default::default()
+            })),
+            methods: None,
+            matcher: None,
+        }],
+        ..ServerConfig::default()
+    });
+    let conf = Arc::new(pingora_core::server::configuration::ServerConf::default());
+    let mut app = pingora_proxy::HttpProxy::new(proxy, conf);
+    app.handle_init_modules();
+    let app = Arc::new(app);
+    use pingora_core::apps::HttpServerApp;
+
+    for (path, conn_hdr) in [
+        ("/205-fixed", "keep-alive"),
+        ("/205-chunked", "keep-alive"),
+        ("/ok", "close"),
+    ] {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: {conn_hdr}\r\n\r\n"
+        );
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let session = pingora_core::protocols::http::ServerSession::new_http1(Box::new(server));
+        let client_fut = async {
+            client.write_all(req.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut raw))
+                .await
+                .expect("downstream response must terminate without hanging")
+                .unwrap();
+            raw
+        };
+        let (raw, _) = tokio::join!(client_fut, app.process_new_http(session, &shutdown_rx));
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").expect("valid HTTP response");
+        if path.starts_with("/205-") {
+            let lower_head = head.to_ascii_lowercase();
+            assert!(
+                head.starts_with("HTTP/1.1 205 Reset Content"),
+                "{path}: unexpected status line: {head}"
+            );
+            assert!(
+                !lower_head.contains("content-length:"),
+                "{path}: 205 must not emit Content-Length: {head}"
+            );
+            assert!(
+                !lower_head.contains("transfer-encoding:"),
+                "{path}: 205 must not emit Transfer-Encoding: {head}"
+            );
+            assert!(
+                !lower_head.contains("content-encoding:"),
+                "{path}: 205 must not emit Content-Encoding: {head}"
+            );
+            assert!(
+                lower_head.contains("connection: close"),
+                "{path}: H1 205 without CL/TE must send Connection: close: {head}"
+            );
+            assert_eq!(body, "", "{path}: 205 must drop upstream body");
+        } else {
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            assert_eq!(body, "ok");
+        }
+    }
+
+    upstream_task.abort();
+    assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        upstream_conns.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "upstream keep-alive connection must remain clean after drained 205 bodies"
+    );
+}

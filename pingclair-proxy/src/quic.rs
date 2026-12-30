@@ -2287,10 +2287,11 @@ impl H3App {
                 .write_stall_deadline()
                 .is_some_and(|deadline| deadline <= now)
             {
-                tracing::debug!(
-                    "⏱️ H3: aborting stream {stream_id}, response writes stalled past {:?}",
-                    ss.send_timeout
-                );
+                if let Some(timeout) = ss.send_timeout {
+                    tracing::warn!(
+                        "⏱️ H3: aborting stream {stream_id}, response writes stalled past {timeout:?}"
+                    );
+                }
                 cancel_stream_handler(ss);
                 ss.abort_requested = Some(quiche::h3::WireErrorCode::RequestCancelled);
                 ss.write_stalled_since = None;
@@ -3723,9 +3724,7 @@ async fn plan_h3_handler_with_connector(
                     }
                 }
             }
-            for name in remove {
-                let _ = request_header.remove_header(name.as_str());
-            }
+            crate::http_policy::remove_matching_request_headers(request_header, remove);
             Ok(H3Plan::Continue)
         }
         HandlerConfig::RequestBody {
@@ -5986,9 +5985,10 @@ async fn stream_h3_subrequest_response(
             if let Some(replacement_status) = outcome.passthrough_status {
                 status = replacement_status;
             }
-            for name in outcome.header_remove {
-                upstream_headers.remove(name);
-            }
+            crate::http_policy::remove_matching_header_map(
+                &mut upstream_headers,
+                &outcome.header_remove,
+            );
             for (name, template) in outcome.header_set {
                 let resolved = resolve_caddy_placeholders(
                     &template,
@@ -6663,9 +6663,7 @@ async fn fastcgi_upstream(
         if let Some(replacement_status) = outcome.passthrough_status {
             status = replacement_status;
         }
-        for name in outcome.header_remove {
-            headers.remove(name);
-        }
+        crate::http_policy::remove_matching_header_map(&mut headers, &outcome.header_remove);
         for (name, template) in outcome.header_set {
             let resolved = resolve_caddy_placeholders(
                 &template,
@@ -7377,9 +7375,10 @@ async fn reverse_proxy_upstream(
             // 🚫 Deletions run after the sets and before the automatic headers
             // below, the order Caddy's `HeaderOps` applies them in, so
             // `header_up -Name` also removes what the client sent.
-            for name in &config.headers_up_remove {
-                up_req.remove_header(name.as_str());
-            }
+            crate::http_policy::remove_matching_request_headers(
+                &mut up_req,
+                &config.headers_up_remove,
+            );
         }
 
         // 🚫 A deleted name counts as configured, so the automatic header
@@ -7396,7 +7395,7 @@ async fn reverse_proxy_upstream(
                         || config
                             .headers_up_remove
                             .iter()
-                            .any(|key| key.eq_ignore_ascii_case(name))
+                            .any(|key| crate::http_policy::header_name_matches_pattern(key, name))
                         || config
                             .headers_up_replace
                             .iter()
@@ -7780,6 +7779,8 @@ async fn reverse_proxy_upstream(
             driver.disable_for_error_route();
         }
         session.shutdown().await;
+        let mut error_request_vars = request_vars.clone();
+        error_request_vars.set_error(status, None);
         return Box::pin(reverse_proxy_upstream(
             proxy,
             connector,
@@ -7802,7 +7803,7 @@ async fn reverse_proxy_upstream(
             resp_tx,
             body_notify,
             request_started,
-            request_vars,
+            &error_request_vars,
             standalone_response_handlers,
         ))
         .await;
@@ -8108,9 +8109,9 @@ async fn reverse_proxy_upstream(
             for (name, value) in resp.headers.iter() {
                 let lower = name.as_str();
                 if is_h3_hop_by_hop_response_header_lower(lower, &connection_named)
-                    || intercept_remove
-                        .iter()
-                        .any(|removed| removed.eq_ignore_ascii_case(lower))
+                    || intercept_remove.iter().any(|removed| {
+                        crate::http_policy::response_header_removed_by(removed, lower.as_bytes())
+                    })
                 {
                     continue;
                 }
@@ -8171,6 +8172,9 @@ async fn reverse_proxy_upstream(
         None
     };
     let mut current_status = response_status(&hdrs);
+    if !ResponseContent::for_status(current_status).allows_content_length() {
+        hdrs.retain(|header| !header.name().eq_ignore_ascii_case(b"content-length"));
+    }
     let mut prefetched_chunks: Vec<Bytes> = Vec::new();
     let mut upstream_eof = false;
     let mut pre_clean = true;
@@ -8455,10 +8459,15 @@ async fn reverse_proxy_upstream(
             }
         }
     }
+    let drop_reset_content_body = intercept_replacement.is_none()
+        && current_status == http::StatusCode::RESET_CONTENT.as_u16();
     if clean && !upstream_eof {
         loop {
             match session.read_response_body().await {
                 Ok(Some(bytes)) => {
+                    if drop_reset_content_body {
+                        continue;
+                    }
                     if let Some(replacement) = &intercept_replacement {
                         // 🧭 Feed raw upstream bytes into the cache before emitting
                         // the replacement so hits re-evaluate `handle_response` like H1/H2.
@@ -9077,9 +9086,10 @@ async fn send_h3_local_response(
                 if let Some(replacement_status) = outcome.passthrough_status {
                     status = replacement_status;
                 }
-                for name in outcome.header_remove {
-                    headers.remove(name);
-                }
+                crate::http_policy::remove_matching_header_map(
+                    &mut headers,
+                    &outcome.header_remove,
+                );
                 for (name, template) in outcome.header_set {
                     let resolved = crate::server::resolve_caddy_placeholders(
                         &template,
@@ -9456,8 +9466,10 @@ fn apply_h3_ops(headers: &mut Vec<quiche::h3::Header>, policy: &ResponseHeaderPo
             headers.push(quiche::h3::Header::new(name.as_bytes(), value.as_bytes()));
         }
     }
-    for name in policy.removed_headers() {
-        headers.retain(|header| !header.name().eq_ignore_ascii_case(name.as_bytes()));
+    for pattern in policy.removed_headers() {
+        headers.retain(|header| {
+            !crate::http_policy::response_header_removed_by(pattern, header.name())
+        });
     }
     match crate::http_policy::content_length_verdict(
         written_length.as_deref(),
