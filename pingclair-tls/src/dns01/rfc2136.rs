@@ -355,7 +355,7 @@ impl DnsProvider for Rfc2136Provider {
         let zone = self.zone_for(&fqdn).await?;
         let rr_name = fqdn_name(&fqdn)?;
         let ttl = ttl_secs.min(u32::MAX as u64) as u32;
-        let mut record = Record::from_rdata(rr_name, ttl, RData::TXT(txt_rdata(value)));
+        let mut record = Record::from_rdata(rr_name, ttl, RData::TXT(txt_rdata(value)?));
         record.dns_class = DNSClass::IN;
 
         self.send_update(&zone, record, &format!("upsert TXT for `{fqdn}`"))
@@ -396,7 +396,7 @@ impl DnsProvider for Rfc2136Provider {
         let rr_name = fqdn_name(&fqdn)?;
         // 🧹 RFC 2136 §2.5.4: delete specific RRset RDATA with class NONE and TTL 0
         // so concurrent apex/wildcard TXT values and unrelated TXT records survive.
-        let mut record = Record::from_rdata(rr_name, 0, RData::TXT(txt_rdata(&value)));
+        let mut record = Record::from_rdata(rr_name, 0, RData::TXT(txt_rdata(&value)?));
         record.dns_class = DNSClass::NONE;
 
         self.send_update(&zone, record, &format!("delete TXT for `{fqdn}`"))

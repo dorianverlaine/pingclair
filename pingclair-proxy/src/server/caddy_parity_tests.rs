@@ -425,6 +425,30 @@ fn a_bare_tls_directive_adds_encryption_without_widening_alpn() {
     );
 }
 
+#[test]
+fn outbound_tls_peers_enable_post_quantum_key_exchange() {
+    let policy = compile_tls(pingclair_core::config::UpstreamTlsConfig {
+        enable: true,
+        ..Default::default()
+    });
+    let https = create_upstream("https://127.0.0.1:8443").unwrap();
+    let h2 = create_upstream("h2://127.0.0.1:8443").unwrap();
+    let plain = create_upstream("127.0.0.1:8443").unwrap();
+
+    let expected = Some("X25519MLKEM768:X25519:P-256:P-384:P-521");
+    for peer in [
+        PingclairProxy::build_http_peer(&https, None, None, None, None).unwrap(),
+        PingclairProxy::build_http_peer(&h2, None, None, None, None).unwrap(),
+        PingclairProxy::build_http_peer(&plain, None, None, None, Some(&policy)).unwrap(),
+    ] {
+        assert_eq!(peer.options.curves.as_deref(), expected);
+        assert!(peer.options.second_keyshare);
+    }
+
+    let plaintext = PingclairProxy::build_http_peer(&plain, None, None, None, None).unwrap();
+    assert_eq!(plaintext.options.curves, None);
+}
+
 /// 🧪 Builds a one-route reverse-proxy server around a TLS block.
 fn state_with_upstream_tls(tls: pingclair_core::config::UpstreamTlsConfig) -> ProxyState {
     ProxyState::new(ServerConfig {

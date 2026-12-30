@@ -9,13 +9,12 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 fn hello() -> Vec<u8> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let mut client =
         rustls::ClientConnection::new(Arc::new(config), "example.test".try_into().unwrap())
@@ -275,10 +274,10 @@ async fn proxy_protocol_header_precedes_payload_and_excludes_header_bytes_from_m
 #[tokio::test]
 async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
     timeout(Duration::from_secs(5), async {
-        // ⏱️ A zero-capacity stalled stream triggers `TimedOut` without blocking beyond the deadline.
+        // ⏱️ A 1-byte stalled stream cannot accept the 28-byte PROXY v2 header and triggers `TimedOut`.
         let peer: SocketAddr = "198.51.100.1:1000".parse().unwrap();
         let dest: SocketAddr = "203.0.113.1:25".parse().unwrap();
-        let (mut stalled_writer, _stalled_reader) = duplex(0);
+        let (mut stalled_writer, _stalled_reader) = duplex(1);
         let err = write_proxy_protocol_header(
             &mut stalled_writer,
             ProxyProtocolVersion::V2,
@@ -291,7 +290,7 @@ async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // 🚫 A peer that closes before accepting the header returns an immediate write error.
-        let (mut closed_writer, closed_reader) = duplex(0);
+        let (mut closed_writer, closed_reader) = duplex(1);
         drop(closed_reader);
         let write_err = write_proxy_protocol_header(
             &mut closed_writer,

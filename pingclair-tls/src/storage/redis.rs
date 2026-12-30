@@ -747,7 +747,7 @@ fn resolve_redis_address(opts: &RedisBackendOptions) -> Result<(String, String),
 fn build_tls_connector(ca_root_pem: Option<&[u8]>) -> Result<TlsConnector, StorageError> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
     let mut root_store = RootCertStore::empty();
     if let Some(pem) = ca_root_pem {

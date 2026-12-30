@@ -105,7 +105,7 @@ impl CloudflareProvider {
         // it; otherwise ring, matching the workspace's own rustls feature.
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+            .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
         // 🔐 `https_or_http` rather than `https_only`: the public API is HTTPS
         // and stays HTTPS, but a test points this at a loopback mock, and a

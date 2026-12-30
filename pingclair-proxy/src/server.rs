@@ -3352,6 +3352,16 @@ impl PingclairProxy {
                 HttpPeer::new_uds(&host, tls, host.clone())?
             }
         };
+        if tls {
+            // 🔐 Restore hybrid post-quantum key exchange (`X25519MLKEM768`) on
+            // outbound TLS handshakes. Pingora's `Connector::new` overrides
+            // BoringSSL's default group list with `X25519:P-256:P-384:P-521`,
+            // dropping `X25519MLKEM768`. `second_keyshare` remains `true`
+            // (Pingora's default), so classical-only upstreams fall back to
+            // `X25519` in one RTT.
+            const OUTBOUND_TLS_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
+            peer.options.curves = Some(std::borrow::Cow::Borrowed(OUTBOUND_TLS_CURVES));
+        }
         peer.options
             .set_http_version(max_http_version, min_http_version);
         if max_http_version == 2 {

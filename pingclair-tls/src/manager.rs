@@ -691,7 +691,7 @@ impl TlsManager {
             .ok_or("No private key found")?;
 
         // 🛡️ Reject key types that the configured rustls provider cannot sign with.
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|_| "Unsupported key type".to_string())?;
 
         Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
@@ -715,7 +715,7 @@ impl TlsManager {
             .map_err(|error| format!("private key PEM is malformed: {error}"))?
             .ok_or_else(|| "private key PEM contains no key".to_string())?;
 
-        rustls::crypto::ring::sign::any_supported_type(&key)
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|_| "private key type is not supported".to_string())?;
 
         // 🔑 …and that the two actually belong together.

@@ -600,7 +600,10 @@ mod tests {
                     let record = Record::from_rdata(
                         query.name().clone(),
                         60,
-                        RData::TXT(TXT::new(vec![txt_value.clone()])),
+                        RData::TXT(
+                            TXT::try_new(std::iter::once(txt_value.as_bytes()))
+                                .expect("test TXT value fits in one character string"),
+                        ),
                     );
                     resp.add_answer(record);
                 } else {
