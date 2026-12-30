@@ -129,10 +129,6 @@ case $ARCH in
         ASSET_KEY="aarch64"
         TARGET_TRIPLE="aarch64-unknown-linux-gnu"
         ;;
-    riscv64)
-        ASSET_KEY="riscv64"
-        TARGET_TRIPLE="riscv64gc-unknown-linux-gnu"
-        ;;
     *)
         echo -e "${RED}Unsupported architecture: $ARCH${NC}"
         exit 1

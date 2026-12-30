@@ -168,8 +168,8 @@ service management, verification, removal, and troubleshooting.
 
 Release archives follow `pingclair-<version>-<target>.tar.gz` (without a
 leading `v`) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-`riscv64gc-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`,
-`x86_64-unknown-freebsd`, and `aarch64-unknown-freebsd`, alongside a merged
+`x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-freebsd`, and
+`aarch64-unknown-freebsd`, alongside a merged
 `pingclair-<version>-checksums.txt`. Every archive and the checksum file include
 detached Cosign keyless `.pem` and `.sig` files (Cosign v2 format) in addition
 to GitHub Actions build provenance attestations.

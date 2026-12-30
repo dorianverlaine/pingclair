@@ -34,7 +34,7 @@ workflow, so a red result never masks another.
 | `h3.yml` | workflow_call, dispatch | HTTP/3 curl interoperability and Go behavioral matrices |
 | `codeql.yml` | weekly schedule, dispatch | CodeQL analysis in advanced setup; deliberately outside both gates because the Rust database build is the slow part |
 | `freebsd.yml` | workflow_dispatch | Manual portability probe: builds the server and boots an example inside a real FreeBSD VM |
-| `build-extra-platforms.yml` | workflow_call, dispatch | Builds macOS (`aarch64`, `x86_64`), FreeBSD (`aarch64`, `x86_64`), and Linux `riscv64` (via Champollion `binfmt_misc`) release archives |
+| `build-extra-platforms.yml` | workflow_call, dispatch | Builds macOS (`aarch64`, `x86_64`) and FreeBSD (`aarch64`, `x86_64`) release archives |
 | `release.yml` | push tag | Tag verification, native and extra-platform builds (`pingclair-<version>-<target>.tar.gz`), merged checksums, Cosign `.pem`/`.sig` signing, multi-arch image |
 
 > 🔎 `codeql.yml` is the one analysis workflow not called by either gate. It

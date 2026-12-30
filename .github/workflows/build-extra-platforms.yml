@@ -1,12 +1,11 @@
 name: Build extra release platforms
 
-# 🏗️ Builds the five non-glibc-x86_64/arm64 release binaries outside the
+# 🏗️ Builds the four non-glibc-x86_64/arm64 release binaries outside the
 # frozen Linux builder image:
 #   - macOS aarch64 (native macos-15)
 #   - macOS x86_64  (native macos-15-intel)
 #   - FreeBSD x86_64  (FreeBSD 15.1 VM on ubuntu-24.04)
 #   - FreeBSD aarch64 (FreeBSD 15.1 VM on ubuntu-24.04)
-#   - Linux riscv64   (Ubuntu 24.04 riscv64 container via Champollion binfmt_misc)
 #
 # Called by `release.yml` on tag pushes, and directly runnable via
 # `workflow_dispatch` to prove every leg before cutting a release.
@@ -292,143 +291,5 @@ jobs:
           path: |
             freebsd-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.rust_target }}.tar.gz
             freebsd-dist/SHA256SUMS-${{ matrix.platform.rust_target }}.txt
-          retention-days: 7
-          if-no-files-found: error
-
-  build-linux-riscv64:
-    name: Build release binary (Linux riscv64 via Champollion)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    env:
-      CHAMPOLLION_VERSION: v0.1.1
-      CHAMPOLLION_SHA256: f0d83e783855cbec0d1cfacd7165b63e95bbc3bf2a9ca8b7e15f5ab848ebe710
-      RISCV64_IMAGE: ubuntu:24.04@sha256:f8becc51cbafb38d88010b718904d43a62816d9e36a6f2bd152d46dc4b7ebd3f
-      RUST_TARGET: riscv64gc-unknown-linux-gnu
-      RUST_SHA256: ab968dbf14d353ae12646657ca480214c58f9cd6934f4668be5f5f7dae465291
-      ASSET_KEY: linux-riscv64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install and register Champollion binfmt_misc handler
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "${tmp}"' EXIT
-          archive="rvrun-${CHAMPOLLION_VERSION}-aarch64-unknown-linux-musl.tar.gz"
-          curl -fsSL -o "${tmp}/${archive}" \
-            "https://github.com/dorianverlaine/champollion/releases/download/${CHAMPOLLION_VERSION}/${archive}"
-          echo "${CHAMPOLLION_SHA256}  ${tmp}/${archive}" | sha256sum -c -
-          tar -xzf "${tmp}/${archive}" -C "${tmp}"
-          rvrun_bin="$(find "${tmp}" -type f -name rvrun | head -n 1)"
-          test -n "${rvrun_bin}"
-          sudo install -m 0755 "${rvrun_bin}" /usr/local/bin/rvrun-riscv64
-
-          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
-          for entry in /proc/sys/fs/binfmt_misc/*riscv64*; do
-            [ -e "${entry}" ] && echo -1 | sudo tee "${entry}" >/dev/null || true
-          done
-          printf '%s\n' ':rvrun-riscv64:M::\x7f\x45\x4c\x46\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xf3\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/rvrun-riscv64:POCF' \
-            | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
-          cat /proc/sys/fs/binfmt_misc/rvrun-riscv64
-
-          got_arch="$(docker run --rm --platform linux/riscv64 "${RISCV64_IMAGE}" uname -m)"
-          echo "Guest architecture: ${got_arch}"
-          test "${got_arch}" = "riscv64"
-
-      - name: Build and smoke test inside Ubuntu 24.04 riscv64 container
-        env:
-          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
-          EXPECTED_VERSION: ${{ inputs.expected_version }}
-        run: |
-          set -euo pipefail
-          out_dir="${RUNNER_TEMP}/riscv64-dist"
-          mkdir -p "${out_dir}"
-          docker run --rm --platform linux/riscv64 \
-            -e VERSION_LABEL="${VERSION_LABEL}" \
-            -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
-            -e RUST_TARGET="${RUST_TARGET}" \
-            -e RUST_SHA256="${RUST_SHA256}" \
-            -v "${GITHUB_WORKSPACE}:/src:ro" \
-            -v "${out_dir}:/out" \
-            "${RISCV64_IMAGE}" bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update -qq
-              apt-get install -y --no-install-recommends \
-                build-essential cmake ninja-build clang libclang-dev \
-                pkg-config perl curl git file xz-utils ca-certificates openssl
-
-              echo "🦀 Installing Rust 1.100.1 (${RUST_TARGET})"
-              curl -fsSL -o /tmp/rust.tar.xz "https://static.rust-lang.org/dist/rust-1.100.1-${RUST_TARGET}.tar.xz"
-              echo "${RUST_SHA256}  /tmp/rust.tar.xz" | sha256sum -c -
-              mkdir -p /tmp/rust
-              tar -xJf /tmp/rust.tar.xz -C /tmp/rust --strip-components=1
-              /tmp/rust/install.sh --prefix=/usr/local --disable-ldconfig --components="rustc,cargo,rust-std-${RUST_TARGET}"
-              rm -rf /tmp/rust /tmp/rust.tar.xz
-              rustc --version
-              cargo --version
-
-              mkdir -p /workspace/pingclair
-              cp -a /src/. /workspace/pingclair/
-              cd /workspace/pingclair
-
-              export CMAKE_GENERATOR=Ninja
-              export CARGO_INCREMENTAL=0
-              cargo build --locked --release -p pingclair
-
-              BIN=target/release/pingclair
-              file "${BIN}" || true
-              version_output="$("${BIN}" version)"
-              echo "${version_output}"
-              if [ -n "${EXPECTED_VERSION}" ] && [ "${version_output}" != "${EXPECTED_VERSION}" ]; then
-                echo "::error::binary reports ${version_output}, expected ${EXPECTED_VERSION}"
-                exit 1
-              fi
-
-              for config in examples/basic.pingclair examples/reverse_proxy.pingclair \
-                examples/layer4.pingclair examples/extensions.pingclair site/Pingclairfile; do
-                "${BIN}" validate --config "${config}"
-              done
-
-              printf "http://example.test:8080 {\n    respond \"hello from Pingclair\"\n}\n" > /tmp/smoke.pingclair
-              "${BIN}" run /tmp/smoke.pingclair > /tmp/pingclair-smoke.log 2>&1 &
-              SERVER_PID=$!
-              TRIES=0
-              until curl -fsS -H "Host: example.test" "http://127.0.0.1:8080/" -o /tmp/pingclair-body; do
-                TRIES=$((TRIES + 1))
-                if [ "${TRIES}" -gt 30 ]; then
-                  cat /tmp/pingclair-smoke.log
-                  exit 1
-                fi
-                sleep 1
-              done
-              grep -q "hello from Pingclair" /tmp/pingclair-body
-              kill "${SERVER_PID}" 2>/dev/null || true
-              wait "${SERVER_PID}" 2>/dev/null || true
-
-              archive="pingclair-${VERSION_LABEL}-${RUST_TARGET}.tar.gz"
-              tar -czf "/out/${archive}" -C target/release pingclair
-              (cd /out && sha256sum "${archive}" > "SHA256SUMS-${RUST_TARGET}.txt")
-              ls -lh /out
-            '
-
-      - name: Attest release archive provenance
-        if: ${{ inputs.attest }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/riscv64-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ env.RUST_TARGET }}.tar.gz
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: pingclair-${{ env.RUST_TARGET }}
-          path: |
-            ${{ runner.temp }}/riscv64-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ env.RUST_TARGET }}.tar.gz
-            ${{ runner.temp }}/riscv64-dist/SHA256SUMS-${{ env.RUST_TARGET }}.txt
           retention-days: 7
           if-no-files-found: error
