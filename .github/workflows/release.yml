@@ -188,9 +188,17 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.key }}.txt
           retention-days: 7
 
+  build-extra-platforms:
+    name: Extra platforms
+    needs: verify-tag
+    uses: ./.github/workflows/build-extra-platforms.yml
+    with:
+      expected_version: ${{ needs.verify-tag.outputs.version }}
+      attest: true
+
   publish-release:
     name: Publish GitHub release
-    needs: [build-binaries, verify-tag]
+    needs: [build-binaries, build-extra-platforms, verify-tag]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -208,8 +216,12 @@ jobs:
 
       - name: Verify the checksums
         run: |
-          shasum -a 256 -c SHA256SUMS-x86_64.txt
-          shasum -a 256 -c SHA256SUMS-aarch64.txt
+          for f in SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt \
+            SHA256SUMS-macos-x86_64.txt SHA256SUMS-macos-aarch64.txt \
+            SHA256SUMS-freebsd-x86_64.txt SHA256SUMS-freebsd-aarch64.txt \
+            SHA256SUMS-linux-riscv64.txt; do
+            shasum -a 256 -c "$f"
+          done
 
       - name: Create the GitHub release
         env:
@@ -220,8 +232,18 @@ jobs:
           assets=(
             pingclair-linux-x86_64.tar.gz
             pingclair-linux-aarch64.tar.gz
+            pingclair-macos-x86_64.tar.gz
+            pingclair-macos-aarch64.tar.gz
+            pingclair-freebsd-x86_64.tar.gz
+            pingclair-freebsd-aarch64.tar.gz
+            pingclair-linux-riscv64.tar.gz
             SHA256SUMS-x86_64.txt
             SHA256SUMS-aarch64.txt
+            SHA256SUMS-macos-x86_64.txt
+            SHA256SUMS-macos-aarch64.txt
+            SHA256SUMS-freebsd-x86_64.txt
+            SHA256SUMS-freebsd-aarch64.txt
+            SHA256SUMS-linux-riscv64.txt
           )
 
           # 🚧 Every suffixed version is a prerelease and never "Latest", so a
