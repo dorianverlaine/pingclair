@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       version: ${{ steps.info.outputs.version }}
+      bare_version: ${{ steps.info.outputs.bare_version }}
       prerelease: ${{ steps.info.outputs.prerelease }}
       make_latest: ${{ steps.info.outputs.make_latest }}
     steps:
@@ -58,6 +59,7 @@ jobs:
             exit 1
           fi
           echo "version=${tag}" >> "$GITHUB_OUTPUT"
+          echo "bare_version=${version}" >> "$GITHUB_OUTPUT"
           python3 scripts/release/versions.py github-flags "$version" >> "$GITHUB_OUTPUT"
           echo "🏷️ tag ${tag} matches workspace version ${crate_version}"
 
@@ -167,25 +169,28 @@ jobs:
           "$binary" validate examples/full_featured.pingclair
 
       - name: Package and checksum
+        env:
+          VERSION_LABEL: ${{ needs.verify-tag.outputs.bare_version }}
         run: |
           cd "${CARGO_TARGET_DIR}/${{ matrix.platform.target }}/release"
-          tar -czf pingclair-linux-${{ matrix.platform.key }}.tar.gz pingclair
-          shasum -a 256 pingclair-linux-${{ matrix.platform.key }}.tar.gz > SHA256SUMS-${{ matrix.platform.key }}.txt
+          archive="pingclair-${VERSION_LABEL}-${{ matrix.platform.target }}.tar.gz"
+          tar -czf "${archive}" pingclair
+          shasum -a 256 "${archive}" > "SHA256SUMS-${{ matrix.platform.target }}.txt"
 
       # 🔐 Sign the exact archive with GitHub Actions OIDC keyless build
       # provenance so consumers can verify it originated from this workflow.
       - name: Attest release archive provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/pingclair-linux-${{ matrix.platform.key }}.tar.gz
+          subject-path: ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/pingclair-${{ needs.verify-tag.outputs.bare_version }}-${{ matrix.platform.target }}.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pingclair-linux-${{ matrix.platform.key }}
+          name: pingclair-${{ matrix.platform.target }}
           path: |
-            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/pingclair-linux-${{ matrix.platform.key }}.tar.gz
-            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.key }}.txt
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/pingclair-${{ needs.verify-tag.outputs.bare_version }}-${{ matrix.platform.target }}.tar.gz
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.target }}.txt
           retention-days: 7
 
   build-extra-platforms:
@@ -193,6 +198,7 @@ jobs:
     needs: verify-tag
     uses: ./.github/workflows/build-extra-platforms.yml
     with:
+      version_label: ${{ needs.verify-tag.outputs.bare_version }}
       expected_version: ${{ needs.verify-tag.outputs.version }}
       attest: true
 
@@ -203,6 +209,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -214,13 +221,43 @@ jobs:
         with:
           merge-multiple: true
 
-      - name: Verify the checksums
+      # Pin Cosign v2.6.6 so keyless signing emits detached `.pem` and `.sig`
+      # files matching Caddy's verification layout; Cosign v3 deprecates those
+      # flags in favor of `.sigstore.json` bundles.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v2.6.6
+
+      - name: Verify checksums, merge, and sign with Cosign keyless OIDC
+        env:
+          VERSION_LABEL: ${{ needs.verify-tag.outputs.bare_version }}
         run: |
-          for f in SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt \
-            SHA256SUMS-macos-x86_64.txt SHA256SUMS-macos-aarch64.txt \
-            SHA256SUMS-freebsd-x86_64.txt SHA256SUMS-freebsd-aarch64.txt \
-            SHA256SUMS-linux-riscv64.txt; do
-            shasum -a 256 -c "$f"
+          set -Eeuo pipefail
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            riscv64gc-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-unknown-freebsd
+            aarch64-unknown-freebsd
+          )
+          archives=()
+          for target in "${targets[@]}"; do
+            shasum -a 256 -c "SHA256SUMS-${target}.txt"
+            archives+=("pingclair-${VERSION_LABEL}-${target}.tar.gz")
+          done
+
+          checksums="pingclair-${VERSION_LABEL}-checksums.txt"
+          shasum -a 256 "${archives[@]}" > "${checksums}"
+          shasum -a 256 -c "${checksums}"
+
+          for file in "${archives[@]}" "${checksums}"; do
+            cosign sign-blob --yes \
+              --output-certificate "${file}.pem" \
+              --output-signature "${file}.sig" \
+              "${file}"
           done
 
       - name: Create the GitHub release
@@ -229,22 +266,23 @@ jobs:
         run: |
           set -Eeuo pipefail
           version="${{ needs.verify-tag.outputs.version }}"
-          assets=(
-            pingclair-linux-x86_64.tar.gz
-            pingclair-linux-aarch64.tar.gz
-            pingclair-macos-x86_64.tar.gz
-            pingclair-macos-aarch64.tar.gz
-            pingclair-freebsd-x86_64.tar.gz
-            pingclair-freebsd-aarch64.tar.gz
-            pingclair-linux-riscv64.tar.gz
-            SHA256SUMS-x86_64.txt
-            SHA256SUMS-aarch64.txt
-            SHA256SUMS-macos-x86_64.txt
-            SHA256SUMS-macos-aarch64.txt
-            SHA256SUMS-freebsd-x86_64.txt
-            SHA256SUMS-freebsd-aarch64.txt
-            SHA256SUMS-linux-riscv64.txt
+          ver_label="${{ needs.verify-tag.outputs.bare_version }}"
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            riscv64gc-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-unknown-freebsd
+            aarch64-unknown-freebsd
           )
+          checksums="pingclair-${ver_label}-checksums.txt"
+          assets=()
+          for target in "${targets[@]}"; do
+            archive="pingclair-${ver_label}-${target}.tar.gz"
+            assets+=("${archive}" "${archive}.pem" "${archive}.sig")
+          done
+          assets+=("${checksums}" "${checksums}.pem" "${checksums}.sig")
 
           # 🚧 Every suffixed version is a prerelease and never "Latest", so a
           # link that resolves the latest release only ever reaches a stable

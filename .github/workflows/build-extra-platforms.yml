@@ -14,6 +14,11 @@ name: Build extra release platforms
 on:
   workflow_call:
     inputs:
+      version_label:
+        description: 'Bare version without leading `v` used in release archive filenames.'
+        required: false
+        type: string
+        default: '0.0.0-dev'
       expected_version:
         description: 'Exact `pingclair version` output required on tag builds (empty skips exact match).'
         required: false
@@ -29,6 +34,11 @@ on:
       - ".github/workflows/build-extra-platforms.yml"
   workflow_dispatch:
     inputs:
+      version_label:
+        description: 'Optional bare version label for archive filenames.'
+        required: false
+        type: string
+        default: '0.0.0-dev'
       expected_version:
         description: 'Optional exact `pingclair version` output to assert.'
         required: false
@@ -113,26 +123,28 @@ jobs:
           done
 
       - name: Package and checksum
+        env:
+          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
         run: |
           set -euo pipefail
           cd "target/${{ matrix.platform.target }}/release"
-          archive="pingclair-${{ matrix.platform.key }}.tar.gz"
+          archive="pingclair-${VERSION_LABEL}-${{ matrix.platform.target }}.tar.gz"
           tar -czf "${archive}" pingclair
-          shasum -a 256 "${archive}" > "SHA256SUMS-${{ matrix.platform.key }}.txt"
+          shasum -a 256 "${archive}" > "SHA256SUMS-${{ matrix.platform.target }}.txt"
 
       - name: Attest release archive provenance
         if: ${{ inputs.attest }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: target/${{ matrix.platform.target }}/release/pingclair-${{ matrix.platform.key }}.tar.gz
+          subject-path: target/${{ matrix.platform.target }}/release/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.target }}.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pingclair-${{ matrix.platform.key }}
+          name: pingclair-${{ matrix.platform.target }}
           path: |
-            target/${{ matrix.platform.target }}/release/pingclair-${{ matrix.platform.key }}.tar.gz
-            target/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.key }}.txt
+            target/${{ matrix.platform.target }}/release/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.target }}.tar.gz
+            target/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.target }}.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -171,7 +183,7 @@ jobs:
           release: "15.1"
           arch: ${{ matrix.platform.vm_arch }}
           mem: "8192"
-          envs: EXPECTED_VERSION RUST_TARGET RUST_SHA256 ASSET_KEY
+          envs: VERSION_LABEL EXPECTED_VERSION RUST_TARGET RUST_SHA256
           prepare: |
             set -e
             pkg install -y bash cmake ninja perl5 gmake pkgconf git curl llvm
@@ -232,30 +244,30 @@ jobs:
             wait "${SERVER_PID}" 2>/dev/null || true
 
             mkdir -p freebsd-dist
-            archive="pingclair-${ASSET_KEY}.tar.gz"
+            archive="pingclair-${VERSION_LABEL}-${RUST_TARGET}.tar.gz"
             tar -czf "freebsd-dist/${archive}" -C target/release pingclair
             digest=$(sha256 -q "freebsd-dist/${archive}")
-            printf '%s  %s\n' "${digest}" "${archive}" > "freebsd-dist/SHA256SUMS-${ASSET_KEY}.txt"
+            printf '%s  %s\n' "${digest}" "${archive}" > "freebsd-dist/SHA256SUMS-${RUST_TARGET}.txt"
             rm -rf target
         env:
+          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           RUST_TARGET: ${{ matrix.platform.rust_target }}
           RUST_SHA256: ${{ matrix.platform.rust_sha256 }}
-          ASSET_KEY: ${{ matrix.platform.key }}
 
       - name: Attest release archive provenance
         if: ${{ inputs.attest }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: freebsd-dist/pingclair-${{ matrix.platform.key }}.tar.gz
+          subject-path: freebsd-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.rust_target }}.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pingclair-${{ matrix.platform.key }}
+          name: pingclair-${{ matrix.platform.rust_target }}
           path: |
-            freebsd-dist/pingclair-${{ matrix.platform.key }}.tar.gz
-            freebsd-dist/SHA256SUMS-${{ matrix.platform.key }}.txt
+            freebsd-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.rust_target }}.tar.gz
+            freebsd-dist/SHA256SUMS-${{ matrix.platform.rust_target }}.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -307,16 +319,17 @@ jobs:
 
       - name: Build and smoke test inside Ubuntu 26.04 riscv64 container
         env:
+          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           set -euo pipefail
           out_dir="${RUNNER_TEMP}/riscv64-dist"
           mkdir -p "${out_dir}"
           docker run --rm --platform linux/riscv64 \
+            -e VERSION_LABEL="${VERSION_LABEL}" \
             -e EXPECTED_VERSION="${EXPECTED_VERSION}" \
             -e RUST_TARGET="${RUST_TARGET}" \
             -e RUST_SHA256="${RUST_SHA256}" \
-            -e ASSET_KEY="${ASSET_KEY}" \
             -v "${GITHUB_WORKSPACE}:/src:ro" \
             -v "${out_dir}:/out" \
             "${RISCV64_IMAGE}" bash -euo pipefail -c '
@@ -374,9 +387,9 @@ jobs:
               kill "${SERVER_PID}" 2>/dev/null || true
               wait "${SERVER_PID}" 2>/dev/null || true
 
-              archive="pingclair-${ASSET_KEY}.tar.gz"
+              archive="pingclair-${VERSION_LABEL}-${RUST_TARGET}.tar.gz"
               tar -czf "/out/${archive}" -C target/release pingclair
-              (cd /out && sha256sum "${archive}" > "SHA256SUMS-${ASSET_KEY}.txt")
+              (cd /out && sha256sum "${archive}" > "SHA256SUMS-${RUST_TARGET}.txt")
               ls -lh /out
             '
 
@@ -384,14 +397,14 @@ jobs:
         if: ${{ inputs.attest }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ runner.temp }}/riscv64-dist/pingclair-${{ env.ASSET_KEY }}.tar.gz
+          subject-path: ${{ runner.temp }}/riscv64-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ env.RUST_TARGET }}.tar.gz
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pingclair-${{ env.ASSET_KEY }}
+          name: pingclair-${{ env.RUST_TARGET }}
           path: |
-            ${{ runner.temp }}/riscv64-dist/pingclair-${{ env.ASSET_KEY }}.tar.gz
-            ${{ runner.temp }}/riscv64-dist/SHA256SUMS-${{ env.ASSET_KEY }}.txt
+            ${{ runner.temp }}/riscv64-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ env.RUST_TARGET }}.tar.gz
+            ${{ runner.temp }}/riscv64-dist/SHA256SUMS-${{ env.RUST_TARGET }}.txt
           retention-days: 7
           if-no-files-found: error
