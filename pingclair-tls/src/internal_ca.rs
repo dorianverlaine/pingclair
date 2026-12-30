@@ -151,6 +151,9 @@ struct AuthorityState {
 
 /// 🏛️ Issues and persists private leaf certificates under one local authority.
 pub struct InternalCa {
+    /// 📂 The TLS store root bounding directory permission hardening.
+    store_root: PathBuf,
+
     /// 📂 The directory holding the four authority files.
     authority_directory: PathBuf,
 
@@ -184,6 +187,7 @@ impl InternalCa {
     pub fn with_export_path(store_path: impl AsRef<Path>, export_path: Option<PathBuf>) -> Self {
         let store_path = store_path.as_ref();
         Self {
+            store_root: store_path.to_path_buf(),
             authority_directory: store_path.join(AUTHORITY_DIRECTORY),
             legacy_directory: store_path.join(LEGACY_AUTHORITY_DIRECTORY),
             certificates: CertStore::site_directories(store_path.join(CERTIFICATES_DIRECTORY))
@@ -204,6 +208,7 @@ impl InternalCa {
     ) -> Self {
         let store_path = store_path.as_ref();
         Self {
+            store_root: store_path.to_path_buf(),
             authority_directory: store_path.join(AUTHORITY_DIRECTORY),
             legacy_directory: store_path.join(LEGACY_AUTHORITY_DIRECTORY),
             certificates: CertStore::site_directories(store_path.join(CERTIFICATES_DIRECTORY))
@@ -302,6 +307,28 @@ impl InternalCa {
                          (`pingclair trust`)",
                         self.legacy_directory
                     );
+                }
+                {
+                    let store_root = self.store_root.clone();
+                    let certificates_dir = store_root.join(CERTIFICATES_DIRECTORY);
+                    let authority_dir = self.authority_directory.clone();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        crate::secure_file::ensure_private_dir_under(
+                            &store_root,
+                            &certificates_dir,
+                        )?;
+                        crate::secure_file::tighten_private_dir_if_exists(
+                            &store_root,
+                            &authority_dir,
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "internal CA directory setup failed: {error}"
+                        ))
+                    })??;
                 }
                 self.certificates.init().await?;
                 state.authority = Some(self.load_or_create_authority().await?);
@@ -558,7 +585,10 @@ impl InternalCa {
                 pair.cert_pem.clone().into_bytes(),
             ),
         ];
+        let store_root = self.store_root.clone();
+        let authority_directory = self.authority_directory.clone();
         tokio::task::spawn_blocking(move || {
+            crate::secure_file::ensure_private_dir_under(&store_root, &authority_directory)?;
             for (path, contents) in files {
                 crate::secure_file::write_private_file(&path, &contents)?;
             }
@@ -1280,6 +1310,22 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600, "{name}");
+        }
+        for rel in [
+            "",
+            "pki",
+            "pki/authorities",
+            "pki/authorities/local",
+            "certificates",
+            "certificates/local",
+        ] {
+            let path = if rel.is_empty() {
+                directory.path().to_path_buf()
+            } else {
+                directory.path().join(rel)
+            };
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{rel}");
         }
     }
 }

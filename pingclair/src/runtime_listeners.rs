@@ -82,6 +82,9 @@ pub(crate) struct PreparedListenerPolicy {
     pub(crate) is_https: bool,
     /// 🏷️ Certificate name used when ClientHello carries no SNI.
     pub(crate) default_sni: Option<String>,
+    /// 🔌 Configured IP-literal certificate name matching this listener's
+    /// non-unspecified bound IP address, for RFC 6066 §3 SNI-less clients.
+    pub(crate) listener_ip_cert: Option<String>,
     /// 🪪 Parsed trust stores and SNI policy shared by TCP and QUIC.
     pub(crate) client_auth: Arc<ClientAuthTable>,
     proxy_protocol: bool,
@@ -177,10 +180,17 @@ impl PreparedListenerPolicy {
                 .any(|declared| normalize_listen_addr(declared) == address)
         });
         let limits = PingclairProxy::listener_limits_for_servers(&servers);
+        let listener_ip_cert = if is_https {
+            matching_listener_ip_cert(address, tls_names.iter().map(String::as_str))
+        } else {
+            None
+        };
+
         Ok(Self {
             servers,
             is_https,
             default_sni,
+            listener_ip_cert,
             client_auth: Arc::new(client_auth),
             proxy_protocol,
             tls_names,
@@ -188,6 +198,47 @@ impl PreparedListenerPolicy {
             captured_limits: CapturedListenerLimits::from(&limits),
         })
     }
+}
+
+/// 🔌 Returns the configured site name on this listener whose IP literal equals
+/// the listener's non-unspecified bound IP address.
+///
+/// Wildcard listeners (`0.0.0.0`, `::`) return `None` because neither Pingora's
+/// `TlsAccept` callback nor `tokio-quiche`'s SSL context hook exposes the
+/// accepted connection's destination IP; refusing SNI-less handshakes there
+/// keeps multi-tenant wildcard listeners fail-closed.
+fn matching_listener_ip_cert<'a>(
+    address: &str,
+    tls_names: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let listener_ip = address
+        .parse::<std::net::SocketAddr>()
+        .ok()?
+        .ip()
+        .to_canonical();
+    if listener_ip.is_unspecified() {
+        return None;
+    }
+    let canonical = listener_ip.to_string();
+    let mut fallback: Option<String> = None;
+    for name in tls_names {
+        let trimmed = name
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(name);
+        if trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical() == listener_ip)
+        {
+            if name == canonical {
+                return Some(canonical);
+            }
+            if fallback.as_deref().is_none_or(|best| name < best) {
+                fallback = Some(name.to_owned());
+            }
+        }
+    }
+    fallback
 }
 
 /// 🏗️ Prepares every concrete listener exactly as startup derives it.
@@ -342,6 +393,11 @@ impl RuntimeListeners {
             if next_policy.default_sni != current_policy.default_sni {
                 return Err(ConfigApplyError::restart_required(format!(
                     "listener {address} changes default_sni"
+                )));
+            }
+            if next_policy.listener_ip_cert != current_policy.listener_ip_cert {
+                return Err(ConfigApplyError::restart_required(format!(
+                    "listener {address} changes listener IP SNI fallback"
                 )));
             }
             if next_policy.proxy_protocol != current_policy.proxy_protocol {
@@ -606,5 +662,59 @@ impl ConfigPublisher for RuntimeListeners {
         }
 
         Ok(self.listener_policies.read().len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matching_listener_ip_cert;
+
+    #[test]
+    fn matching_listener_ip_cert_only_accepts_concrete_bound_ip_on_same_listener() {
+        assert_eq!(
+            matching_listener_ip_cert("127.0.0.1:8443", ["127.0.0.1"]),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(
+            matching_listener_ip_cert("[::1]:8443", ["::1"]),
+            Some("::1".to_string())
+        );
+        assert_eq!(
+            matching_listener_ip_cert("[::1]:8443", ["[::1]"]),
+            Some("[::1]".to_string())
+        );
+        assert_eq!(
+            matching_listener_ip_cert("[::ffff:127.0.0.1]:8443", ["127.0.0.1"]),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(
+            matching_listener_ip_cert("[::ffff:127.0.0.1]:8443", ["::1"]),
+            None
+        );
+        assert_eq!(
+            matching_listener_ip_cert("127.0.0.1:8443", ["known.sandbox.test", "127.0.0.1"]),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(
+            matching_listener_ip_cert("127.0.0.1:8443", ["known.sandbox.test"]),
+            None
+        );
+        assert_eq!(
+            matching_listener_ip_cert("127.0.0.1:8443", ["192.0.2.1"]),
+            None
+        );
+        // Wildcard listeners fail closed because per-connection destination IP is unavailable.
+        assert_eq!(
+            matching_listener_ip_cert("[::]:8443", ["127.0.0.1", "::1"]),
+            None
+        );
+        assert_eq!(
+            matching_listener_ip_cert("[::]:8443", ["known.sandbox.test", "127.0.0.1"]),
+            None
+        );
+        assert_eq!(
+            matching_listener_ip_cert("0.0.0.0:8443", ["127.0.0.1"]),
+            None
+        );
     }
 }

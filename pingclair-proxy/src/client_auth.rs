@@ -397,6 +397,9 @@ pub struct PublishedListenerPolicy {
     client_auth_reload_capable: bool,
     /// 🏷️ Startup-only certificate name for a ClientHello without SNI.
     default_sni: Option<Arc<str>>,
+    /// 🔌 Startup-only IP-literal certificate name matching this listener's
+    /// non-unspecified bound IP address, for RFC 6066 §3 SNI-less clients.
+    listener_ip_cert: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for PublishedListenerPolicy {
@@ -430,6 +433,7 @@ impl PublishedListenerPolicy {
             }),
             client_auth_reload_capable,
             default_sni: None,
+            listener_ip_cert: None,
         }
     }
 
@@ -441,9 +445,21 @@ impl PublishedListenerPolicy {
         self
     }
 
+    /// 🔌 Captures the listener's matching IP-literal certificate name for
+    /// SNI-less clients (RFC 6066 §3). Reloads that change it require a restart.
+    pub fn with_listener_ip_cert(mut self, name: Option<&str>) -> Self {
+        self.listener_ip_cert = name.filter(|name| !name.is_empty()).map(Arc::from);
+        self
+    }
+
     /// 🏷️ Returns the certificate name to use only when the client omitted SNI.
     pub(crate) fn default_sni(&self) -> Option<&str> {
         self.default_sni.as_deref()
+    }
+
+    /// 🔌 Returns this listener's configured IP-literal certificate name, if any.
+    pub(crate) fn listener_ip_cert(&self) -> Option<&str> {
+        self.listener_ip_cert.as_deref()
     }
 
     /// 🔁 Reports whether resumption was disabled when this TLS context began.

@@ -66,6 +66,10 @@ pingclair-s3 = { path = "../pingclair-s3" }
 # 🌐 Already in `Cargo.lock` via `hyper-rustls`; declared here for Redis TLS roots.
 webpki-roots = "1"
 
+[target.'cfg(unix)'.dependencies]
+# 🔒 Already in `Cargo.lock`; used for fd-based `openat`/`mkdirat` directory hardening.
+libc = "0.2"
+
 [dev-dependencies]
 # 🧪 Test-only: every use is inside a `#[cfg(test)]` module, so this must not
 # compile into the release binary's dependency graph.

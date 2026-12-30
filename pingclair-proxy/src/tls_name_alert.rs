@@ -43,18 +43,47 @@ pub fn name_alert(
     default_sni: Option<&str>,
     serves: impl FnOnce(&str) -> bool,
 ) -> Result<(), SslAlert> {
-    match (offered.filter(|name| !name.is_empty()), default_sni) {
-        (Some(name), _) => serves(name)
+    name_alert_with_ip_fallback(offered, default_sni, None, serves)
+}
+
+/// 🎯 Like [`name_alert`], allowing an SNI-less ClientHello when this listener
+/// is bound to a concrete IP address and owns a certificate for that IP.
+///
+/// RFC 6066 §3 forbids literal IPv4 and IPv6 addresses in SNI `HostName`, so
+/// clients connecting to `https://127.0.0.1:<port>` or `https://[::1]:<port>`
+/// omit the extension. Callers must pass `listener_ip_cert` only for a
+/// non-unspecified bound listener IP that is explicitly configured on the same
+/// listener; hostname-only and wildcard listeners pass `None` and continue to
+/// refuse SNI-less handshakes with `missing_extension`.
+pub fn name_alert_with_ip_fallback(
+    offered: Option<&str>,
+    default_sni: Option<&str>,
+    listener_ip_cert: Option<&str>,
+    serves: impl FnOnce(&str) -> bool,
+) -> Result<(), SslAlert> {
+    match (
+        offered.filter(|name| !name.is_empty()),
+        default_sni,
+        listener_ip_cert,
+    ) {
+        (Some(name), _, _) => serves(name)
             .then_some(())
             .ok_or(SslAlert::UNRECOGNIZED_NAME),
-        (None, Some(default)) => serves(default)
+        (None, Some(default), _) => serves(default)
             .then_some(())
             .ok_or(SslAlert::INTERNAL_ERROR),
-        (None, None) => Err(SslAlert::MISSING_EXTENSION),
+        // Without an explicit `default_sni`, an absent SNI on a listener that
+        // does not serve its bound IP (for example a hostname-only listener or
+        // an IP cert excluded from HTTP/3 via `http3 off`) stays a missing
+        // client extension rather than a server-side `internal_error`.
+        (None, None, Some(ip_cert)) => serves(ip_cert)
+            .then_some(())
+            .ok_or(SslAlert::MISSING_EXTENSION),
+        (None, None, None) => Err(SslAlert::MISSING_EXTENSION),
     }
 }
 
-/// 🔐 Installs [`name_alert`] as the context's servername callback.
+/// 🔐 Installs [`name_alert_with_ip_fallback`] as the context's servername callback.
 ///
 /// `serves` receives the handshake as well as the name, because the two
 /// transports answer from different places: HTTP/3 has already chosen its
@@ -68,6 +97,7 @@ pub fn name_alert(
 pub fn install_name_alert<F>(
     builder: &mut SslContextBuilder,
     default_sni: Option<Arc<str>>,
+    listener_ip_cert: Option<Arc<str>>,
     serves: F,
 ) where
     F: Fn(&SslRef, &str) -> bool + Send + Sync + 'static,
@@ -75,7 +105,12 @@ pub fn install_name_alert<F>(
     builder.set_servername_callback(move |ssl, alert| {
         let ssl: &SslRef = ssl;
         let offered = ssl.servername(NameType::HOST_NAME);
-        match name_alert(offered, default_sni.as_deref(), |name| serves(ssl, name)) {
+        match name_alert_with_ip_fallback(
+            offered,
+            default_sni.as_deref(),
+            listener_ip_cert.as_deref(),
+            |name| serves(ssl, name),
+        ) {
             Ok(()) => Ok(()),
             Err(refusal) => {
                 // 📉 `debug`, because any stranger can make this line appear
@@ -116,6 +151,33 @@ mod tests {
                 Err(SslAlert::UNRECOGNIZED_NAME),
                 Ok(()),
                 Ok(()),
+                Err(SslAlert::INTERNAL_ERROR),
+                Err(SslAlert::MISSING_EXTENSION),
+            ]
+        );
+    }
+
+    /// 🔌 RFC 6066 §3: SNI-less clients succeed only when the listener owns a
+    /// certificate for its bound IP literal; unknown SNI and unservable IP
+    /// fallbacks remain refused with the matching alert.
+    #[test]
+    fn ip_fallback_allows_sni_less_only_when_listener_ip_cert_is_served() {
+        let serves = |name: &str| name == "127.0.0.1" || name == "known.test";
+        let outcomes = [
+            name_alert_with_ip_fallback(None, None, Some("127.0.0.1"), serves),
+            name_alert_with_ip_fallback(Some(""), None, Some("127.0.0.1"), serves),
+            name_alert_with_ip_fallback(None, None, Some("192.0.2.1"), serves),
+            name_alert_with_ip_fallback(Some("stranger.test"), None, Some("127.0.0.1"), serves),
+            name_alert_with_ip_fallback(None, Some("gone.test"), Some("127.0.0.1"), serves),
+            name_alert_with_ip_fallback(None, None, None, serves),
+        ];
+        assert_eq!(
+            outcomes,
+            [
+                Ok(()),
+                Ok(()),
+                Err(SslAlert::MISSING_EXTENSION),
+                Err(SslAlert::UNRECOGNIZED_NAME),
                 Err(SslAlert::INTERNAL_ERROR),
                 Err(SslAlert::MISSING_EXTENSION),
             ]

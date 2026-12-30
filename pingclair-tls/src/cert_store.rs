@@ -516,9 +516,17 @@ impl CertStore {
 
         tracing::info!("📁 Initializing CertStore at {:?}", self.path);
 
-        // 📁 Ensure the store root exists without eagerly creating an empty
-        // issuer directory when no public certificates have been written.
-        tokio::fs::create_dir_all(&self.path).await?;
+        // 📁 Ensure the store root exists with owner-only permissions on Unix
+        // without eagerly creating an empty issuer directory when no public
+        // certificates have been written.
+        let root_path = self.path.clone();
+        tokio::task::spawn_blocking(move || crate::secure_file::ensure_private_dir(&root_path))
+            .await
+            .map_err(|error| {
+                CertStoreError::Io(std::io::Error::other(format!(
+                    "certificate store directory setup failed: {error}"
+                )))
+            })??;
 
         self.load_all().await?;
 
@@ -660,7 +668,7 @@ impl CertStore {
             let mut collected = Vec::new();
             for (dir_key, url) in &active_by_key {
                 let dir = self.path.join("certificates").join(dir_key);
-                for certificate in load_site_directories(&dir).await? {
+                for certificate in load_site_directories(&self.path, &dir).await? {
                     let belongs_here = certificate.domains.first().is_some_and(|primary| {
                         self.issuer_directory_for(primary) == Some(url.as_str())
                     });
@@ -676,6 +684,9 @@ impl CertStore {
                     }
                 }
             }
+            // 🔒 Tighten existing non-symlink `acme/` and issuer subdirs on
+            // upgraded stores without creating `acme/` eagerly.
+            tighten_acme_directories(&self.path).await?;
             let before_migration = collected.len();
             migration::migrate_flat_certificates(
                 &self.path,
@@ -697,7 +708,7 @@ impl CertStore {
             }
             collected
         } else {
-            load_site_directories(&self.certificates_path).await?
+            load_site_directories(&self.path, &self.certificates_path).await?
         };
 
         let count = loaded.len();
@@ -796,7 +807,7 @@ impl CertStore {
                 self.certificates_path.clone()
             };
 
-            write_site_directory(&target_dir, &stem, &stored_cert).await?;
+            write_site_directory(&self.path, &target_dir, &stem, &stored_cert).await?;
         }
 
         // 💾 Commit the primary store update to the in-memory cache before
@@ -1030,11 +1041,94 @@ impl CertStore {
 
 // MARK: - Reading stored files
 
+/// 🔒 Tightens existing non-symlink `acme/` and its immediate issuer
+/// subdirectories under `store_root` to mode `0o700` on Unix.
+async fn tighten_acme_directories(store_root: &Path) -> Result<(), CertStoreError> {
+    let acme_dir = store_root.join("acme");
+    match tokio::fs::symlink_metadata(&acme_dir).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!(
+                "⚠️ Skipping symlinked ACME account directory {:?}; symlink traversal is disabled",
+                acme_dir
+            );
+            return Ok(());
+        }
+        Ok(meta) if meta.is_dir() => {
+            let root = store_root.to_path_buf();
+            let dir = acme_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::secure_file::tighten_private_dir_if_exists(&root, &dir)
+            })
+            .await
+            .map_err(|error| {
+                CertStoreError::Io(std::io::Error::other(format!(
+                    "ACME directory permission hardening failed: {error}"
+                )))
+            })??;
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CertStoreError::Io(error)),
+    }
+    let mut entries = match tokio::fs::read_dir(&acme_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CertStoreError::Io(error)),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let kind = match entry.file_type().await {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let root = store_root.to_path_buf();
+        let dir = entry.path();
+        tokio::task::spawn_blocking(move || {
+            crate::secure_file::tighten_private_dir_if_exists(&root, &dir)
+        })
+        .await
+        .map_err(|error| {
+            CertStoreError::Io(std::io::Error::other(format!(
+                "ACME issuer directory permission hardening failed: {error}"
+            )))
+        })??;
+    }
+    Ok(())
+}
+
 /// 📚 Loads every three-file site directory under `certificates_path`.
 async fn load_site_directories(
+    store_root: &Path,
     certificates_path: &Path,
 ) -> Result<Vec<Certificate>, CertStoreError> {
     let mut loaded = Vec::new();
+    match tokio::fs::symlink_metadata(certificates_path).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!(
+                "⚠️ Skipping symlinked certificates directory {:?}; symlink traversal is disabled",
+                certificates_path
+            );
+            return Ok(loaded);
+        }
+        Ok(meta) if meta.is_dir() => {
+            let root = store_root.to_path_buf();
+            let dir = certificates_path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::secure_file::tighten_private_dir_if_exists(&root, &dir)
+            })
+            .await
+            .map_err(|error| {
+                CertStoreError::Io(std::io::Error::other(format!(
+                    "certificate directory permission hardening failed: {error}"
+                )))
+            })??;
+        }
+        Ok(_) => return Ok(loaded),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(loaded),
+        Err(error) => return Err(CertStoreError::Io(error)),
+    }
     let mut entries = match tokio::fs::read_dir(certificates_path).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(loaded),
@@ -1056,6 +1150,19 @@ async fn load_site_directories(
         }
         if !kind.is_dir() {
             continue;
+        }
+        {
+            let root = store_root.to_path_buf();
+            let dir = directory.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::secure_file::tighten_private_dir_if_exists(&root, &dir)
+            })
+            .await
+            .map_err(|error| {
+                CertStoreError::Io(std::io::Error::other(format!(
+                    "site directory permission hardening failed: {error}"
+                )))
+            })??;
         }
         let Some(stem) = directory
             .file_name()
@@ -1200,6 +1307,7 @@ pub(super) fn read_key_public_key(key_pem: &str) -> Result<Vec<u8>, CertStoreErr
 /// 📌 The metadata is written last, though cross-file atomicity comes from the
 /// key/chain pair check in [`read_site_certificate`].
 pub(super) async fn write_site_directory(
+    store_root: &Path,
     certificates_path: &Path,
     stem: &str,
     cert: &Certificate,
@@ -1212,17 +1320,21 @@ pub(super) async fn write_site_directory(
     let json = serde_json::to_string_pretty(&metadata)
         .map_err(|error| CertStoreError::Invalid(error.to_string()))?;
 
-    write_private_files(vec![
-        (
-            directory.join(format!("{stem}.key")),
-            cert.key_pem.clone().into_bytes(),
-        ),
-        (
-            directory.join(format!("{stem}.crt")),
-            cert.cert_pem.clone().into_bytes(),
-        ),
-        (directory.join(format!("{stem}.json")), json.into_bytes()),
-    ])
+    write_private_files(
+        store_root.to_path_buf(),
+        directory.clone(),
+        vec![
+            (
+                directory.join(format!("{stem}.key")),
+                cert.key_pem.clone().into_bytes(),
+            ),
+            (
+                directory.join(format!("{stem}.crt")),
+                cert.cert_pem.clone().into_bytes(),
+            ),
+            (directory.join(format!("{stem}.json")), json.into_bytes()),
+        ],
+    )
     .await
 }
 
@@ -1361,9 +1473,15 @@ fn exported_file_matches(path: &Path, expected: &[u8], expected_mode: u32) -> bo
     std::fs::read(path).is_ok_and(|bytes| bytes == expected)
 }
 
-/// 🔒 Writes each file through the private-material writer, off the reactor.
-async fn write_private_files(files: Vec<(PathBuf, Vec<u8>)>) -> Result<(), CertStoreError> {
+/// 🔒 Writes each file through the private-material writer inside `0o700`
+/// store directories, off the reactor.
+async fn write_private_files(
+    store_root: PathBuf,
+    directory: PathBuf,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), CertStoreError> {
     tokio::task::spawn_blocking(move || {
+        crate::secure_file::ensure_private_dir_under(&store_root, &directory)?;
         for (path, contents) in files {
             crate::secure_file::write_private_file(&path, &contents)?;
         }
@@ -2287,6 +2405,13 @@ mod tests {
     async fn export_path_writes_modes_handles_wildcards_and_cleans_up_on_remove() {
         let store_dir = tempfile::tempdir().unwrap();
         let export_dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = export_dir.path().join("wildcard_.example.com");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let store = CertStore::new(store_dir.path())
             .with_export_path(Some(export_dir.path().to_path_buf()));
         store.init().await.unwrap();
@@ -2333,6 +2458,39 @@ mod tests {
             assert_eq!(
                 std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
                 0o600
+            );
+            // Export directory permissions stay separate from the 0o700 TLS store.
+            assert_eq!(
+                std::fs::metadata(store_dir.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            let certs_dir = store_dir.path().join("certificates");
+            assert_eq!(
+                std::fs::metadata(&certs_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let prod_key =
+                acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
+            let issuer_dir = certs_dir.join(prod_key);
+            assert_eq!(
+                std::fs::metadata(&issuer_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(issuer_dir.join("wildcard_.example.com"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&domain_dir).unwrap().permissions().mode() & 0o777,
+                0o755
             );
         }
 
@@ -2615,5 +2773,53 @@ mod tests {
         reloaded.init().await.unwrap();
         assert!(reloaded.get("alpha.sandbox.test").await.is_none());
         assert!(reloaded.get("beta.sandbox.test").await.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_tightens_existing_store_dirs_to_0700_and_skips_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("store");
+        let prod_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
+        let certs_dir = root.join("certificates");
+        let issuer_dir = certs_dir.join(&prod_key);
+        let site_dir = issuer_dir.join("legacy.example");
+        let acme_dir = root.join("acme");
+        let acme_issuer_dir = acme_dir.join(&prod_key);
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::create_dir_all(&acme_issuer_dir).unwrap();
+
+        let target = outer.path().join("outside-target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, issuer_dir.join("linked.example")).unwrap();
+        std::os::unix::fs::symlink(&target, acme_dir.join("linked-issuer")).unwrap();
+
+        for dir in [
+            outer.path(),
+            &root,
+            &certs_dir,
+            &issuer_dir,
+            &site_dir,
+            &acme_dir,
+            &acme_issuer_dir,
+            &target,
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let store = CertStore::new(&root);
+        store.init().await.unwrap();
+
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(outer.path()), 0o755);
+        assert_eq!(mode(&target), 0o755);
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&certs_dir), 0o700);
+        assert_eq!(mode(&issuer_dir), 0o700);
+        assert_eq!(mode(&site_dir), 0o700);
+        assert_eq!(mode(&acme_dir), 0o700);
+        assert_eq!(mode(&acme_issuer_dir), 0o700);
     }
 }
