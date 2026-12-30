@@ -1,0 +1,288 @@
+name: Build extra release platforms
+
+# 🏗️ Builds the three non-glibc-x86_64/arm64 release binaries outside the
+# frozen Linux builder image:
+#   - macOS aarch64 (native macos-15)
+#   - macOS x86_64  (native macos-15-intel)
+#   - FreeBSD x86_64  (FreeBSD 15.1 VM on ubuntu-24.04)
+#
+# Called by `release.yml` on tag pushes, and directly runnable via
+# `workflow_dispatch` to prove every leg before cutting a release.
+
+on:
+  workflow_call:
+    inputs:
+      version_label:
+        description: 'Bare version without leading `v` used in release archive filenames.'
+        required: false
+        type: string
+        default: '0.0.0-dev'
+      expected_version:
+        description: 'Exact `pingclair version` output required on tag builds (empty skips exact match).'
+        required: false
+        type: string
+        default: ''
+      attest:
+        description: 'Emit GitHub Actions OIDC build provenance attestations for each archive.'
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/build-extra-platforms.yml"
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Optional bare version label for archive filenames.'
+        required: false
+        type: string
+        default: '0.0.0-dev'
+      expected_version:
+        description: 'Optional exact `pingclair version` output to assert.'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: build-extra-platforms-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Build release binary (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macOS aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            key: macos-aarch64
+          - name: macOS x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            key: macos-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        env:
+          CMAKE_VERSION: "4.5.2"
+          CMAKE_SHA256: "55d0cc30ab949dfa074a84cce5b90b45554ed035e032cd6470bc8dae09e86778"
+          NINJA_VERSION: "1.13.2"
+          NINJA_SHA256: "c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
+        run: |
+          set -euo pipefail
+          # Homebrew no longer ships bottles for Intel macOS, so fetch official
+          # universal release binaries instead of building cmake/ninja from source.
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+
+          curl -fsSL -o "${tmp}/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-macos-universal.tar.gz"
+          echo "${CMAKE_SHA256}  ${tmp}/cmake.tar.gz" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/cmake"
+          tar -xzf "${tmp}/cmake.tar.gz" -C "${RUNNER_TEMP}/cmake"
+          echo "${RUNNER_TEMP}/cmake/cmake-${CMAKE_VERSION}-macos-universal/CMake.app/Contents/bin" >> "${GITHUB_PATH}"
+
+          curl -fsSL -o "${tmp}/ninja.zip" \
+            "https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/ninja-mac.zip"
+          echo "${NINJA_SHA256}  ${tmp}/ninja.zip" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/ninja"
+          unzip -q -o "${tmp}/ninja.zip" -d "${RUNNER_TEMP}/ninja"
+          chmod +x "${RUNNER_TEMP}/ninja/ninja"
+          echo "${RUNNER_TEMP}/ninja" >> "${GITHUB_PATH}"
+
+          "${RUNNER_TEMP}/cmake/cmake-${CMAKE_VERSION}-macos-universal/CMake.app/Contents/bin/cmake" --version
+          "${RUNNER_TEMP}/ninja/ninja" --version
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.platform.target }}
+
+      - name: Build the release binary
+        env:
+          CMAKE_GENERATOR: Ninja
+          CARGO_INCREMENTAL: "0"
+        run: cargo +1.100.1 build --release --locked --target "${{ matrix.platform.target }}"
+
+      - name: Smoke test the binary
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.platform.target }}/release/pingclair"
+          version_output="$("$binary" version)"
+          echo "$version_output"
+          if [ -n "${EXPECTED_VERSION}" ] && [ "${version_output}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::binary reports ${version_output}, expected ${EXPECTED_VERSION}"
+            exit 1
+          fi
+          sudo mkdir -p /etc/pingclair/certs
+          sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -days 1 -subj "/CN=example.com" \
+            -addext "subjectAltName=DNS:example.com" \
+            -keyout /etc/pingclair/certs/example.com.key \
+            -out /etc/pingclair/certs/example.com.pem
+          sudo chmod 0644 /etc/pingclair/certs/example.com.key /etc/pingclair/certs/example.com.pem
+          for config in examples/basic.pingclair examples/reverse_proxy.pingclair \
+            examples/layer4.pingclair examples/extensions.pingclair \
+            examples/full_featured.pingclair site/Pingclairfile; do
+            "$binary" validate "${config}"
+          done
+
+      - name: Package and checksum
+        env:
+          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
+        run: |
+          set -euo pipefail
+          cd "target/${{ matrix.platform.target }}/release"
+          archive="pingclair-${VERSION_LABEL}-${{ matrix.platform.target }}.tar.gz"
+          tar -czf "${archive}" pingclair
+          shasum -a 256 "${archive}" > "SHA256SUMS-${{ matrix.platform.target }}.txt"
+
+      - name: Attest release archive provenance
+        if: ${{ inputs.attest }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/${{ matrix.platform.target }}/release/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.target }}.tar.gz
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pingclair-${{ matrix.platform.target }}
+          path: |
+            target/${{ matrix.platform.target }}/release/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.target }}.tar.gz
+            target/${{ matrix.platform.target }}/release/SHA256SUMS-${{ matrix.platform.target }}.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  build-freebsd:
+    name: Build release binary (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: FreeBSD x86_64
+            runner: ubuntu-24.04
+            vm_arch: ""
+            rust_target: x86_64-unknown-freebsd
+            rust_sha256: 864571c768d7ef4355be8c65c630333293ff2c3ce40a2af2d74078b7473a1b57
+            key: freebsd-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and smoke test inside FreeBSD 15.1 VM
+        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        with:
+          release: "15.1"
+          arch: ${{ matrix.platform.vm_arch }}
+          mem: "8192"
+          envs: VERSION_LABEL EXPECTED_VERSION RUST_TARGET RUST_SHA256
+          prepare: |
+            set -e
+            pkg install -y bash cmake ninja perl5 gmake pkgconf git curl llvm
+          run: |
+            set -e
+            echo "🖥️ The guest"
+            uname -a
+            freebsd-version -ku
+            sysctl hw.ncpu hw.physmem
+            df -h /
+
+            echo "🦀 Installing Rust 1.100.1 (${RUST_TARGET})"
+            fetch -q -o /tmp/rust.tar.xz "https://static.rust-lang.org/dist/rust-1.100.1-${RUST_TARGET}.tar.xz"
+            got=$(sha256 -q /tmp/rust.tar.xz)
+            [ "${got}" = "${RUST_SHA256}" ]
+            mkdir -p /tmp/rust
+            tar -xJf /tmp/rust.tar.xz -C /tmp/rust --strip-components=1
+            /tmp/rust/install.sh --prefix=/usr/local --disable-ldconfig --components="rustc,cargo,rust-std-${RUST_TARGET}"
+            export PATH=/usr/local/bin:${PATH}
+            rustc --version
+            cargo --version
+
+            export CMAKE_GENERATOR=Ninja
+            export CARGO_INCREMENTAL=0
+            libclang=$(find /usr/local -maxdepth 4 -name 'libclang.so*' -print -quit)
+            [ -n "${libclang}" ]
+            export LIBCLANG_PATH=$(dirname "${libclang}")
+            echo "🧩 LIBCLANG_PATH=${LIBCLANG_PATH}"
+
+            cargo build --locked --release -p pingclair
+            BIN=target/release/pingclair
+            version_output="$("${BIN}" version)"
+            echo "${version_output}"
+            if [ -n "${EXPECTED_VERSION}" ] && [ "${version_output}" != "${EXPECTED_VERSION}" ]; then
+              echo "binary reports ${version_output}, expected ${EXPECTED_VERSION}" >&2
+              exit 1
+            fi
+
+            for config in examples/basic.pingclair examples/reverse_proxy.pingclair \
+              examples/layer4.pingclair examples/extensions.pingclair site/Pingclairfile; do
+              "${BIN}" validate --config "${config}"
+            done
+
+            printf 'http://example.test:8080 {\n    respond "hello from Pingclair"\n}\n' > /tmp/smoke.pingclair
+            "${BIN}" run /tmp/smoke.pingclair > /tmp/pingclair-smoke.log 2>&1 &
+            SERVER_PID=$!
+            TRIES=0
+            until curl -fsS -H 'Host: example.test' 'http://[::1]:8080/' -o /tmp/pingclair-body; do
+              TRIES=$((TRIES + 1))
+              if [ "${TRIES}" -gt 30 ]; then
+                cat /tmp/pingclair-smoke.log
+                exit 1
+              fi
+              sleep 1
+            done
+            grep -q "hello from Pingclair" /tmp/pingclair-body
+            kill "${SERVER_PID}" 2>/dev/null || true
+            wait "${SERVER_PID}" 2>/dev/null || true
+
+            mkdir -p freebsd-dist
+            archive="pingclair-${VERSION_LABEL}-${RUST_TARGET}.tar.gz"
+            tar -czf "freebsd-dist/${archive}" -C target/release pingclair
+            digest=$(sha256 -q "freebsd-dist/${archive}")
+            printf '%s  %s\n' "${digest}" "${archive}" > "freebsd-dist/SHA256SUMS-${RUST_TARGET}.txt"
+            rm -rf target
+        env:
+          VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          RUST_TARGET: ${{ matrix.platform.rust_target }}
+          RUST_SHA256: ${{ matrix.platform.rust_sha256 }}
+
+      - name: Attest release archive provenance
+        if: ${{ inputs.attest }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: freebsd-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.rust_target }}.tar.gz
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pingclair-${{ matrix.platform.rust_target }}
+          path: |
+            freebsd-dist/pingclair-${{ inputs.version_label || '0.0.0-dev' }}-${{ matrix.platform.rust_target }}.tar.gz
+            freebsd-dist/SHA256SUMS-${{ matrix.platform.rust_target }}.txt
+          retention-days: 7
+          if-no-files-found: error

@@ -166,11 +166,18 @@ service management, verification, removal, and troubleshooting.
 
 ### Release binaries and containers
 
-The `pingclair-linux-x86_64.tar.gz` and `pingclair-linux-aarch64.tar.gz` assets
-are dynamically linked Linux binaries built on Ubuntu 24.04. They require glibc
-2.39 or newer and the GNU C++ runtime — `libstdc++.so.6`, `libgcc_s.so.1`, and
-`libm.so.6` alongside `libc.so.6`. `ldd pingclair` lists what a given host must
-provide. Copying the tarball's binary into `FROM scratch` or a distroless image
+Release archives follow `pingclair-<version>-<target>.tar.gz` (without a
+leading `v`) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-apple-darwin`, `aarch64-apple-darwin`, and `x86_64-unknown-freebsd`,
+alongside a merged
+`pingclair-<version>-checksums.txt`. Every archive and the checksum file include
+detached Cosign keyless `.pem` and `.sig` files (Cosign v2 format) in addition
+to GitHub Actions build provenance attestations.
+
+The Linux GNU tarballs are dynamically linked binaries built on Ubuntu 24.04.
+They require glibc 2.39 or newer and the GNU C++ runtime — `libstdc++.so.6`,
+`libgcc_s.so.1`, and `libm.so.6` alongside `libc.so.6`. `ldd pingclair` lists
+what a given host must provide. Copying the tarball's binary into `FROM scratch` or a distroless image
 fails with `no such file or directory`, because the dynamic loader is part of
 the glibc the image is missing.
 

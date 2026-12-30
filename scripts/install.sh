@@ -123,16 +123,18 @@ ARCH=$(uname -m)
 case $ARCH in
     x86_64)
         ASSET_KEY="x86_64"
+        TARGET_TRIPLE="x86_64-unknown-linux-gnu"
         ;;
     aarch64)
         ASSET_KEY="aarch64"
+        TARGET_TRIPLE="aarch64-unknown-linux-gnu"
         ;;
     *)
         echo -e "${RED}Unsupported architecture: $ARCH${NC}"
         exit 1
         ;;
 esac
-echo "Detected architecture: $ARCH"
+echo "Detected architecture: $ARCH ($TARGET_TRIPLE)"
 
 # 4. Download or build the binary
 REPO="dorianverlaine/pingclair"
@@ -183,22 +185,43 @@ else
     if [ "$INSTALL_MODE" = "prerelease" ]; then
         RELEASE_CHANNEL="prerelease"
     fi
-    TAR_NAME="pingclair-linux-$ASSET_KEY.tar.gz"
+    LEGACY_TAR_NAME="pingclair-linux-$ASSET_KEY.tar.gz"
+    LEGACY_SUM_NAME="SHA256SUMS-$ASSET_KEY.txt"
+    TAR_NAME=""
+    SUM_NAME=""
     RELEASE_SOURCE=""
     EXPECTED_SHA256=""
     LATEST_TAG=""
     LATEST_RELEASE_URL=""
     LATEST_SUM_URL=""
+    LATEST_PEM_URL=""
+    LATEST_SIG_URL=""
 
     CHANNEL_DOCUMENT=$(curl -fsSL --max-time 20 "$RELEASES_BASE_URL/channels/$RELEASE_CHANNEL" 2>/dev/null || true)
     if [ -n "$CHANNEL_DOCUMENT" ]; then
         LATEST_TAG=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".tag_name // empty" 2>/dev/null || true)
-        LATEST_RELEASE_URL=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"$TAR_NAME\") | .browser_download_url" 2>/dev/null | head -n 1)
-        EXPECTED_SHA256=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"$TAR_NAME\") | .digest" 2>/dev/null | head -n 1 | sed 's/^sha256://')
-        if [ -n "$LATEST_RELEASE_URL" ] && [ "$LATEST_RELEASE_URL" != "null" ] \
-            && [ -n "$EXPECTED_SHA256" ] && [ "$EXPECTED_SHA256" != "null" ]; then
-            RELEASE_SOURCE="releases.pingclair.com"
-        fi
+        VER_LABEL="${LATEST_TAG#v}"
+        NEW_TAR_NAME="pingclair-${VER_LABEL}-${TARGET_TRIPLE}.tar.gz"
+        NEW_SUM_NAME="pingclair-${VER_LABEL}-checksums.txt"
+        for candidate in "$NEW_TAR_NAME" "$LEGACY_TAR_NAME"; do
+            cand_url=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"$candidate\") | .browser_download_url" 2>/dev/null | head -n 1)
+            cand_sum=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"$candidate\") | .digest" 2>/dev/null | head -n 1 | sed 's/^sha256://')
+            if [ -n "$cand_url" ] && [ "$cand_url" != "null" ] \
+                && [ -n "$cand_sum" ] && [ "$cand_sum" != "null" ]; then
+                TAR_NAME="$candidate"
+                LATEST_RELEASE_URL="$cand_url"
+                EXPECTED_SHA256="$cand_sum"
+                if [ "$candidate" = "$NEW_TAR_NAME" ]; then
+                    SUM_NAME="$NEW_SUM_NAME"
+                else
+                    SUM_NAME="$LEGACY_SUM_NAME"
+                fi
+                LATEST_PEM_URL=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"${TAR_NAME}.pem\") | .browser_download_url" 2>/dev/null | head -n 1)
+                LATEST_SIG_URL=$(printf '%s' "$CHANNEL_DOCUMENT" | jq -r ".assets[] | select(.name == \"${TAR_NAME}.sig\") | .browser_download_url" 2>/dev/null | head -n 1)
+                RELEASE_SOURCE="releases.pingclair.com"
+                break
+            fi
+        done
     fi
 
     if [ -z "$RELEASE_SOURCE" ]; then
@@ -244,11 +267,26 @@ else
             | last // {}
         ' 2>/dev/null || printf '{}')
         LATEST_TAG=$(printf '%s' "$LATEST_RELEASE" | jq -r ".tag_name // empty")
-        LATEST_RELEASE_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name | contains(\"$ASSET_KEY\") and contains(\"linux\")) | .browser_download_url" | head -n 1)
-        LATEST_SUM_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"SHA256SUMS-$ASSET_KEY.txt\") | .browser_download_url" | head -n 1)
-        if [ -n "$LATEST_RELEASE_URL" ] && [ "$LATEST_RELEASE_URL" != "null" ]; then
-            RELEASE_SOURCE="github.com"
-        fi
+        VER_LABEL="${LATEST_TAG#v}"
+        NEW_TAR_NAME="pingclair-${VER_LABEL}-${TARGET_TRIPLE}.tar.gz"
+        NEW_SUM_NAME="pingclair-${VER_LABEL}-checksums.txt"
+        for candidate in "$NEW_TAR_NAME" "$LEGACY_TAR_NAME"; do
+            cand_url=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"$candidate\") | .browser_download_url" 2>/dev/null | head -n 1)
+            if [ -n "$cand_url" ] && [ "$cand_url" != "null" ]; then
+                TAR_NAME="$candidate"
+                LATEST_RELEASE_URL="$cand_url"
+                if [ "$candidate" = "$NEW_TAR_NAME" ]; then
+                    SUM_NAME="$NEW_SUM_NAME"
+                else
+                    SUM_NAME="$LEGACY_SUM_NAME"
+                fi
+                LATEST_SUM_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"$SUM_NAME\") | .browser_download_url" 2>/dev/null | head -n 1)
+                LATEST_PEM_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"${TAR_NAME}.pem\") | .browser_download_url" 2>/dev/null | head -n 1)
+                LATEST_SIG_URL=$(printf '%s' "$LATEST_RELEASE" | jq -r ".assets[] | select(.name == \"${TAR_NAME}.sig\") | .browser_download_url" 2>/dev/null | head -n 1)
+                RELEASE_SOURCE="github.com"
+                break
+            fi
+        done
     fi
 
     # 🚧 Until the first stable release exists, the newest release can still
@@ -293,17 +331,41 @@ else
         fi
         echo "✅ sha256 matches the release channel document"
     else
-        CHECKSUMS_FILE="$INSTALL_WORKSPACE/SHA256SUMS-$ASSET_KEY.txt"
+        CHECKSUMS_FILE="$INSTALL_WORKSPACE/$SUM_NAME"
         if [ -z "$LATEST_SUM_URL" ] || [ "$LATEST_SUM_URL" == "null" ]; then
-            echo -e "${RED}Error: $LATEST_TAG publishes no SHA256SUMS-$ASSET_KEY.txt, so the download cannot be verified.${NC}"
+            echo -e "${RED}Error: $LATEST_TAG publishes no $SUM_NAME, so the download cannot be verified.${NC}"
             exit 1
         fi
         curl --connect-timeout 10 --max-time 30 -L -o "$CHECKSUMS_FILE" "$LATEST_SUM_URL"
+        TARGET_SUM_FILE="$INSTALL_WORKSPACE/target.sha256"
+        awk -v name="$TAR_NAME" '$2 == name { print; found = 1 } END { exit !found }' \
+            "$CHECKSUMS_FILE" > "$TARGET_SUM_FILE" || {
+            echo -e "${RED}Error: $SUM_NAME contains no entry for $TAR_NAME.${NC}"
+            exit 1
+        }
         if command -v sha256sum >/dev/null 2>&1; then
-            (cd "$INSTALL_WORKSPACE" && sha256sum -c "SHA256SUMS-$ASSET_KEY.txt")
+            (cd "$INSTALL_WORKSPACE" && sha256sum -c "$TARGET_SUM_FILE")
         else
-            (cd "$INSTALL_WORKSPACE" && shasum -a 256 -c "SHA256SUMS-$ASSET_KEY.txt")
+            (cd "$INSTALL_WORKSPACE" && shasum -a 256 -c "$TARGET_SUM_FILE")
         fi
+    fi
+    # 🔐 Verify Cosign keyless signature/certificate when available and published.
+    if command -v cosign >/dev/null 2>&1 \
+        && [ -n "$LATEST_PEM_URL" ] && [ "$LATEST_PEM_URL" != "null" ] \
+        && [ -n "$LATEST_SIG_URL" ] && [ "$LATEST_SIG_URL" != "null" ]; then
+        echo "Verifying Cosign keyless signature for $TAR_NAME..."
+        curl --connect-timeout 10 --max-time 30 -fsSL -o "${DOWNLOAD_ARCHIVE}.pem" "$LATEST_PEM_URL"
+        curl --connect-timeout 10 --max-time 30 -fsSL -o "${DOWNLOAD_ARCHIVE}.sig" "$LATEST_SIG_URL"
+        if ! cosign verify-blob \
+            --certificate "${DOWNLOAD_ARCHIVE}.pem" \
+            --signature "${DOWNLOAD_ARCHIVE}.sig" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity-regexp "^https://github\.com/dorianverlaine/pingclair/\.github/workflows/release\.yml@refs/tags/v" \
+            "$DOWNLOAD_ARCHIVE"; then
+            echo -e "${RED}Error: Cosign signature verification failed for $TAR_NAME.${NC}"
+            exit 1
+        fi
+        echo "✅ Cosign signature verified"
     fi
     # 🔐 Verify GitHub OIDC build provenance when `gh` is available. Fail closed
     # on any verification failure, and allow operators on hardened hosts to
