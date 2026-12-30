@@ -854,7 +854,7 @@ async fn read_bounded_body(
 fn build_http_client(scheme: &str, ca_root_pem: Option<&[u8]>) -> Result<HttpsClient, S3Error> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
     let builder = hyper_rustls::HttpsConnectorBuilder::new();
     let connector = if let Some(pem) = ca_root_pem {

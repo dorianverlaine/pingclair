@@ -136,7 +136,9 @@ impl AcmeHttpClient {
         // matches `hyper::Request::uri().to_string()` even for uppercase hosts.
         let normalized_directory_url = parsed_directory.to_string();
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let connector_builder = if let Some(roots) = trust_roots {
             let tls_config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

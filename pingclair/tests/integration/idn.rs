@@ -411,13 +411,12 @@ async fn json_admin_load_and_cli_normalize_unicode_and_reject_invalid_idna() {
 }
 
 fn tls_client_hello(sni: &str) -> Vec<u8> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let mut client =
         rustls::ClientConnection::new(Arc::new(config), sni.to_string().try_into().unwrap())

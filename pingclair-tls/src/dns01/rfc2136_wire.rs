@@ -180,9 +180,10 @@ pub(super) fn fqdn_name(name: &str) -> Result<Name, DnsError> {
 }
 
 /// 🧾 Encodes `value` into <= 255-byte character strings for an RFC 1035 TXT RR.
-pub(super) fn txt_rdata(value: &str) -> TXT {
+pub(super) fn txt_rdata(value: &str) -> Result<TXT, DnsError> {
     let chunks: Vec<&[u8]> = value.as_bytes().chunks(255).collect();
-    TXT::from_bytes(chunks)
+    TXT::try_new(chunks.into_iter())
+        .map_err(|error| DnsError::Config(format!("invalid TXT record data: {error}")))
 }
 
 /// 🎲 Generates a random non-zero DNS transaction identifier.

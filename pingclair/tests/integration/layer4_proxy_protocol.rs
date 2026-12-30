@@ -230,26 +230,23 @@ async fn tls_matcher_preread_replays_client_hello_after_proxy_v2_and_completes_h
         let key_der = rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der())
             .expect("private key der");
 
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server_cfg = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der)
-            .expect("rustls server config"),
+            rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .expect("rustls server config"),
         );
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der).unwrap();
         let client_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
         );
 
         let tls_origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();

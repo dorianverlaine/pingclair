@@ -76,7 +76,7 @@ ipnet.workspace = true
 [target.'cfg(unix)'.dependencies]
 # 🌐 Enumerates local addresses covered by wildcard listeners for L4 DNS policy.
 nix = { version = "=0.31.3", features = ["net"] }
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 # 📐 `getrlimit` for the startup descriptor-budget warning (issue #33).
 libc.workspace = true
 

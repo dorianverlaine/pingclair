@@ -3422,11 +3422,15 @@ mod tests {
     #[test]
     fn framing_rejects_content_length_that_is_not_all_digits() {
         for bad in ["+5", " 5", "5 ", "", "5,5", "0x5", "-1", "५"] {
+            // `http` 1.6 rejects non-ASCII bytes in `from_str`; use `from_bytes`
+            // so the raw obs-text digit still exercises `check_request_framing`.
+            let mut headers = HeaderMap::new();
+            headers.append(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_bytes(bad.as_bytes()).unwrap(),
+            );
             assert_eq!(
-                check_request_framing(
-                    http::Version::HTTP_11,
-                    &headers_of(&[("content-length", bad)])
-                ),
+                check_request_framing(http::Version::HTTP_11, &headers),
                 Err(FramingRejection::MalformedContentLength),
                 "Content-Length {bad:?} must be refused"
             );
