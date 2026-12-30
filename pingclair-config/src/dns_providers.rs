@@ -4,14 +4,14 @@
 //! 📡 Shared validation for DNS-01 providers and challenge settings.
 //!
 //! 📌 Checked during `validate_config` (both Pingclairfile compilation and
-//! Admin `/load` JSON) so missing credentials, unknown settings, reserved hook
-//! environment names, and unimplemented providers fail before startup rather
-//! than at the first certificate order.
+//! Admin `/load` JSON) so missing credentials, unknown settings, reserved or
+//! blocked hook environment names, and unimplemented providers fail before
+//! startup rather than at the first certificate order.
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    DnsChallengeConfig, DnsProviderConfig, SecretString, normalize_domain_host,
-    normalize_host_or_hostport,
+    DnsChallengeConfig, DnsProviderConfig, SecretString, blocked_exec_env_reason,
+    normalize_domain_host, normalize_host_or_hostport,
 };
 use std::collections::BTreeMap;
 
@@ -592,12 +592,9 @@ fn validate_exec_env(env: &BTreeMap<String, SecretString>) -> CompileResult<()> 
                 ),
             });
         }
-        if name.starts_with("PINGCLAIR_DNS01_") || name.starts_with("CERTBOT_") {
+        if let Some(reason) = blocked_exec_env_reason(name) {
             return Err(CompileError::InvalidServer {
-                message: format!(
-                    "DNS provider `exec` environment variable `{name}` uses a reserved challenge \
-                     prefix (`PINGCLAIR_DNS01_` or `CERTBOT_`)"
-                ),
+                message: format!("dns exec environment variable `{name}` {reason}"),
             });
         }
         if value.expose().contains('\0') {
@@ -762,6 +759,105 @@ mod tests {
             );
             assert!(adapt(source).is_ok());
         }
+    }
+
+    #[test]
+    fn dns_exec_refuses_loader_shell_and_interpreter_injection_env_vars() {
+        for (name, needle) in [
+            ("LD_PRELOAD", "dynamic-linker"),
+            ("LD_LIBRARY_PATH", "dynamic-linker"),
+            ("ld_preload", "dynamic-linker"),
+            ("DYLD_INSERT_LIBRARIES", "dynamic-linker"),
+            ("dyld_insert_libraries", "dynamic-linker"),
+            ("GLIBC_TUNABLES", "dynamic-linker"),
+            ("PATH", "absolute paths"),
+            ("Path", "absolute paths"),
+            ("IFS", "shell startup"),
+            ("CDPATH", "shell startup"),
+            ("ENV", "shell startup"),
+            ("BASH_ENV", "shell startup"),
+            ("SHELLOPTS", "shell startup"),
+            ("BASHOPTS", "shell startup"),
+            ("PS4", "shell startup"),
+            ("ZDOTDIR", "shell startup"),
+            ("FPATH", "shell startup"),
+            ("GCONV_PATH", "shell startup"),
+            ("LOCPATH", "shell startup"),
+            ("NLSPATH", "shell startup"),
+            ("HOSTALIASES", "shell startup"),
+            ("RESOLV_HOST_CONF", "shell startup"),
+            ("OPENSSL_CONF", "shell startup"),
+            ("OPENSSL_MODULES", "shell startup"),
+            ("PERL5OPT", "inject flags or code"),
+            ("PERL5LIB", "inject flags or code"),
+            ("PERLLIB", "inject flags or code"),
+            ("PERL5DB", "inject flags or code"),
+            ("PERL5DB_THREADED", "inject flags or code"),
+            ("PYTHONSTARTUP", "inject flags or code"),
+            ("PYTHONPATH", "inject flags or code"),
+            ("PYTHONHOME", "inject flags or code"),
+            ("PYTHONUSERBASE", "inject flags or code"),
+            ("NODE_OPTIONS", "inject flags or code"),
+            ("NODE_PATH", "inject flags or code"),
+            ("RUBYOPT", "inject flags or code"),
+            ("RUBYLIB", "inject flags or code"),
+            ("JAVA_TOOL_OPTIONS", "inject flags or code"),
+            ("_JAVA_OPTIONS", "inject flags or code"),
+            ("JDK_JAVA_OPTIONS", "inject flags or code"),
+            ("GOFLAGS", "inject flags or code"),
+            ("PINGCLAIR_DNS01_ACTION", "reserved"),
+            ("pingclair_dns01_zone", "reserved"),
+            ("certbot_domain", "reserved"),
+        ] {
+            let source = format!(
+                "example.com {{\n    tls {{\n        dns exec /usr/local/bin/hook.sh {{\n            env {name} secret-val-should-not-leak\n        }}\n    }}\n}}\n"
+            );
+            let error = compile(&source).expect_err(&format!("must refuse `{name}`"));
+            let message = error.to_string();
+            assert!(
+                message.to_ascii_lowercase().contains(needle),
+                "expected `{needle}` for `{name}`, got `{message}`"
+            );
+            assert!(
+                !message.contains("secret-val-should-not-leak"),
+                "error leaked env value for `{name}`: `{message}`"
+            );
+
+            // 🛡️ Verify the Admin JSON path enforces the same blocklist.
+            let json_cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+                "servers": [{
+                    "name": "example.com",
+                    "listen": [":443"],
+                    "tls": {
+                        "auto": true,
+                        "dns_challenge": {
+                            "provider": {
+                                "name": "exec",
+                                "arguments": ["/usr/local/bin/hook.sh"],
+                                "env": { (name): "secret-val-should-not-leak" }
+                            }
+                        }
+                    }
+                }]
+            }))
+            .expect("parse json");
+            let json_err =
+                validate_config(&json_cfg).expect_err(&format!("JSON must refuse `{name}`"));
+            let json_message = json_err.to_string();
+            assert!(
+                json_message.to_ascii_lowercase().contains(needle),
+                "expected `{needle}` for JSON `{name}`, got `{json_message}`"
+            );
+            assert!(
+                !json_message.contains("secret-val-should-not-leak"),
+                "JSON error leaked env value for `{name}`: `{json_message}`"
+            );
+        }
+
+        // 👍 Ordinary credential, tuning, near-miss, and hook-context
+        // variables remain accepted.
+        let ok_source = "example.com {\n    tls {\n        dns exec /usr/local/bin/hook.sh {\n            env CF_API_TOKEN cf-token\n            env HOOK_TIMEOUT 30\n            env API_ENV production\n            env ZONE_PATH /zones/example\n            env API_PATH /v1/dns\n            env MY_LD_MODE strict\n            env CERTBOTISH 1\n            env HOME /var/lib/pingclair\n            env TMPDIR /tmp/pingclair\n            env SSL_CERT_FILE /etc/ssl/custom-ca.pem\n            env SSL_CERT_DIR /etc/ssl/certs\n            env XDG_CONFIG_HOME /etc/pingclair\n        }\n    }\n    respond \"ok\"\n}\n";
+        assert!(compile(ok_source).is_ok());
     }
 
     #[test]

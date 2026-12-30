@@ -157,6 +157,20 @@ example.com {
   `PINGCLAIR_DNS01_DOMAIN`, `PINGCLAIR_DNS01_VALUE`, `PINGCLAIR_DNS01_TTL`,
   `PINGCLAIR_DNS01_ZONE`, `CERTBOT_DOMAIN`, `CERTBOT_VALIDATION`, and
   `CERTBOT_AUTH_OUTPUT` (first non-empty stdout line captured during `present`).
+- Rejects configured `env` names (matched ASCII case-insensitively) across the
+  reserved challenge prefixes (`PINGCLAIR_DNS01_*`, `CERTBOT_*`), `PATH`,
+  dynamic-linker controls (`LD_*`, `DYLD_*`, `GLIBC_TUNABLES`), shell, loader,
+  resolver, and OpenSSL variables (`IFS`, `CDPATH`, `ENV`, `BASH_ENV`,
+  `SHELLOPTS`, `BASHOPTS`, `PS4`, `ZDOTDIR`, `FPATH`, `GCONV_PATH`, `LOCPATH`,
+  `NLSPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `OPENSSL_CONF`,
+  `OPENSSL_MODULES`), and runtime-injection variables (`PERL5OPT`, `PERL5LIB`,
+  `PERLLIB`, `PERL5DB`, `PERL5DB_THREADED`, `PYTHONSTARTUP`, `PYTHONPATH`,
+  `PYTHONHOME`, `PYTHONUSERBASE`, `NODE_OPTIONS`, `NODE_PATH`, `RUBYOPT`,
+  `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`,
+  `GOFLAGS`). Inherit `PATH` from the parent service environment or invoke
+  executables by absolute path in the hook command and scripts; `HOME`,
+  `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `XDG_CONFIG_HOME` remain
+  allowed.
 
 ## 🟠 AliDNS (Alibaba Cloud DNS)
 

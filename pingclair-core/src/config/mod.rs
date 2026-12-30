@@ -51,6 +51,7 @@ pub use observability::{
     LogTransformConfig, MAX_TRACE_BODY_BYTES, TemplateField, TemplatePart, TraceConfig, TraceLevel,
     parse_log_filter_field,
 };
+pub use pingclair_tls::dns01::exec::blocked_exec_env_reason;
 pub use pingclair_tls::jwt::JwtAlgorithm;
 pub use secret::SecretString;
 pub use shared_ports::{FoldedListener, SharedPortConflict, SharedPortFold, covering_wildcard};

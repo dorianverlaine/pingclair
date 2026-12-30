@@ -63,6 +63,54 @@ const SAFE_INHERITED_ENV: [&str; 12] = [
 /// 🔍 Conservative default search path used if the parent process has no `PATH`.
 const FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// 🛡️ Dynamic-linker variable prefixes that can inject or redirect shared
+/// libraries inside a `dns exec` hook process.
+const BLOCKED_LINKER_ENV_PREFIXES: [&str; 2] = ["LD_", "DYLD_"];
+
+/// 🛡️ Shell, loader, resolver, and OpenSSL variables that alter command
+/// lookup, word splitting, shell startup scripts, DNS overrides, or TLS module
+/// loading inside a `dns exec` hook process.
+const BLOCKED_SHELL_EXEC_ENV_NAMES: [&str; 16] = [
+    "IFS",
+    "CDPATH",
+    "ENV",
+    "BASH_ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "ZDOTDIR",
+    "FPATH",
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "HOSTALIASES",
+    "RESOLV_HOST_CONF",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+];
+
+/// 🛡️ Runtime flags and module-search variables that inject code when a hook
+/// runs under Perl, Python, Node.js, Ruby, Java, or Go.
+const BLOCKED_INTERPRETER_ENV_NAMES: [&str; 17] = [
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
+    "PERL5DB_THREADED",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GOFLAGS",
+];
+
 /// 🛠️ Configuration for [`ExecProvider`].
 #[derive(Debug, Clone)]
 pub struct ExecOptions {
@@ -212,8 +260,10 @@ impl ExecProvider {
             }
         }
 
-        // 🔐 Configured credentials first, then runtime challenge variables so
-        // system state is always authoritative.
+        // 🔐 Configured credentials run after the inherited baseline (and
+        // `validate_env_name` blocks `PATH`, dynamic-linker, shell-injection,
+        // and reserved challenge names), then runtime challenge variables are
+        // set last so system state is always authoritative.
         for (name, secret) in &self.env {
             command.env(name, secret.expose());
         }
@@ -408,6 +458,51 @@ fn validate_program_path(label: &str, path: String) -> Result<String, DnsError> 
     Ok(path)
 }
 
+/// 🚫 Returns the refusal reason for dangerous or reserved `dns exec`
+/// environment variable names, or `None` when the name is permitted.
+///
+/// Re-exported through `pingclair_core::config` so configuration validation
+/// and runtime hook execution enforce the exact same blocklist.
+pub fn blocked_exec_env_reason(name: &str) -> Option<&'static str> {
+    // 🛡️ Fold ASCII case so lowercase or mixed-case spellings (such as
+    // `ld_preload` or `Path`) cannot slip past review or affect
+    // case-insensitive environments.
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("PINGCLAIR_DNS01_") || upper.starts_with("CERTBOT_") {
+        return Some("uses a reserved challenge prefix (`PINGCLAIR_DNS01_` or `CERTBOT_`)");
+    }
+    if upper == "PATH" {
+        return Some(
+            "cannot override `PATH` because it changes executable lookup for the hook and its \
+             subprocesses; inherit `PATH` from the parent environment or pass absolute paths in \
+             the hook command and scripts",
+        );
+    }
+    if upper == "GLIBC_TUNABLES"
+        || BLOCKED_LINKER_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+    {
+        return Some(
+            "is blocked because dynamic-linker variables (`LD_*`, `DYLD_*`, `GLIBC_TUNABLES`) \
+             can alter loader behavior or inject code into the hook process",
+        );
+    }
+    if BLOCKED_SHELL_EXEC_ENV_NAMES.contains(&upper.as_str()) {
+        return Some(
+            "is blocked because it can alter shell startup, word splitting, loader or resolver \
+             lookup, or OpenSSL configuration in the hook process",
+        );
+    }
+    if BLOCKED_INTERPRETER_ENV_NAMES.contains(&upper.as_str()) {
+        return Some(
+            "is blocked because it can inject flags or code into Perl, Python, Node.js, Ruby, \
+             Java, or Go hook processes",
+        );
+    }
+    None
+}
+
 fn validate_env_name(name: &str) -> Result<(), DnsError> {
     let mut chars = name.chars();
     let valid = chars
@@ -419,9 +514,9 @@ fn validate_env_name(name: &str) -> Result<(), DnsError> {
             "dns exec environment variable `{name}` must match ASCII `[A-Za-z_][A-Za-z0-9_]*`"
         )));
     }
-    if name.starts_with("PINGCLAIR_DNS01_") || name.starts_with("CERTBOT_") {
+    if let Some(reason) = blocked_exec_env_reason(name) {
         return Err(DnsError::Config(format!(
-            "dns exec environment variable `{name}` uses a reserved challenge prefix"
+            "dns exec environment variable `{name}` {reason}"
         )));
     }
     Ok(())
@@ -515,4 +610,96 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_env_blocks_loader_shell_interpreter_and_reserved_names() {
+        for (name, needle) in [
+            ("LD_PRELOAD", "dynamic-linker"),
+            ("LD_LIBRARY_PATH", "dynamic-linker"),
+            ("ld_preload", "dynamic-linker"),
+            ("DYLD_INSERT_LIBRARIES", "dynamic-linker"),
+            ("dyld_insert_libraries", "dynamic-linker"),
+            ("GLIBC_TUNABLES", "dynamic-linker"),
+            ("PATH", "absolute paths"),
+            ("Path", "absolute paths"),
+            ("IFS", "shell startup"),
+            ("CDPATH", "shell startup"),
+            ("ENV", "shell startup"),
+            ("BASH_ENV", "shell startup"),
+            ("SHELLOPTS", "shell startup"),
+            ("BASHOPTS", "shell startup"),
+            ("PS4", "shell startup"),
+            ("ZDOTDIR", "shell startup"),
+            ("FPATH", "shell startup"),
+            ("GCONV_PATH", "shell startup"),
+            ("LOCPATH", "shell startup"),
+            ("NLSPATH", "shell startup"),
+            ("HOSTALIASES", "shell startup"),
+            ("RESOLV_HOST_CONF", "shell startup"),
+            ("OPENSSL_CONF", "shell startup"),
+            ("OPENSSL_MODULES", "shell startup"),
+            ("PERL5OPT", "inject flags or code"),
+            ("PERL5LIB", "inject flags or code"),
+            ("PERLLIB", "inject flags or code"),
+            ("PERL5DB", "inject flags or code"),
+            ("PERL5DB_THREADED", "inject flags or code"),
+            ("PYTHONSTARTUP", "inject flags or code"),
+            ("PYTHONPATH", "inject flags or code"),
+            ("PYTHONHOME", "inject flags or code"),
+            ("PYTHONUSERBASE", "inject flags or code"),
+            ("NODE_OPTIONS", "inject flags or code"),
+            ("NODE_PATH", "inject flags or code"),
+            ("RUBYOPT", "inject flags or code"),
+            ("RUBYLIB", "inject flags or code"),
+            ("JAVA_TOOL_OPTIONS", "inject flags or code"),
+            ("_JAVA_OPTIONS", "inject flags or code"),
+            ("JDK_JAVA_OPTIONS", "inject flags or code"),
+            ("GOFLAGS", "inject flags or code"),
+            ("PINGCLAIR_DNS01_ACTION", "reserved"),
+            ("pingclair_dns01_zone", "reserved"),
+            ("certbot_domain", "reserved"),
+        ] {
+            let error = ExecOptions::default()
+                .with_env([(name, "secret-val-should-not-leak")])
+                .expect_err(&format!("must refuse `{name}`"));
+            assert!(
+                matches!(error, DnsError::Config(_)),
+                "unexpected error variant for `{name}`: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.to_ascii_lowercase().contains(needle),
+                "expected `{needle}` for `{name}`, got `{message}`"
+            );
+            assert!(
+                !message.contains("secret-val-should-not-leak"),
+                "error leaked env value for `{name}`: `{message}`"
+            );
+        }
+
+        // 👍 Ordinary credential, tuning, near-miss, and hook-context
+        // variables remain accepted.
+        let options = ExecOptions::default()
+            .with_env([
+                ("CF_API_TOKEN", "cf-token"),
+                ("HOOK_TIMEOUT", "30"),
+                ("API_ENV", "production"),
+                ("ZONE_PATH", "/zones/example"),
+                ("API_PATH", "/v1/dns"),
+                ("MY_LD_MODE", "strict"),
+                ("CERTBOTISH", "1"),
+                ("HOME", "/var/lib/pingclair"),
+                ("TMPDIR", "/tmp/pingclair"),
+                ("SSL_CERT_FILE", "/etc/ssl/custom-ca.pem"),
+                ("SSL_CERT_DIR", "/etc/ssl/certs"),
+                ("XDG_CONFIG_HOME", "/etc/pingclair"),
+            ])
+            .expect("legitimate env vars must be accepted");
+        assert_eq!(options.env.len(), 12);
+    }
 }
