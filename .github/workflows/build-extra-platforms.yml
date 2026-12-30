@@ -5,7 +5,7 @@ name: Build extra release platforms
 #   - macOS aarch64 (native macos-15)
 #   - macOS x86_64  (native macos-15-intel)
 #   - FreeBSD x86_64  (FreeBSD 15.1 VM on ubuntu-24.04)
-#   - FreeBSD aarch64 (FreeBSD 15.1 VM on ubuntu-24.04-arm)
+#   - FreeBSD aarch64 (FreeBSD 15.1 VM on ubuntu-24.04)
 #   - Linux riscv64   (Ubuntu 24.04 riscv64 container via Champollion binfmt_misc)
 #
 # Called by `release.yml` on tag pushes, and directly runnable via
@@ -80,10 +80,34 @@ jobs:
 
       - name: Install build dependencies
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
+          CMAKE_VERSION: "4.5.2"
+          CMAKE_SHA256: "55d0cc30ab949dfa074a84cce5b90b45554ed035e032cd6470bc8dae09e86778"
+          NINJA_VERSION: "1.13.2"
+          NINJA_SHA256: "c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
         run: |
           set -euo pipefail
-          brew install cmake ninja
+          # Homebrew no longer ships bottles for Intel macOS, so fetch official
+          # universal release binaries instead of building cmake/ninja from source.
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+
+          curl -fsSL -o "${tmp}/cmake.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-macos-universal.tar.gz"
+          echo "${CMAKE_SHA256}  ${tmp}/cmake.tar.gz" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/cmake"
+          tar -xzf "${tmp}/cmake.tar.gz" -C "${RUNNER_TEMP}/cmake"
+          echo "${RUNNER_TEMP}/cmake/cmake-${CMAKE_VERSION}-macos-universal/CMake.app/Contents/bin" >> "${GITHUB_PATH}"
+
+          curl -fsSL -o "${tmp}/ninja.zip" \
+            "https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/ninja-mac.zip"
+          echo "${NINJA_SHA256}  ${tmp}/ninja.zip" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/ninja"
+          unzip -q -o "${tmp}/ninja.zip" -d "${RUNNER_TEMP}/ninja"
+          chmod +x "${RUNNER_TEMP}/ninja/ninja"
+          echo "${RUNNER_TEMP}/ninja" >> "${GITHUB_PATH}"
+
+          "${RUNNER_TEMP}/cmake/cmake-${CMAKE_VERSION}-macos-universal/CMake.app/Contents/bin/cmake" --version
+          "${RUNNER_TEMP}/ninja/ninja" --version
 
       - name: Install Rust 1.100.1
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
@@ -167,7 +191,7 @@ jobs:
             rust_sha256: 864571c768d7ef4355be8c65c630333293ff2c3ce40a2af2d74078b7473a1b57
             key: freebsd-x86_64
           - name: FreeBSD aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-24.04
             vm_arch: aarch64
             rust_target: aarch64-unknown-freebsd
             rust_sha256: 287a8421f93e451a5d140ba2b73c81b038fe97cd8785865764313e40564e9a73
