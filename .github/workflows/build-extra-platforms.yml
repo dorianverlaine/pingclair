@@ -1,11 +1,10 @@
 name: Build extra release platforms
 
-# 🏗️ Builds the four non-glibc-x86_64/arm64 release binaries outside the
+# 🏗️ Builds the three non-glibc-x86_64/arm64 release binaries outside the
 # frozen Linux builder image:
 #   - macOS aarch64 (native macos-15)
 #   - macOS x86_64  (native macos-15-intel)
 #   - FreeBSD x86_64  (FreeBSD 15.1 VM on ubuntu-24.04)
-#   - FreeBSD aarch64 (FreeBSD 15.1 VM on ubuntu-24.04)
 #
 # Called by `release.yml` on tag pushes, and directly runnable via
 # `workflow_dispatch` to prove every leg before cutting a release.
@@ -189,12 +188,6 @@ jobs:
             rust_target: x86_64-unknown-freebsd
             rust_sha256: 864571c768d7ef4355be8c65c630333293ff2c3ce40a2af2d74078b7473a1b57
             key: freebsd-x86_64
-          - name: FreeBSD aarch64
-            runner: ubuntu-24.04
-            vm_arch: aarch64
-            rust_target: aarch64-unknown-freebsd
-            rust_sha256: 287a8421f93e451a5d140ba2b73c81b038fe97cd8785865764313e40564e9a73
-            key: freebsd-aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
