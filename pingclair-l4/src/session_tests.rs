@@ -373,6 +373,7 @@ async fn inbound_proxy_protocol_strips_header_canonicalizes_identity_and_exclude
         cfg.proxy_half_close = true;
         cfg.proxy_protocol = Some(Layer4ProxyProtocol {
             trusted_proxies: vec!["127.0.0.0/8".into()],
+            trusted_proxy_sources: vec![],
             timeout_ms: 1_000,
         });
         cfg.log = Some(
@@ -549,4 +550,119 @@ fn connect_phase_timeout_classification_maps_to_connect_timeout_502() {
     )));
     assert_eq!(obs.outcome.unwrap().name(), "connect_timeout");
     drop(obs);
+}
+
+#[tokio::test]
+async fn dynamic_cloudflare_trust_fails_closed_updates_live_and_canonicalizes_mapped_v6() {
+    use arc_swap::ArcSwap;
+    use pingclair_core::config::{Layer4ProxyProtocol, TrustedProxySource};
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let mut cfg = Layer4Server::new("127.0.0.1:9450".into());
+    cfg.proxy_protocol = Some(Layer4ProxyProtocol {
+        trusted_proxies: vec![],
+        trusted_proxy_sources: vec![TrustedProxySource::Cloudflare {
+            interval_ms: 60_000,
+            timeout_ms: 5_000,
+        }],
+        timeout_ms: 1_000,
+    });
+    cfg.routes.push(Layer4Route {
+        dynamic: None,
+        matches: vec![],
+        upstream: origin_addr.to_string(),
+        proxy_protocol: None,
+    });
+
+    // 🚫 Miswired prepare (missing dynamic snapshot) fails closed loudly.
+    let err = match PreparedListener::prepare(&cfg, &[]) {
+        Ok(_) => panic!("missing dynamic snapshot must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // 🚫 Passing a dynamic snapshot when proxy_protocol is None also fails closed.
+    let mut no_pp = cfg.clone();
+    no_pp.proxy_protocol = None;
+    let mut draft = crate::DnsRuntime::default().prepare(vec![]);
+    let extra_snapshot = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let err = match PreparedListener::prepare_with_dns_and_trusted_proxies(
+        &no_pp,
+        &[],
+        None,
+        &mut draft,
+        vec![Arc::clone(&extra_snapshot)],
+    ) {
+        Ok(_) => panic!("unexpected dynamic snapshot must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // 🛡️ Initial empty ArcSwap snapshot fails closed (refuses all peers).
+    let snapshot = Arc::new(ArcSwap::from_pointee(Vec::new()));
+    let prepared = Arc::new(
+        PreparedListener::prepare_with_dns_and_trusted_proxies(
+            &cfg,
+            &[],
+            None,
+            &mut draft,
+            vec![Arc::clone(&snapshot)],
+        )
+        .unwrap(),
+    );
+    let cf_v4: IpAddr = "198.51.100.7".parse().unwrap();
+    let cf_mapped_v6: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+    let compat_v6: IpAddr = "::198.51.100.7".parse().unwrap();
+    let cf_v6: IpAddr = "2001:db8:cf::42".parse().unwrap();
+    let other: IpAddr = "203.0.113.9".parse().unwrap();
+    assert!(!prepared.trusts_transport_peer(cf_v4));
+    assert!(!prepared.trusts_transport_peer(cf_mapped_v6));
+    assert!(!prepared.trusts_transport_peer(cf_v6));
+    assert!(!prepared.trusts_transport_peer(other));
+
+    let (_client, stream) = duplex(64);
+    let err = Arc::clone(&prepared)
+        .serve(stream, SocketAddr::new(cf_v4, 4000))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 🔄 Live ArcSwap update enables Cloudflare v4, mapped v6, and v6 without recreating listener.
+    snapshot.store(Arc::new(vec![
+        "198.51.100.0/24".parse().unwrap(),
+        "2001:db8:cf::/48".parse().unwrap(),
+    ]));
+    assert!(prepared.trusts_transport_peer(cf_v4));
+    assert!(prepared.trusts_transport_peer(cf_mapped_v6));
+    assert!(!prepared.trusts_transport_peer(compat_v6));
+    assert!(prepared.trusts_transport_peer(cf_v6));
+    assert!(!prepared.trusts_transport_peer(other));
+
+    // Verify end-to-end session succeeds from IPv4-mapped IPv6 Cloudflare peer.
+    let backend = tokio::spawn(async move {
+        let (mut socket, _) = origin.accept().await.unwrap();
+        let mut got = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello");
+    });
+    let (mut client, stream) = duplex(256);
+    client
+        .write_all(b"PROXY TCP4 203.0.113.55 198.51.100.1 55555 443\r\nhello")
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    Arc::clone(&prepared)
+        .serve(stream, SocketAddr::new(cf_mapped_v6, 4001))
+        .await
+        .unwrap();
+    backend.await.unwrap();
+
+    // 🔁 Rotating the snapshot revokes the old CIDR immediately.
+    snapshot.store(Arc::new(vec!["203.0.113.0/24".parse().unwrap()]));
+    assert!(!prepared.trusts_transport_peer(cf_v4));
+    assert!(!prepared.trusts_transport_peer(cf_mapped_v6));
+    assert!(prepared.trusts_transport_peer(other));
 }

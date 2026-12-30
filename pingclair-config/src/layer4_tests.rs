@@ -531,6 +531,7 @@ fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
         config.layer4[0].proxy_protocol,
         Some(Layer4ProxyProtocol {
             trusted_proxies: expected_9443,
+            trusted_proxy_sources: vec![],
             timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
         })
     );
@@ -538,6 +539,7 @@ fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
         config.layer4[1].proxy_protocol,
         Some(Layer4ProxyProtocol {
             trusted_proxies: vec!["10.0.0.0/8".into()],
+            trusted_proxy_sources: vec![],
             timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
         })
     );
@@ -547,6 +549,7 @@ fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
         config.layer4[2].proxy_protocol,
         Some(Layer4ProxyProtocol {
             trusted_proxies: expected_9445,
+            trusted_proxy_sources: vec![],
             timeout_ms: 3_000,
         })
     );
@@ -639,8 +642,44 @@ fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
             "timeout must be positive",
         ),
         (
-            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
-            "static IP/CIDR",
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies aws\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "cloudflare",
+        ),
+        (
+            "{\n trusted_proxies cloudflare\n layer4 {\n :9443 proxy_protocol {\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "at least one trusted_proxies",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n trusted_proxies cloudflare\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "requires proxy_protocol",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n proxy_protocol {\n allow 127.0.0.1/32\n }\n trusted_proxies cloudflare\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "not both",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare extra\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "unexpected argument",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies static 127.0.0.1/32 {\n interval 30m\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "only `trusted_proxies cloudflare` accepts a configuration block",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare {\n interval 0s\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "interval",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare\n trusted_proxies 127.0.0.1/32\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "duplicate option",
+        ),
+        (
+            "{\n servers {\n trusted_proxies cloudflare {\n interval 30m\n timeout 5s\n }\n }\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare {\n interval 10m\n timeout 5s\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n }\n}",
+            "conflicting trusted_proxies cloudflare schedules",
+        ),
+        (
+            "{\n layer4 {\n :9443 proxy_protocol {\n trusted_proxies cloudflare {\n interval 30m\n timeout 5s\n }\n route {\n proxy 127.0.0.1:8443\n }\n }\n :9444 proxy_protocol {\n trusted_proxies cloudflare {\n interval 10m\n timeout 5s\n }\n route {\n proxy 127.0.0.1:8444\n }\n }\n }\n}",
+            "conflicting trusted_proxies cloudflare schedules",
         ),
     ] {
         let err = crate::compile(bad)
@@ -648,4 +687,190 @@ fn layer4_inbound_proxy_protocol_compiles_round_trips_and_fails_closed() {
             .to_string();
         assert!(err.contains(expected), "{bad}: {err}");
     }
+}
+
+#[test]
+fn layer4_cloudflare_trusted_proxies_compiles_and_preserves_json_compat() {
+    use pingclair_core::config::{
+        TrustedProxySource, default_cloudflare_ip_interval_ms, default_cloudflare_ip_timeout_ms,
+    };
+
+    let source = r#"{
+        layer4 {
+            :9443 proxy_protocol {
+                trusted_proxies cloudflare
+                route {
+                    proxy 127.0.0.1:8443
+                }
+            }
+            :9444 {
+                proxy_protocol {
+                    timeout 3s
+                    fallback_policy require
+                }
+                trusted_proxies cloudflare {
+                    interval 30m
+                    timeout 5s
+                }
+                route {
+                    proxy 127.0.0.1:8444
+                }
+            }
+        }
+    }"#;
+    // Matching schedule across two L4 listeners compiles (single shared feed).
+    let shared_source = r#"{
+        servers {
+            trusted_proxies cloudflare {
+                interval 30m
+                timeout 5s
+            }
+        }
+        layer4 {
+            :9443 proxy_protocol {
+                trusted_proxies cloudflare {
+                    interval 30m
+                    timeout 5s
+                }
+                route {
+                    proxy 127.0.0.1:8443
+                }
+            }
+            :9444 proxy_protocol {
+                trusted_proxies cloudflare {
+                    interval 30m
+                    timeout 5s
+                }
+                route {
+                    proxy 127.0.0.1:8444
+                }
+            }
+        }
+    }"#;
+    assert!(crate::compile(shared_source).is_ok());
+
+    let adapted = crate::adapt(source).expect("cloudflare L4 adapts");
+    assert_eq!(
+        adapted.layer4[0].proxy_protocol,
+        Some(Layer4ProxyProtocol {
+            trusted_proxies: vec![],
+            trusted_proxy_sources: vec![TrustedProxySource::Cloudflare {
+                interval_ms: default_cloudflare_ip_interval_ms(),
+                timeout_ms: default_cloudflare_ip_timeout_ms(),
+            }],
+            timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
+        })
+    );
+    assert_eq!(
+        adapted.layer4[1].proxy_protocol,
+        Some(Layer4ProxyProtocol {
+            trusted_proxies: vec![],
+            trusted_proxy_sources: vec![TrustedProxySource::Cloudflare {
+                interval_ms: 1_800_000,
+                timeout_ms: 5_000,
+            }],
+            timeout_ms: 3_000,
+        })
+    );
+
+    // JSON round-trip preserves dynamic source and tagged schema.
+    let json = serde_json::to_value(&adapted).unwrap();
+    assert_eq!(
+        json["layer4"][0]["proxy_protocol"]["trusted_proxy_sources"][0]["provider"],
+        "cloudflare"
+    );
+    let round_trip: PingclairConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip.layer4, adapted.layer4);
+
+    // Backward compatibility: legacy JSON with only `trusted_proxies` still loads
+    // and serializes without emitting `trusted_proxy_sources`.
+    let legacy_json = serde_json::json!({
+        "layer4": [{
+            "listen": ":9445",
+            "proxy_protocol": {
+                "trusted_proxies": ["127.0.0.1/32"],
+                "timeout_ms": 5000
+            },
+            "routes": [{ "upstream": "127.0.0.1:8445" }]
+        }]
+    });
+    let legacy: PingclairConfig = serde_json::from_value(legacy_json).unwrap();
+    crate::compiler::validate_config(&legacy).unwrap();
+    let legacy_out = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_out["layer4"][0]["proxy_protocol"]
+            .get("trusted_proxy_sources")
+            .is_none()
+    );
+
+    // Cloudflare-only JSON omitting `trusted_proxies` validates and loads.
+    let cf_only_json = serde_json::json!({
+        "layer4": [{
+            "listen": ":9446",
+            "proxy_protocol": {
+                "trusted_proxy_sources": [{ "provider": "cloudflare" }]
+            },
+            "routes": [{ "upstream": "127.0.0.1:8446" }]
+        }]
+    });
+    let cf_only: PingclairConfig = serde_json::from_value(cf_only_json).unwrap();
+    crate::compiler::validate_config(&cf_only).unwrap();
+
+    // Combined static + dynamic JSON validates.
+    let combined_json = serde_json::json!({
+        "layer4": [{
+            "listen": ":9447",
+            "proxy_protocol": {
+                "trusted_proxies": ["10.0.0.0/8"],
+                "trusted_proxy_sources": [{ "provider": "cloudflare", "interval_ms": 60000, "timeout_ms": 5000 }]
+            },
+            "routes": [{ "upstream": "127.0.0.1:8447" }]
+        }]
+    });
+    let combined: PingclairConfig = serde_json::from_value(combined_json).unwrap();
+    crate::compiler::validate_config(&combined).unwrap();
+
+    // Unknown provider and invalid schedule bounds fail closed in JSON.
+    let bad_provider = serde_json::json!({
+        "layer4": [{
+            "listen": ":9448",
+            "proxy_protocol": {
+                "trusted_proxy_sources": [{ "provider": "unknown" }]
+            },
+            "routes": [{ "upstream": "127.0.0.1:8448" }]
+        }]
+    });
+    assert!(serde_json::from_value::<PingclairConfig>(bad_provider).is_err());
+
+    for (field, value) in [("interval_ms", 0u64), ("timeout_ms", 0u64)] {
+        let bad_schedule = serde_json::json!({
+            "layer4": [{
+                "listen": ":9448",
+                "proxy_protocol": {
+                    "trusted_proxy_sources": [{ "provider": "cloudflare", field: value }]
+                },
+                "routes": [{ "upstream": "127.0.0.1:8448" }]
+            }]
+        });
+        let parsed: PingclairConfig = serde_json::from_value(bad_schedule).unwrap();
+        assert!(crate::compiler::validate_config(&parsed).is_err());
+    }
+
+    let both_empty = serde_json::json!({
+        "layer4": [{
+            "listen": ":9448",
+            "proxy_protocol": {
+                "trusted_proxies": [],
+                "trusted_proxy_sources": []
+            },
+            "routes": [{ "upstream": "127.0.0.1:8448" }]
+        }]
+    });
+    let parsed: PingclairConfig = serde_json::from_value(both_empty).unwrap();
+    assert!(
+        crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one trusted_proxies")
+    );
 }

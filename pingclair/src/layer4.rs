@@ -51,6 +51,7 @@ impl Runtime {
 pub(crate) fn prepare(
     config: &PingclairConfig,
     current: &Runtime,
+    trusted_proxy_manager: &pingclair_proxy::TrustedProxyManager,
     http_addresses: impl Iterator<Item = String>,
 ) -> Result<PreparedGeneration, ConfigApplyError> {
     let mut occupied: Vec<SocketAddr> = http_addresses
@@ -97,11 +98,19 @@ pub(crate) fn prepare(
     let mut next = HashMap::new();
     for listener in &config.layer4 {
         let address = normalize_listen_addr(&listener.listen);
-        let prepared = PreparedListener::prepare_with_dns(
+        // 🛡️ L4 never inherits HTTP `global.trusted_proxies` or global dynamic
+        // sources; only sources declared on this L4 listener are attached.
+        let dynamic_trusted_proxies = listener
+            .proxy_protocol
+            .as_ref()
+            .map(|pp| trusted_proxy_manager.snapshots_for(&pp.trusted_proxy_sources))
+            .unwrap_or_default();
+        let prepared = PreparedListener::prepare_with_dns_and_trusted_proxies(
             listener,
             &config.global.blocked_ips,
             previous.get(&address).map(Arc::as_ref),
             &mut dns,
+            dynamic_trusted_proxies,
         )
         .map_err(|error| {
             ConfigApplyError::invalid(format!("cannot prepare L4 listener {address}: {error}"))
@@ -138,4 +147,60 @@ pub(crate) fn ensure_hot_compatible(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingclair_core::config::{
+        Layer4ProxyProtocol, Layer4Route, Layer4Server, TrustedProxySource,
+    };
+    use pingclair_proxy::server::ConfigApplyErrorKind;
+
+    fn config_with_cf(interval_ms: u64, timeout_ms: u64, upstream: &str) -> PingclairConfig {
+        let mut config = PingclairConfig::default();
+        let mut server = Layer4Server::new("127.0.0.1:9443".into());
+        server.proxy_protocol = Some(Layer4ProxyProtocol {
+            trusted_proxies: vec![],
+            trusted_proxy_sources: vec![TrustedProxySource::Cloudflare {
+                interval_ms,
+                timeout_ms,
+            }],
+            timeout_ms: Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS,
+        });
+        server.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: upstream.into(),
+            proxy_protocol: None,
+        });
+        config.layer4.push(server);
+        config
+    }
+
+    #[test]
+    fn ensure_hot_compatible_requires_restart_on_trusted_proxy_source_changes() {
+        let current = config_with_cf(60_000, 5_000, "127.0.0.1:8443");
+
+        // Route-only change stays hot-reloadable.
+        let route_only = config_with_cf(60_000, 5_000, "127.0.0.1:8444");
+        assert!(ensure_hot_compatible(&current, &route_only).is_ok());
+
+        // Changing interval_ms or timeout_ms requires restart.
+        for changed in [
+            config_with_cf(120_000, 5_000, "127.0.0.1:8443"),
+            config_with_cf(60_000, 10_000, "127.0.0.1:8443"),
+        ] {
+            let err = ensure_hot_compatible(&current, &changed).unwrap_err();
+            assert_eq!(err.kind, ConfigApplyErrorKind::RestartRequired);
+        }
+
+        // Switching from dynamic Cloudflare to static trust requires restart.
+        let mut static_trust = config_with_cf(60_000, 5_000, "127.0.0.1:8443");
+        let pp = static_trust.layer4[0].proxy_protocol.as_mut().unwrap();
+        pp.trusted_proxy_sources.clear();
+        pp.trusted_proxies.push("127.0.0.1/32".into());
+        let err = ensure_hot_compatible(&current, &static_trust).unwrap_err();
+        assert_eq!(err.kind, ConfigApplyErrorKind::RestartRequired);
+    }
 }

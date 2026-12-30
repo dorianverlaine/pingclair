@@ -14,6 +14,7 @@
 use arc_swap::ArcSwap;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use pingclair_core::config::{PingclairConfig, TrustedProxySource};
+pub use pingclair_runtime::trusted_proxy::TrustedProxySnapshot;
 use pingclair_tls::http_fetch::BoundedHttpClient;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -31,9 +32,6 @@ pub const CLOUDFLARE_BASE_URL_ENV: &str = "PINGCLAIR_CLOUDFLARE_IPS_BASE_URL";
 pub const MAX_FEED_BYTES: usize = 64 * 1024;
 /// 🧱 Maximum CIDR ranges accepted from one feed.
 pub const MAX_CIDRS_PER_FEED: usize = 4096;
-
-/// 🔄 Shared lock-free snapshot of dynamically refreshed trusted proxy CIDRs.
-pub type TrustedProxySnapshot = Arc<ArcSwap<Vec<IpNet>>>;
 
 /// 🛡️ Lock-free union of static CIDR rules and dynamic snapshots.
 #[derive(Debug, Clone, Default)]
@@ -88,8 +86,7 @@ impl TrustedProxyNetworks {
             return true;
         }
         for snapshot in &self.dynamic_snapshots {
-            let guard = snapshot.load();
-            if guard.iter().any(|network| network.contains(&address)) {
+            if pingclair_runtime::trusted_proxy::snapshot_contains(snapshot, address) {
                 return true;
             }
         }
@@ -385,21 +382,53 @@ pub struct TrustedProxyManager {
 }
 
 impl TrustedProxyManager {
-    /// Builds and deduplicates dynamic trusted-proxy feeds across global and
-    /// per-listener configuration blocks.
+    /// Builds and deduplicates dynamic trusted-proxy feeds across global,
+    /// per-listener HTTP, and Layer 4 configuration blocks.
+    ///
+    /// Callers normally run `pingclair_config::compiler::validate_config`
+    /// first; this constructor also enforces one shared schedule per
+    /// Cloudflare feed so direct callers cannot create competing refreshers.
     pub fn from_config(config: &PingclairConfig) -> Result<Self, String> {
         let mut specs: Vec<TrustedProxySource> = Vec::new();
-        for source in &config.global.trusted_proxy_sources {
+        let mut cloudflare_schedule: Option<(u64, u64)> = None;
+        let mut push_source = |source: &TrustedProxySource| -> Result<(), String> {
+            match source {
+                TrustedProxySource::Cloudflare {
+                    interval_ms,
+                    timeout_ms,
+                } => {
+                    let schedule = (*interval_ms, *timeout_ms);
+                    if let Some(previous) = cloudflare_schedule {
+                        if previous != schedule {
+                            return Err(
+                                "conflicting trusted_proxies cloudflare schedules across scopes; use one shared interval and timeout"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        cloudflare_schedule = Some(schedule);
+                    }
+                }
+            }
             if !specs.contains(source) {
                 specs.push(source.clone());
             }
+            Ok(())
+        };
+        for source in &config.global.trusted_proxy_sources {
+            push_source(source)?;
         }
         for options in config.global.listener_options.values() {
             if let Some(sources) = &options.trusted_proxy_sources {
                 for source in sources {
-                    if !specs.contains(source) {
-                        specs.push(source.clone());
-                    }
+                    push_source(source)?;
+                }
+            }
+        }
+        for server in &config.layer4 {
+            if let Some(pp) = &server.proxy_protocol {
+                for source in &pp.trusted_proxy_sources {
+                    push_source(source)?;
                 }
             }
         }
@@ -732,5 +761,78 @@ mod tests {
             steady_retry >= Duration::from_secs(3600),
             "loaded snapshot keeps configured interval, got {steady_retry:?}"
         );
+    }
+
+    #[test]
+    fn manager_deduplicates_cloudflare_feed_across_http_and_layer4() {
+        let config = pingclair_config::compile(
+            r#"{
+                servers {
+                    trusted_proxies cloudflare {
+                        interval 30m
+                        timeout 5s
+                    }
+                }
+                layer4 {
+                    :9443 proxy_protocol {
+                        trusted_proxies cloudflare {
+                            interval 30m
+                            timeout 5s
+                        }
+                        route {
+                            proxy 127.0.0.1:8443
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("config compiles");
+        let manager = TrustedProxyManager::from_config(&config).expect("manager");
+        assert_eq!(manager.feed_count(), 1);
+        let http_snaps = manager.global_snapshots(&config);
+        let l4_snaps = manager.snapshots_for(
+            &config.layer4[0]
+                .proxy_protocol
+                .as_ref()
+                .unwrap()
+                .trusted_proxy_sources,
+        );
+        assert_eq!(http_snaps.len(), 1);
+        assert_eq!(l4_snaps.len(), 1);
+        assert!(Arc::ptr_eq(&http_snaps[0], &l4_snaps[0]));
+
+        // L4-only Cloudflare source is still collected without any HTTP source.
+        let l4_only = pingclair_config::compile(
+            r#"{
+                layer4 {
+                    :9443 proxy_protocol {
+                        trusted_proxies cloudflare
+                        route {
+                            proxy 127.0.0.1:8443
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("l4-only config compiles");
+        let l4_manager = TrustedProxyManager::from_config(&l4_only).expect("l4 manager");
+        assert_eq!(l4_manager.feed_count(), 1);
+        assert!(l4_manager.global_snapshots(&l4_only).is_empty());
+
+        // Direct callers bypassing validate_config also refuse conflicting schedules.
+        let mut conflicting = config;
+        conflicting.layer4[0]
+            .proxy_protocol
+            .as_mut()
+            .unwrap()
+            .trusted_proxy_sources = vec![TrustedProxySource::Cloudflare {
+            interval_ms: 60_000,
+            timeout_ms: 5_000,
+        }];
+        let err = match TrustedProxyManager::from_config(&conflicting) {
+            Ok(_) => panic!("conflicting schedules must be refused"),
+            Err(error) => error,
+        };
+        assert!(err.contains("conflicting trusted_proxies cloudflare schedules"));
     }
 }

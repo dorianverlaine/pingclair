@@ -217,6 +217,7 @@ struct ActiveRuntimeConfig {
 /// 📣 Serialises and publishes every post-start configuration transaction.
 pub(crate) struct RuntimeListeners {
     layer4: Arc<crate::layer4::Runtime>,
+    trusted_proxy_manager: pingclair_proxy::TrustedProxyManager,
     pub(crate) port_proxies: Arc<RwLock<HashMap<String, PingclairProxy>>>,
     pub(crate) tls_manager: Arc<TlsManager>,
     pub(crate) h3_cert_table: Option<Arc<pingclair_proxy::quic::CertTable>>,
@@ -233,6 +234,7 @@ pub(crate) struct RuntimeListeners {
 /// 🧩 Shared runtime handles captured by the configuration publisher.
 pub(crate) struct RuntimePublisherInputs {
     pub(crate) layer4: Arc<crate::layer4::Runtime>,
+    pub(crate) trusted_proxy_manager: pingclair_proxy::TrustedProxyManager,
     #[cfg(unix)]
     pub(crate) bootstrap: BootstrapRuntime,
     pub(crate) port_proxies: Arc<RwLock<HashMap<String, PingclairProxy>>>,
@@ -253,6 +255,7 @@ impl RuntimeListeners {
     ) -> Self {
         Self {
             layer4: inputs.layer4,
+            trusted_proxy_manager: inputs.trusted_proxy_manager,
             port_proxies: inputs.port_proxies,
             tls_manager: inputs.tls_manager,
             h3_cert_table: inputs.h3_cert_table,
@@ -443,7 +446,12 @@ impl ConfigPublisher for RuntimeListeners {
         let next = prepare_listener_policies(config, self.automatic_http_available)?;
         let current = self.current.read();
         self.ensure_hot_compatible(&current, config, &next)?;
-        let prepared_l4 = crate::layer4::prepare(config, &self.layer4, next.keys().cloned())?;
+        let prepared_l4 = crate::layer4::prepare(
+            config,
+            &self.layer4,
+            &self.trusted_proxy_manager,
+            next.keys().cloned(),
+        )?;
         let prepared_manual_certs = self.prepare_manual_certs(config)?;
         let previous_manual_names: Vec<String> = current
             .config
