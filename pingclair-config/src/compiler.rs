@@ -2613,14 +2613,14 @@ fn validate_client_auth(
     }
 
     if let Some(pool) = &client_auth.trust_pool {
-        validate_trust_pool_depth(pool, 0)?;
+        validate_trust_pool(pool, 0)?;
     }
 
     Ok(())
 }
 
-/// 🧩 Walks a possibly nested trust pool, refusing one that nests too deep.
-fn validate_trust_pool_depth(
+/// 🧩 Walks a possibly nested trust pool, refusing excessive depth and empty file pools.
+fn validate_trust_pool(
     pool: &pingclair_core::config::TrustPool,
     depth: usize,
 ) -> CompileResult<()> {
@@ -2629,10 +2629,29 @@ fn validate_trust_pool_depth(
             message: format!("tls client_auth trust_pool nests deeper than {MAX_TRUST_POOL_DEPTH}"),
         });
     }
-    if let pingclair_core::config::TrustPool::Combined { sources } = pool {
-        for source in sources {
-            validate_trust_pool_depth(source, depth + 1)?;
+    match pool {
+        pingclair_core::config::TrustPool::File { pem_files } => {
+            if pem_files.is_empty() {
+                return Err(CompileError::InvalidServer {
+                    message: "tls client_auth trust_pool file requires at least one PEM file path"
+                        .to_string(),
+                });
+            }
+            if pem_files.iter().any(|path| path.trim().is_empty()) {
+                return Err(CompileError::InvalidServer {
+                    message: "tls client_auth trust_pool file path must not be empty".to_string(),
+                });
+            }
         }
+        pingclair_core::config::TrustPool::Combined { sources } => {
+            for source in sources {
+                validate_trust_pool(source, depth + 1)?;
+            }
+        }
+        pingclair_core::config::TrustPool::Inline { .. }
+        | pingclair_core::config::TrustPool::System
+        | pingclair_core::config::TrustPool::PkiRoot { .. }
+        | pingclair_core::config::TrustPool::PkiIntermediate { .. } => {}
     }
     Ok(())
 }
@@ -7140,6 +7159,32 @@ mod fail_closed_handler_tests {
             .is_err(),
             "nesting past the bound must be refused"
         );
+
+        // 🚫 An empty or blank `trust_pool file` fails closed on the JSON/Admin path too.
+        for bad_pool in [
+            TrustPool::File {
+                pem_files: Vec::new(),
+            },
+            TrustPool::File {
+                pem_files: vec!["   ".to_string()],
+            },
+            TrustPool::Combined {
+                sources: vec![TrustPool::File {
+                    pem_files: Vec::new(),
+                }],
+            },
+        ] {
+            let err = validate_config(&config_with_client_auth(ClientAuthConfig {
+                mode: Some(ClientAuthMode::RequireAndVerify),
+                trust_pool: Some(bad_pool),
+                ..Default::default()
+            }))
+            .expect_err("empty or blank trust_pool file must be refused");
+            assert!(
+                err.to_string().contains("trust_pool file"),
+                "rejection must name trust_pool file: {err}"
+            );
+        }
 
         // 🎯 The mirror case, so neither rule can degrade into "client_auth is
         // an error".

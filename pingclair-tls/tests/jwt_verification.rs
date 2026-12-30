@@ -1076,3 +1076,169 @@ fn jwt_algorithm_serde_uses_standard_jwa_names() {
     assert!(serde_json::from_str::<JwtAlgorithm>("\"none\"").is_err());
     assert!(serde_json::from_str::<JwtAlgorithm>("\"Rs256\"").is_err());
 }
+
+#[tokio::test]
+async fn kid_header_matches_only_single_unnamed_static_signer_when_opted_in() {
+    let now_inst = Instant::now();
+    let rsa1 = rsa_pair_from_b64(TEST_RSA_1_PKCS8_B64);
+    let rsa2 = rsa_pair_from_b64(TEST_RSA_2_PKCS8_B64);
+    let claims = json!({"sub": "alice", "exp": BASE_UNIX_TIME + 60});
+    let tok_with_kid = sign_rsa(&rsa1, false, Some("idp-2026"), &claims);
+    let tok_wrong_sig = sign_rsa(&rsa2, false, Some("idp-2026"), &claims);
+    let tok_empty_kid = sign_rsa(&rsa1, false, Some(""), &claims);
+    let tok_whitespace_kid = sign_rsa(&rsa1, false, Some("   "), &claims);
+    let allow_rs256 = AlgorithmAllowlist::from_slice(&[JwtAlgorithm::Rs256]).unwrap();
+
+    // ✅ Single unnamed static key with opt-in verifies tokens carrying a `kid` hint.
+    let unnamed = parse_pem_public_key(TEST_RSA_1_SPKI_PEM, None, None).unwrap();
+    let opt_in_set = Arc::new(
+        KeySet::new(vec![unnamed.clone()])
+            .unwrap()
+            .with_single_unnamed_kid_hint(),
+    );
+    let opt_in_verifier = JwtVerifier::new(
+        JwtValidationPolicy {
+            allowlist: allow_rs256,
+            issuers: Vec::new(),
+            audiences: Vec::new(),
+            clock_skew: DEFAULT_CLOCK_SKEW,
+        },
+        JwtKeySource::Static(opt_in_set),
+    )
+    .unwrap();
+    assert_eq!(
+        opt_in_verifier
+            .verify_at(&tok_with_kid, BASE_UNIX_TIME, now_inst)
+            .unwrap()
+            .get("sub"),
+        Some("alice")
+    );
+    assert_eq!(
+        opt_in_verifier
+            .verify_at(&tok_wrong_sig, BASE_UNIX_TIME, now_inst)
+            .unwrap_err(),
+        JwtVerifyError::InvalidSignature
+    );
+    for bad_kid_tok in [&tok_empty_kid, &tok_whitespace_kid] {
+        assert_eq!(
+            opt_in_verifier
+                .verify_at(bad_kid_tok, BASE_UNIX_TIME, now_inst)
+                .unwrap_err(),
+            JwtVerifyError::MalformedToken("invalid header `kid`")
+        );
+    }
+
+    // 🚫 Default `KeySet::new` (and `jwks_file` via `parse_jwks_json`) stays strict.
+    let strict_verifier = verifier_with_keys(allow_rs256, vec![unnamed.clone()]);
+    assert_eq!(
+        strict_verifier
+            .verify_at(&tok_with_kid, BASE_UNIX_TIME, now_inst)
+            .unwrap_err(),
+        JwtVerifyError::UnknownKey
+    );
+
+    // 🚫 Single named key MUST reject mismatched `kid` even when opt-in is set.
+    let named = parse_pem_public_key(TEST_RSA_1_SPKI_PEM, Some("pinned-k1".into()), None).unwrap();
+    let named_set = Arc::new(
+        KeySet::new(vec![named])
+            .unwrap()
+            .with_single_unnamed_kid_hint(),
+    );
+    let named_verifier = JwtVerifier::new(
+        JwtValidationPolicy {
+            allowlist: allow_rs256,
+            issuers: Vec::new(),
+            audiences: Vec::new(),
+            clock_skew: DEFAULT_CLOCK_SKEW,
+        },
+        JwtKeySource::Static(named_set),
+    )
+    .unwrap();
+    assert_eq!(
+        named_verifier
+            .verify_at(&tok_with_kid, BASE_UNIX_TIME, now_inst)
+            .unwrap_err(),
+        JwtVerifyError::UnknownKey
+    );
+    let tok_matching_kid = sign_rsa(&rsa1, false, Some("pinned-k1"), &claims);
+    assert_eq!(
+        named_verifier
+            .verify_at(&tok_matching_kid, BASE_UNIX_TIME, now_inst)
+            .unwrap()
+            .get("sub"),
+        Some("alice")
+    );
+
+    // 🚫 Multi-key sets (unnamed+unnamed or named+unnamed) MUST reject unknown `kid`.
+    let second_unnamed = parse_pem_public_key(&rsa_pkcs1_pem(&rsa2), None, None).unwrap();
+    let second_named =
+        parse_pem_public_key(&rsa_pkcs1_pem(&rsa2), Some("k2".into()), None).unwrap();
+    for multi in [
+        vec![unnamed.clone(), second_unnamed],
+        vec![unnamed.clone(), second_named],
+    ] {
+        let multi_set = Arc::new(KeySet::new(multi).unwrap().with_single_unnamed_kid_hint());
+        let multi_verifier = JwtVerifier::new(
+            JwtValidationPolicy {
+                allowlist: allow_rs256,
+                issuers: Vec::new(),
+                audiences: Vec::new(),
+                clock_skew: DEFAULT_CLOCK_SKEW,
+            },
+            JwtKeySource::Static(multi_set),
+        )
+        .unwrap();
+        assert_eq!(
+            multi_verifier
+                .verify_at(&tok_with_kid, BASE_UNIX_TIME, now_inst)
+                .unwrap_err(),
+            JwtVerifyError::UnknownKey
+        );
+    }
+
+    // 🚫 Remote `jwks_url` holding a single unnamed key MUST still reject tokens carrying `kid`.
+    let unnamed_jwk = json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "n": rsa_jwk_value(&rsa1, "unused", "RS256")["n"],
+            "e": rsa_jwk_value(&rsa1, "unused", "RS256")["e"],
+        }]
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/jwk-set+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unnamed_jwk}",
+            unnamed_jwk.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+    let feed = Arc::new(
+        JwksFeed::new(JwksFeedConfig::with_defaults(format!("http://{addr}/jwks.json")).unwrap())
+            .unwrap(),
+    );
+    assert_eq!(feed.refresh_once().await.unwrap(), 1);
+    server.await.unwrap();
+    let jwks_verifier = JwtVerifier::new(
+        JwtValidationPolicy {
+            allowlist: allow_rs256,
+            issuers: Vec::new(),
+            audiences: Vec::new(),
+            clock_skew: DEFAULT_CLOCK_SKEW,
+        },
+        JwtKeySource::Jwks(feed),
+    )
+    .unwrap();
+    assert_eq!(
+        jwks_verifier
+            .verify_at(&tok_with_kid, BASE_UNIX_TIME, Instant::now())
+            .unwrap_err(),
+        JwtVerifyError::UnknownKey
+    );
+}

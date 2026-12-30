@@ -259,6 +259,10 @@ impl VerificationKey {
 #[derive(Clone, Default)]
 pub struct KeySet {
     keys: Vec<VerificationKey>,
+    /// Allows a single unnamed static signer key (`public_key`, `public_key_file`,
+    /// or `secret` with no `<kid>`) to verify tokens carrying a `kid` header hint.
+    /// Remains `false` for `jwks_url`, `jwks_file`, multi-key sets, and named keys.
+    allow_single_unnamed_kid_hint: bool,
 }
 
 impl fmt::Debug for KeySet {
@@ -310,7 +314,24 @@ impl KeySet {
                 keys.len()
             ));
         }
-        Ok(Self { keys })
+        Ok(Self {
+            keys,
+            allow_single_unnamed_kid_hint: false,
+        })
+    }
+
+    /// 🔑 Allows a sole unnamed static signer key to verify tokens that carry a `kid` hint.
+    ///
+    /// Has no effect when the set contains multiple keys or when the sole key defines a `kid`.
+    /// Callers loading from `jwks_url` or `jwks_file` must leave this disabled.
+    pub fn with_single_unnamed_kid_hint(mut self) -> Self {
+        self.allow_single_unnamed_kid_hint = self.keys.len() == 1 && self.keys[0].kid.is_none();
+        self
+    }
+
+    /// 🔎 Reports whether this static key set allows `kid` fallback for a sole unnamed key.
+    pub(super) fn allows_single_unnamed_kid_hint(&self) -> bool {
+        self.allow_single_unnamed_kid_hint
     }
 
     /// 🔢 Returns the number of verification keys held in this set.
@@ -353,6 +374,7 @@ impl KeySet {
         &self,
         alg: JwtAlgorithm,
         kid: Option<&str>,
+        allow_single_unnamed_kid_hint: bool,
     ) -> Result<KeyCandidates<'_>, JwtVerifyError> {
         let mut compatible = self
             .keys
@@ -375,7 +397,21 @@ impl KeySet {
                     }
                 }
                 if candidates.len == 0 {
-                    return Err(JwtVerifyError::UnknownKey);
+                    // RFC 7515 §4.1.4 defines `kid` as a key-selection hint. When an
+                    // operator configured one unnamed static signer key (not from a
+                    // JWKS source), verify against that sole key instead of failing
+                    // closed on an IdP-emitted `kid`. Multi-key sets, JWKS sources,
+                    // and named keys still reject any unmatched `kid`.
+                    if self.allow_single_unnamed_kid_hint
+                        && allow_single_unnamed_kid_hint
+                        && self.keys.len() == 1
+                        && self.keys[0].kid.is_none()
+                        && self.keys[0].supports_algorithm(alg)
+                    {
+                        candidates.push(&self.keys[0]);
+                    } else {
+                        return Err(JwtVerifyError::UnknownKey);
+                    }
                 }
             }
             None => {

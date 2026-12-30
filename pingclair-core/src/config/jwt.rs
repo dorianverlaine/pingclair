@@ -170,7 +170,11 @@ pub fn build_jwt_verifier_spec(config: &JwtConfig) -> Result<CompiledJwtSpec, St
         }
     }
 
-    let key_set = Arc::new(KeySet::new(keys)?);
+    let mut key_set = KeySet::new(keys)?;
+    if config.jwks_file.is_none() && config.signers.len() == 1 {
+        key_set = key_set.with_single_unnamed_kid_hint();
+    }
+    let key_set = Arc::new(key_set);
     let allowlist = if config.algorithms.is_empty() {
         AlgorithmAllowlist::infer_from_key_set(&key_set)?
     } else {
@@ -196,7 +200,10 @@ pub fn build_jwt_verifier_spec(config: &JwtConfig) -> Result<CompiledJwtSpec, St
 
 #[cfg(test)]
 mod tests {
-    use super::super::JwtConfig;
+    use super::super::{JwtAlgorithm, JwtConfig, JwtSignerConfig};
+    use super::build_jwt_verifier_spec;
+    use pingclair_tls::jwt::{JwtKeySource, JwtVerifier, JwtVerifyError};
+    use std::time::Instant;
 
     #[test]
     fn jwt_config_debug_masks_jwks_url_query_tokens() {
@@ -212,5 +219,152 @@ mod tests {
             "Debug leaked query: {debug}"
         );
         assert!(debug.contains("https://id.example.com/.well-known/jwks.json"));
+    }
+
+    #[test]
+    fn build_jwt_verifier_spec_scopes_kid_hint_to_single_unnamed_static_signer() {
+        const ED25519_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
+            MCowBQYDK2VwAyEAsSZYidoAD4UcU7U1HKUrYCmnu6Sf95r1xl661rk2beY=\n\
+            -----END PUBLIC KEY-----";
+        const ED25519_TOKEN_WITH_KID: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImlkcC0yMDI2In0.eyJzdWIiOiJib2IiLCJleHAiOjQxMDI0NDQ4MDB9.ZTVANqZ35a6Rba83RFGpUpRRcuN76-annEkBBiWJBXcmzAA5pGictFf9zn8MoCyOYASJQd9KcWozHbw_vf5iDw";
+        const HS256_TOKEN_WITH_KID: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImlkcC0yMDI2In0.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.PBrVSE9Fh9XFl8yQht2Pjxi1MPIub2znIuMuwmX_R4k";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pem_path = dir.path().join("signer.pem");
+        std::fs::write(&pem_path, ED25519_PUB_PEM).expect("write pem");
+        let jwks_path = dir.path().join("jwks.json");
+        // Single unnamed oct key (`0123456789abcdef0123456789abcdef` in base64url).
+        std::fs::write(
+            &jwks_path,
+            r#"{"keys":[{"kty":"oct","alg":"HS256","k":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"}]}"#,
+        )
+        .expect("write jwks");
+
+        let verifier_for = |cfg: JwtConfig| {
+            let spec = build_jwt_verifier_spec(&cfg).expect("build spec");
+            JwtVerifier::new(
+                spec.policy,
+                JwtKeySource::Static(spec.static_keys.expect("static keys")),
+            )
+            .expect("verifier")
+        };
+
+        // ✅ Single unnamed `public_key_file` accepts a token carrying a `kid` hint.
+        let single_unnamed = verifier_for(JwtConfig {
+            algorithms: vec![JwtAlgorithm::EdDsa],
+            signers: vec![JwtSignerConfig {
+                pem_file: Some(pem_path.to_string_lossy().into_owned()),
+                ..JwtSignerConfig::default()
+            }],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            single_unnamed
+                .verify_at(ED25519_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap()
+                .get("sub"),
+            Some("bob")
+        );
+
+        // 🚫 Single named `public_key_file` rejects mismatched `kid`.
+        let single_named = verifier_for(JwtConfig {
+            algorithms: vec![JwtAlgorithm::EdDsa],
+            signers: vec![JwtSignerConfig {
+                pem_file: Some(pem_path.to_string_lossy().into_owned()),
+                kid: Some("pinned".to_string()),
+                ..JwtSignerConfig::default()
+            }],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            single_named
+                .verify_at(ED25519_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::UnknownKey
+        );
+
+        // 🚫 Multiple unnamed `public_key_file` entries reject any `kid`.
+        let multi = verifier_for(JwtConfig {
+            algorithms: vec![JwtAlgorithm::EdDsa],
+            signers: vec![
+                JwtSignerConfig {
+                    pem_file: Some(pem_path.to_string_lossy().into_owned()),
+                    ..JwtSignerConfig::default()
+                },
+                JwtSignerConfig {
+                    pem_file: Some(pem_path.to_string_lossy().into_owned()),
+                    ..JwtSignerConfig::default()
+                },
+            ],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            multi
+                .verify_at(ED25519_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::UnknownKey
+        );
+
+        // 🚫 `jwks_file` stays strict even when it holds a single unnamed key.
+        let jwks_file = verifier_for(JwtConfig {
+            jwks_file: Some(jwks_path.to_string_lossy().into_owned()),
+            algorithms: vec![JwtAlgorithm::Hs256],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            jwks_file
+                .verify_at(HS256_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::UnknownKey
+        );
+
+        // ✅ Single unnamed HMAC `secret` accepts matching-alg token with `kid`,
+        // and rejects wrong-algorithm or wrong-secret tokens carrying `kid`.
+        const HS256_WRONG_SECRET_WITH_KID: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImlkcC0yMDI2In0.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.msGJ7gNK7H3W-UVhGlVsFf6YVI-dKJG-DJOp65-5mrg";
+        const HS384_TOKEN_WITH_KID: &str = "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImlkcC0yMDI2In0.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0._x1ihJU4nqZo-5GQRKQlJzBVXWsqPlMsbpqgp58RiU-pih-TNK4mYsuTwBjHbRL4";
+
+        let single_hmac = verifier_for(JwtConfig {
+            signers: vec![JwtSignerConfig {
+                alg: Some(JwtAlgorithm::Hs256),
+                secret_base64: Some("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into()),
+                ..JwtSignerConfig::default()
+            }],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            single_hmac
+                .verify_at(HS256_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap()
+                .get("sub"),
+            Some("alice")
+        );
+        assert_eq!(
+            single_hmac
+                .verify_at(HS384_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::DisallowedAlgorithm
+        );
+        assert_eq!(
+            single_hmac
+                .verify_at(HS256_WRONG_SECRET_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::InvalidSignature
+        );
+
+        let single_hmac_wide_allowlist = verifier_for(JwtConfig {
+            algorithms: vec![JwtAlgorithm::Hs256, JwtAlgorithm::Hs384],
+            signers: vec![JwtSignerConfig {
+                alg: Some(JwtAlgorithm::Hs256),
+                secret_base64: Some("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into()),
+                ..JwtSignerConfig::default()
+            }],
+            ..JwtConfig::default()
+        });
+        assert_eq!(
+            single_hmac_wide_allowlist
+                .verify_at(HS384_TOKEN_WITH_KID, 1_700_000_000, Instant::now())
+                .unwrap_err(),
+            JwtVerifyError::UnknownKey
+        );
     }
 }
