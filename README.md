@@ -39,9 +39,9 @@ channel for production. Pingclair is pre-1.0: a minor version is where breaking
 changes live, and a patch release promises nothing breaks.
 
 🔌 The [0.3 preview](https://pingclair.com/guides/layer4/) supports TCP forwarding with TLS
-ClientHello SNI/ALPN and source-IP routing, plus outbound HAProxy PROXY protocol
-`v1`/`v2` headers on `layer4` `proxy` routes. TLS passes through unchanged; it
-is not terminated.
+ClientHello SNI/ALPN and source-IP routing, plus inbound and outbound HAProxy
+PROXY protocol `v1`/`v2` headers on `layer4` listeners and `proxy` routes. TLS
+passes through unchanged; it is not terminated.
 Opt-in connection access logs and `l4_*` metrics report traffic and session outcomes.
 L4 admission defaults to 1024 sessions per listener (`max_connections`) and
 a fixed process ceiling of 4096 sessions, including preread and upstream dialing.
@@ -72,9 +72,9 @@ See the [L4 boundaries](docs/guardrails/layer4.md) for syntax and current limits
   `replace_status`, and in-process `jwt` authentication.
   HTTP/3 cancellation releases upstream requests even while the origin is idle.
 - **Layer 4 TCP routing** — Forward raw TCP by TLS SNI, ALPN, or source address
-  with outbound `proxy_protocol` `v1`/`v2` headers, bounded admission, static or
-  dynamic DNS upstreams, session logs, and `l4_*` metrics. TLS remains end to
-  end.
+  with inbound and outbound `proxy_protocol` `v1`/`v2` headers, bounded
+  admission, static or dynamic DNS upstreams, session logs, and `l4_*` metrics.
+  TLS remains end to end.
 - **Static files and FastCGI** — Serve files with conditional and range
   requests, apply gzip or Zstandard compression, and run PHP through FastCGI.
   Canonical file and directory redirects preserve queries and stay on the same origin.
@@ -384,9 +384,9 @@ Important boundaries include:
   instances do not share one distributed certificate store.
 - Pingclair is an HTTP server and reverse proxy. It does not provide generic
   `CONNECT` tunnels or advertise extended CONNECT support.
-- Layer 4 support is a bounded TCP subset supporting outbound `proxy_protocol`
-  `v1`/`v2` headers; UDP, TLS termination, inbound L4 PROXY protocol, wildcard
-  SNI matching, multiple upstreams, health checks, and weighted balancing are
+- Layer 4 support is a bounded TCP subset supporting inbound and outbound
+  `proxy_protocol` `v1`/`v2` headers; UDP, TLS termination, wildcard SNI
+  matching, multiple upstreams, health checks, and weighted balancing are
   outside this alpha.
 - HTTP/2 server push (`push`) is a deliberate non-goal: major browsers have
   removed support for it, so the directive is refused rather than accepted

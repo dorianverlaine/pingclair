@@ -65,12 +65,19 @@ Defaults are `preread_timeout 30s`, `preread_buffer_size 16k`,
 `proxy_connect_timeout 60s`, `proxy_timeout 600s`, `proxy_buffer_size 16k`,
 and `proxy_half_close off`. Two buffers bound forwarding memory; the preread
 prefix may retain its configured capacity. Global HTTP listener options do not
-configure these raw TCP services. Outbound `proxy_protocol v1|v2` is supported on
-static `proxy { upstream <addr> }`, `proxy <addr> { proxy_protocol v1|v2 }`, and
+configure these raw TCP services. Inbound HAProxy PROXY protocol `v1`/`v2`
+headers are supported per listener through
+`:port proxy_protocol { trusted_proxies <ip|cidr|private_ranges>... }` or
+`proxy_protocol { allow <ip|cidr|private_ranges>...; timeout 5s; fallback_policy require }`
+(default timeout `5s`). Global HTTP `trusted_proxies` are never inherited by
+Layer 4 listeners. Untrusted transport peers are refused before acquiring
+`max_connections` permits or spawning session tasks, and inbound PROXY headers
+are consumed before TLS ClientHello preread and excluded from `bytes_received`
+and `l4_bytes_total`. Outbound `proxy_protocol v1|v2` is supported on static
+`proxy { upstream <addr> }`, `proxy <addr> { proxy_protocol v1|v2 }`, and
 `proxy { dynamic a { … } }` routes; proxy-generated PROXY headers are excluded
-from `l4_bytes_total` and `upstream_bytes_sent`. Inbound L4 PROXY protocol
-headers, TLS termination, UDP, wildcard SNI, and weighted balancing remain
-outside this subset.
+from `l4_bytes_total` and `upstream_bytes_sent`. TLS termination, UDP, wildcard
+SNI, and weighted balancing remain outside this subset.
 
 ## 🌐 Explicit dynamic DNS sources
 
@@ -178,7 +185,7 @@ so changing what a route ordinal means does not reset its accumulated values.
 | `l4_active_connections` | None | Accepted sessions still in progress |
 | `l4_bytes_total` | `direction` | Successful destination writes, visible before EOF |
 | `l4_connection_duration_seconds` | None | Session lifetime histogram, including preread and connect |
-| `l4_preread_failures_total` | `reason` | Timeout, overflow, I/O error or declined TLS-shaped input |
+| `l4_preread_failures_total` | `reason` | Timeout, overflow, I/O error, declined TLS-shaped input, or inbound PROXY protocol failure |
 | `l4_upstream_connect_failures_total` | `reason` | Failed session dials, classified as timeout or I/O error |
 | `l4_upstream_connect_attempts_total` | `route` | Address attempts started by static or dynamic routes, including fallback |
 | `l4_dns_refreshes_total` | `route`, `reason` | Completed or retired DNS jobs observed by that route |
@@ -221,11 +228,12 @@ Sampling and a full queue may drop records; the shared
 `pingclair_access_log_dropped_total` counts queue drops.
 
 Status describes the session, not an HTTP response on the TCP wire: `403` is a
-blocked peer, `400` is preread overflow, `502` is no selected/reachable
-upstream, and `500` is cancellation or an internal allocation failure. Normal
-completion, client EOF/I/O termination and idle/preread timeout use `200`; the
-explicit `outcome` distinguishes them. The reading that fixed these meanings is
-recorded in the memory repository.
+blocked peer, `400` is preread overflow or an invalid/timed-out inbound PROXY
+protocol header (`proxy_protocol_error` / `proxy_protocol_timeout`), `502` is no
+selected/reachable upstream, and `500` is cancellation or an internal allocation
+failure. Normal completion, client EOF/I/O termination and idle/preread timeout
+use `200`; the explicit `outcome` distinguishes them. The reading that fixed
+these meanings is recorded in the memory repository.
 
 ## 🚦 Connection admission
 

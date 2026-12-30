@@ -14,12 +14,31 @@ pub enum ProxyProtocolVersion {
     V2,
 }
 
+/// 🪪 Inbound HAProxy PROXY protocol v1 and v2 policy on a Layer 4 listener (#416).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer4ProxyProtocol {
+    /// 🛡️ Peer IPs or CIDRs authorized to supply an inbound PROXY header.
+    pub trusted_proxies: Vec<String>,
+    /// ⏱️ Maximum time allowed to receive a complete PROXY header, in milliseconds.
+    #[serde(default = "proxy_protocol_timeout")]
+    pub timeout_ms: u64,
+}
+
+impl Layer4ProxyProtocol {
+    /// ⏱️ Default wait budget for an inbound PROXY protocol header.
+    pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+}
+
 /// 🔌 One plain TCP listener; TLS belongs to the selected upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer4Server {
     /// 📍 An IP socket address, with `:port` denoting a wildcard.
     pub listen: String,
+    /// 🪪 Optional inbound HAProxy PROXY protocol v1/v2 policy (#416).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<Layer4ProxyProtocol>,
     /// 🚦 Maximum admitted sessions, including preread and upstream connection time.
     #[serde(default = "max_connections")]
     pub max_connections: usize,
@@ -94,6 +113,10 @@ fn max_connections() -> usize {
     1024
 }
 
+fn proxy_protocol_timeout() -> u64 {
+    Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS
+}
+
 fn preread_timeout() -> u64 {
     30_000
 }
@@ -112,6 +135,7 @@ impl Layer4Server {
     pub fn new(listen: String) -> Self {
         Self {
             listen,
+            proxy_protocol: None,
             max_connections: max_connections(),
             preread_timeout_ms: preread_timeout(),
             preread_buffer_size: buffer_size(),

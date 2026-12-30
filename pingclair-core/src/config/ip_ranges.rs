@@ -73,10 +73,23 @@ impl IpRanges {
         let networks = source
             .iter()
             .map(|entry| {
-                entry
+                let net = entry
                     .parse::<IpNet>()
                     .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
-                    .map_err(|_| InvalidIpRange(entry.clone()))
+                    .map_err(|_| InvalidIpRange(entry.clone()))?;
+                // 🛡️ Canonicalize IPv4-mapped IPv6 prefixes (`/96` and narrower) so
+                // configured `::ffff:...` blocklist and trust entries match both IPv4
+                // and dual-stack `::ffff:...` peers while preserving `source` verbatim.
+                let canonical = match net {
+                    IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.network().to_ipv4_mapped() {
+                        Some(v4) => ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+                            .map(IpNet::V4)
+                            .unwrap_or(IpNet::V6(v6)),
+                        None => IpNet::V6(v6),
+                    },
+                    other => other,
+                };
+                Ok(canonical)
             })
             .collect::<Result<Box<[IpNet]>, _>>()?;
         Ok(Self { source, networks })
@@ -158,6 +171,21 @@ mod tests {
         assert!(!ranges.contains(ip("::ffff:192.0.2.8")));
         // Deprecated IPv4-compatible addresses are distinct from mapped IPv4.
         assert!(!ranges.contains(ip("::127.0.0.1")));
+    }
+
+    #[test]
+    fn matches_configured_ipv4_mapped_ipv6_rules_against_ipv4_and_mapped_peers() {
+        let ranges = IpRanges::parse(["::ffff:192.0.2.1", "::ffff:10.0.0.0/104"]).unwrap();
+        assert!(ranges.contains(ip("192.0.2.1")));
+        assert!(ranges.contains(ip("::ffff:192.0.2.1")));
+        assert!(ranges.contains(ip("10.1.2.3")));
+        assert!(ranges.contains(ip("::ffff:10.1.2.3")));
+        assert!(!ranges.contains(ip("192.0.2.2")));
+        assert!(!ranges.contains(ip("11.0.0.1")));
+        assert_eq!(
+            ranges.as_strings(),
+            ["::ffff:192.0.2.1", "::ffff:10.0.0.0/104"]
+        );
     }
 
     #[test]

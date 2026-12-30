@@ -98,7 +98,7 @@ pub(crate) struct Metrics {
     pub to_client: IntCounter,
     pub to_upstream: IntCounter,
     pub declined: IntCounter,
-    preread: [IntCounter; 3],
+    pub(crate) preread: [IntCounter; 4],
     connect: [IntCounter; 2],
     attempts: Vec<IntCounter>,
 }
@@ -127,7 +127,7 @@ impl Metrics {
             to_client: c.bytes.with_label_values(&[listener, "upstream_to_client"]),
             to_upstream: c.bytes.with_label_values(&[listener, "client_to_upstream"]),
             declined: c.preread.with_label_values(&[listener, "declined_tls"]),
-            preread: ["timeout", "overflow", "io_error"]
+            preread: ["timeout", "overflow", "io_error", "proxy_protocol"]
                 .map(|reason| c.preread.with_label_values(&[listener, reason])),
             connect: ["timeout", "io_error"]
                 .map(|reason| c.connect.with_label_values(&[listener, reason])),
@@ -152,6 +152,7 @@ impl Metrics {
             Outcome::PrereadTimeout => self.preread[0].inc(),
             Outcome::PrereadOverflow => self.preread[1].inc(),
             Outcome::PrereadError => self.preread[2].inc(),
+            Outcome::ProxyProtocolTimeout | Outcome::ProxyProtocolError => self.preread[3].inc(),
             Outcome::ConnectTimeout => self.connect[0].inc(),
             Outcome::ConnectError => self.connect[1].inc(),
             Outcome::Completed

@@ -5,18 +5,15 @@
 
 use ipnet::IpNet;
 use parking_lot::Mutex;
+use pingclair_runtime::proxy_protocol::read_proxy_protocol_header;
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
-const MAX_V1_HEADER_BYTES: usize = 108;
-const MAX_V2_PAYLOAD_BYTES: usize = 512;
 const IDENTITY_TTL: Duration = Duration::from_secs(600);
 
 /// 🪪 Associates one internal tunnel socket with its trusted transport claim.
@@ -28,12 +25,6 @@ pub struct ProxyProtocolIdentity {
     pub destination: SocketAddr,
     /// 🛡️ Contains the physical peer that was authorized before parsing.
     pub transport_peer: SocketAddr,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedProxyProtocolHeader {
-    client: SocketAddr,
-    destination: SocketAddr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,136 +260,14 @@ async fn connect_internal(address: SocketAddr) -> Result<TcpStream> {
     }
 }
 
-async fn read_proxy_protocol_header<R>(stream: &mut R) -> Result<ParsedProxyProtocolHeader>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut prefix = [0u8; 12];
-    stream.read_exact(&mut prefix).await?;
-    if &prefix == V2_SIGNATURE {
-        read_v2_header(stream).await
-    } else if prefix.starts_with(b"PROXY ") {
-        read_v1_header(stream, prefix.to_vec()).await
-    } else {
-        Err(Error::new(
-            ErrorKind::InvalidData,
-            "missing PROXY protocol v1 or v2 signature",
-        ))
-    }
-}
-
-async fn read_v1_header<R>(stream: &mut R, mut line: Vec<u8>) -> Result<ParsedProxyProtocolHeader>
-where
-    R: AsyncRead + Unpin,
-{
-    while !line.ends_with(b"\r\n") {
-        if line.len() >= MAX_V1_HEADER_BYTES {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "PROXY protocol v1 header exceeds 108 bytes",
-            ));
-        }
-        line.push(stream.read_u8().await?);
-    }
-    let line = std::str::from_utf8(&line[..line.len() - 2])
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "PROXY v1 header is not ASCII"))?;
-    let parts = line.split_ascii_whitespace().collect::<Vec<_>>();
-    if parts.len() != 6 || parts[0] != "PROXY" {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PROXY v1 header must contain six fields",
-        ));
-    }
-    let source = parts[2]
-        .parse::<IpAddr>()
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid PROXY v1 source address"))?;
-    let destination = parts[3].parse::<IpAddr>().map_err(|_| {
-        Error::new(
-            ErrorKind::InvalidData,
-            "invalid PROXY v1 destination address",
-        )
-    })?;
-    let family_matches = matches!(
-        (parts[1], source, destination),
-        ("TCP4", IpAddr::V4(_), IpAddr::V4(_)) | ("TCP6", IpAddr::V6(_), IpAddr::V6(_))
-    );
-    if !family_matches {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PROXY v1 address family does not match its addresses",
-        ));
-    }
-    let source_port = parts[4]
-        .parse::<u16>()
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid PROXY v1 source port"))?;
-    let destination_port = parts[5]
-        .parse::<u16>()
-        .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid PROXY v1 destination port"))?;
-    Ok(ParsedProxyProtocolHeader {
-        client: SocketAddr::new(source, source_port),
-        destination: SocketAddr::new(destination, destination_port),
-    })
-}
-
-async fn read_v2_header<R>(stream: &mut R) -> Result<ParsedProxyProtocolHeader>
-where
-    R: AsyncRead + Unpin,
-{
-    let version_command = stream.read_u8().await?;
-    let family_protocol = stream.read_u8().await?;
-    let payload_length = stream.read_u16().await? as usize;
-    if version_command != 0x21 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PROXY v2 requires version 2 and the PROXY command",
-        ));
-    }
-    if payload_length > MAX_V2_PAYLOAD_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "PROXY v2 payload exceeds 512 bytes",
-        ));
-    }
-    let mut payload = vec![0u8; payload_length];
-    stream.read_exact(&mut payload).await?;
-    match family_protocol {
-        0x11 if payload.len() >= 12 => {
-            let source = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
-            let destination = Ipv4Addr::new(payload[4], payload[5], payload[6], payload[7]);
-            let source_port = u16::from_be_bytes([payload[8], payload[9]]);
-            let destination_port = u16::from_be_bytes([payload[10], payload[11]]);
-            Ok(ParsedProxyProtocolHeader {
-                client: SocketAddr::new(IpAddr::V4(source), source_port),
-                destination: SocketAddr::new(IpAddr::V4(destination), destination_port),
-            })
-        }
-        0x21 if payload.len() >= 36 => {
-            let source = Ipv6Addr::from(
-                <[u8; 16]>::try_from(&payload[..16])
-                    .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid PROXY v2 IPv6"))?,
-            );
-            let destination = Ipv6Addr::from(
-                <[u8; 16]>::try_from(&payload[16..32])
-                    .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid PROXY v2 IPv6"))?,
-            );
-            let source_port = u16::from_be_bytes([payload[32], payload[33]]);
-            let destination_port = u16::from_be_bytes([payload[34], payload[35]]);
-            Ok(ParsedProxyProtocolHeader {
-                client: SocketAddr::new(IpAddr::V6(source), source_port),
-                destination: SocketAddr::new(IpAddr::V6(destination), destination_port),
-            })
-        }
-        _ => Err(Error::new(
-            ErrorKind::InvalidData,
-            "PROXY v2 requires a TCP over IPv4 or IPv6 address block",
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use pingclair_runtime::proxy_protocol::ParsedProxyProtocolHeader;
+    use std::net::Ipv6Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
     #[tokio::test]
     async fn parses_proxy_protocol_v1_without_consuming_http_bytes() {

@@ -358,6 +358,186 @@ async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn inbound_proxy_protocol_strips_header_canonicalizes_identity_and_excludes_bytes() {
+    use pingclair_core::config::Layer4ProxyProtocol;
+    use tokio::io::AsyncReadExt;
+
+    timeout(Duration::from_secs(5), async {
+        pingclair_runtime::metrics::configure(true);
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("l4-inbound-pp.jsonl");
+
+        let mut cfg = Layer4Server::new("127.0.0.1:9444".into());
+        cfg.proxy_half_close = true;
+        cfg.proxy_protocol = Some(Layer4ProxyProtocol {
+            trusted_proxies: vec!["127.0.0.0/8".into()],
+            timeout_ms: 1_000,
+        });
+        cfg.log = Some(
+            serde_json::from_value(serde_json::json!({
+                "output": {"file": log_path},
+                "format": "json",
+                "level": null
+            }))
+            .unwrap(),
+        );
+        cfg.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![Layer4Matcher {
+                tls: Some(Layer4TlsMatcher {
+                    sni: vec!["example.test".into()],
+                    alpn: vec!["h2".into()],
+                }),
+                remote_ip: vec!["203.0.113.0/24".into()],
+            }],
+            upstream: origin_addr.to_string(),
+            proxy_protocol: None,
+        });
+        let prepared = Arc::new(PreparedListener::prepare(&cfg, &["198.51.100.9".into()]).unwrap());
+        let logger = prepared.policy.logger.clone().unwrap();
+        let before_to_upstream = prepared.policy.metrics.to_upstream.get();
+        let before_pp_failures = prepared.policy.metrics.preread[3].get();
+
+        // 🪪 IPv4-mapped IPv6 client in v2 header with trailing TLV canonicalizes to 203.0.113.10.
+        let wire_hello = hello();
+        let mut inbound = Vec::from(b"\r\n\r\n\0\r\nQUIT\n".as_slice());
+        inbound.extend_from_slice(&[0x21, 0x21, 0, 41]);
+        inbound.extend_from_slice(
+            &"::ffff:203.0.113.10"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        inbound.extend_from_slice(
+            &"::ffff:198.51.100.1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        inbound.extend_from_slice(&54321u16.to_be_bytes());
+        inbound.extend_from_slice(&443u16.to_be_bytes());
+        inbound.extend_from_slice(&[0x05, 0x00, 0x02, b'i', b'd']);
+        inbound.extend_from_slice(&wire_hello);
+
+        let expected_hello = wire_hello.clone();
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut got = Vec::new();
+            socket.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, expected_hello);
+            socket.write_all(b"ok").await.unwrap();
+        });
+
+        let (mut client, stream) = duplex(1024);
+        let session = tokio::spawn({
+            let prepared = Arc::clone(&prepared);
+            async move {
+                prepared
+                    .serve(stream, "[::ffff:127.0.0.1]:4444".parse().unwrap())
+                    .await
+            }
+        });
+        client.write_all(&inbound).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"ok");
+        backend.await.unwrap();
+        session.await.unwrap().unwrap();
+        assert_eq!(
+            prepared.policy.metrics.to_upstream.get() - before_to_upstream,
+            wire_hello.len() as u64
+        );
+
+        // 🚫 Blocked client IP behind a trusted proxy is refused with `403` and logged as client IP.
+        let mut blocked_hdr = pingclair_runtime::proxy_protocol::encode_proxy_protocol_header(
+            ProxyProtocolVersion::V1,
+            "198.51.100.9:50000".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+        )
+        .as_slice()
+        .to_vec();
+        blocked_hdr.extend_from_slice(&wire_hello);
+        let (mut client, stream) = duplex(blocked_hdr.len().max(1024));
+        client.write_all(&blocked_hdr).await.unwrap();
+        let err = Arc::clone(&prepared)
+            .serve(stream, "127.0.0.1:4445".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 🛡️ Malformed header records `proxy_protocol_error` (`400`) with physical proxy peer.
+        let (mut client, stream) = duplex(64);
+        client.write_all(b"NOT_PROXY\r\n").await.unwrap();
+        let err = Arc::clone(&prepared)
+            .serve(stream, "127.0.0.1:4446".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // ⏱️ Stalled header records `proxy_protocol_timeout` (`400`).
+        let mut short_cfg = cfg.clone();
+        short_cfg.proxy_protocol.as_mut().unwrap().timeout_ms = 25;
+        let short_prepared = Arc::new(
+            PreparedListener::prepare_with_previous(&short_cfg, &[], Some(&prepared)).unwrap(),
+        );
+        let (_stalled_client, stream) = duplex(16);
+        let err = Arc::clone(&short_prepared)
+            .serve(stream, "127.0.0.1:4447".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        assert_eq!(
+            prepared.policy.metrics.preread[3].get() - before_pp_failures,
+            2
+        );
+
+        logger.flush();
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let ok_entry = entries
+            .iter()
+            .find(|e| e["remote_port"] == 54321)
+            .expect("ok entry logged");
+        assert_eq!(ok_entry["remote_addr"], "203.0.113.10");
+        assert_eq!(ok_entry["outcome"], "completed");
+        assert_eq!(ok_entry["bytes_received"], wire_hello.len() as u64);
+
+        let blocked_entry = entries
+            .iter()
+            .find(|e| e["remote_port"] == 50000)
+            .expect("blocked entry logged");
+        assert_eq!(blocked_entry["remote_addr"], "198.51.100.9");
+        assert_eq!(blocked_entry["outcome"], "blocked");
+        assert_eq!(blocked_entry["status"], 403);
+
+        let bad_entry = entries
+            .iter()
+            .find(|e| e["remote_port"] == 4446)
+            .expect("bad header entry logged");
+        assert_eq!(bad_entry["remote_addr"], "127.0.0.1");
+        assert_eq!(bad_entry["outcome"], "proxy_protocol_error");
+        assert_eq!(bad_entry["status"], 400);
+
+        let timeout_entry = entries
+            .iter()
+            .find(|e| e["remote_port"] == 4447)
+            .expect("timeout entry logged");
+        assert_eq!(timeout_entry["remote_addr"], "127.0.0.1");
+        assert_eq!(timeout_entry["outcome"], "proxy_protocol_timeout");
+        assert_eq!(timeout_entry["status"], 400);
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn connect_phase_timeout_classification_maps_to_connect_timeout_502() {
     pingclair_runtime::metrics::configure(true);

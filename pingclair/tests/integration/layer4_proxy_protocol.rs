@@ -390,3 +390,271 @@ async fn l4_proxy_protocol_reload_preserves_existing_tunnel_and_applies_to_new_s
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn l4_inbound_proxy_protocol_chains_tls_passthrough_server_first_and_fails_closed() {
+    timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("inbound-pp.jsonl");
+        let tls_origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+
+        let config = format!(
+            r#"
+{{
+    auto_https off
+    admin __PINGCLAIR_TEST_ADMIN_LISTEN__
+    grace_period 5s
+    metrics
+    deny 203.0.113.99
+    layer4 {{
+        127.0.0.1:__PINGCLAIR_TEST_HTTP_PORT__ proxy_protocol {{
+            trusted_proxies 127.0.0.1/32
+            proxy_half_close on
+            log {{
+                output file {log}
+                format json
+            }}
+            @api {{
+                tls sni example.test
+                remote_ip 203.0.113.0/24
+            }}
+            route @api {{
+                proxy {tls_addr} {{
+                    proxy_protocol v2
+                }}
+            }}
+            route {{
+                proxy {fallback_addr}
+            }}
+        }}
+    }}
+}}
+http://__PINGCLAIR_TEST_LISTEN__ {{
+    @ready path __PINGCLAIR_TEST_READINESS_PATH__
+    respond @ready "__PINGCLAIR_TEST_READINESS_TOKEN__"
+}}
+"#,
+            log = log_path.display(),
+            tls_addr = tls_origin.local_addr().unwrap(),
+            fallback_addr = fallback_origin.local_addr().unwrap(),
+        );
+        let mut server = TestServer::new_pingclairfile(&config);
+        assert!(server.wait_until_ready().await, "server failed to start");
+
+        let l4_addr = server.listener_address(0, 1);
+
+        // 🪪 1) Inbound PROXY v1 + TLS ClientHello -> matches @api -> outbound PROXY v2 carries original client/dest.
+        let hello_bytes = hello();
+        let mut v1_req = b"PROXY TCP4 203.0.113.10 198.51.100.1 54321 443\r\n".to_vec();
+        v1_req.extend_from_slice(&hello_bytes);
+        let expected_hello = hello_bytes.clone();
+        let tls_backend = tokio::spawn(async move {
+            let (mut socket, _) = tls_origin.accept().await.unwrap();
+            let mut got = Vec::new();
+            socket.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let mut client = TcpStream::connect(l4_addr).await.unwrap();
+        client.write_all(&v1_req).await.unwrap();
+        client.shutdown().await.unwrap();
+        drop(client);
+        let received = tls_backend.await.unwrap();
+        assert!(received.len() > 28, "{received:?}");
+        assert_eq!(&received[..12], b"\r\n\r\n\0\r\nQUIT\n");
+        assert_eq!(&received[16..20], &[203, 0, 113, 10]);
+        assert_eq!(&received[20..24], &[198, 51, 100, 1]);
+        assert_eq!(u16::from_be_bytes([received[24], received[25]]), 54321);
+        assert_eq!(u16::from_be_bytes([received[26], received[27]]), 443);
+        assert_eq!(&received[28..], expected_hello.as_slice());
+
+        // 🪪 2) Inbound PROXY v2 + plaintext -> fallback route.
+        let mut v2_req = Vec::from(b"\r\n\r\n\0\r\nQUIT\n".as_slice());
+        v2_req.extend_from_slice(&[0x21, 0x11, 0, 12]);
+        v2_req.extend_from_slice(&[203, 0, 113, 20, 198, 51, 100, 2]);
+        v2_req.extend_from_slice(&54322u16.to_be_bytes());
+        v2_req.extend_from_slice(&25u16.to_be_bytes());
+        v2_req.extend_from_slice(b"EHLO\r\n");
+        let sf_backend = tokio::spawn(async move {
+            let (mut socket, _) = fallback_origin.accept().await.unwrap();
+            let mut got = [0u8; 6];
+            socket.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"EHLO\r\n");
+            socket.write_all(b"220 ok\r\n").await.unwrap();
+        });
+        let mut client = TcpStream::connect(l4_addr).await.unwrap();
+        client.write_all(&v2_req).await.unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"220 ok\r\n");
+        sf_backend.await.unwrap();
+        drop(client);
+
+        // 🚫 3) Missing PROXY header (`fallback_policy require`) is refused with status 400.
+        let mut missing = TcpStream::connect(l4_addr).await.unwrap();
+        let missing_port = missing.local_addr().unwrap().port();
+        missing.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut drained = Vec::new();
+        let _ = missing.read_to_end(&mut drained).await;
+        assert!(drained.is_empty());
+
+        // 🚫 4) Blocked client IP behind trusted proxy is refused with status 403.
+        let mut blocked = TcpStream::connect(l4_addr).await.unwrap();
+        blocked
+            .write_all(b"PROXY TCP4 203.0.113.99 198.51.100.1 54399 443\r\n")
+            .await
+            .unwrap();
+        let mut drained = Vec::new();
+        let _ = blocked.read_to_end(&mut drained).await;
+        assert!(drained.is_empty());
+
+        // 📝 Wait for JSON access log entries.
+        let entries = timeout(Duration::from_secs(5), async {
+            loop {
+                let parsed: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
+                if parsed.iter().any(|e| e["remote_port"] == 54321)
+                    && parsed.iter().any(|e| e["remote_port"] == 54322)
+                    && parsed.iter().any(|e| e["remote_port"] == missing_port)
+                    && parsed.iter().any(|e| e["remote_port"] == 54399)
+                {
+                    break parsed;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let v1_log = entries.iter().find(|e| e["remote_port"] == 54321).unwrap();
+        assert_eq!(v1_log["remote_addr"], "203.0.113.10");
+        assert_eq!(v1_log["outcome"], "completed");
+
+        let bad_log = entries
+            .iter()
+            .find(|e| e["remote_port"] == missing_port)
+            .unwrap();
+        assert_eq!(bad_log["outcome"], "proxy_protocol_error");
+        assert_eq!(bad_log["status"], 400);
+
+        let blocked_log = entries.iter().find(|e| e["remote_port"] == 54399).unwrap();
+        assert_eq!(blocked_log["remote_addr"], "203.0.113.99");
+        assert_eq!(blocked_log["outcome"], "blocked");
+        assert_eq!(blocked_log["status"], 403);
+
+        server.stop();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn l4_inbound_proxy_protocol_supports_server_first_and_rejects_untrusted_and_reload() {
+    timeout(Duration::from_secs(30), async {
+        // 🔌 1) Server-first protocol + reload refusal when toggling listener `proxy_protocol`.
+        let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let blocks = format!(
+            r#"
+        127.0.0.1:__PINGCLAIR_TEST_HTTP_PORT__ {{
+            proxy_protocol {{
+                allow 127.0.0.1/32
+                timeout 2s
+                fallback_policy require
+            }}
+            route {{
+                proxy {origin_addr}
+            }}
+        }}
+"#
+        );
+        let mut server = TestServer::new_pingclairfile(&multi_listener_fixture(&blocks));
+        assert!(server.wait_until_ready().await, "server failed to start");
+
+        let l4_addr = server.listener_address(0, 1);
+
+        let sf_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            socket.write_all(b"220 greeting\r\n").await.unwrap();
+            let mut got = [0u8; 6];
+            socket.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"QUIT\r\n");
+        });
+        let mut client = TcpStream::connect(l4_addr).await.unwrap();
+        client
+            .write_all(b"PROXY TCP4 203.0.113.30 198.51.100.3 55000 25\r\n")
+            .await
+            .unwrap();
+        let mut banner = [0u8; 14];
+        client.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"220 greeting\r\n");
+        client.write_all(b"QUIT\r\n").await.unwrap();
+        sf_task.await.unwrap();
+        drop(client);
+
+        let http = no_proxy_client();
+        let mut doc = http
+            .get(server.admin_url("/config/"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        doc["layer4"][0]["proxy_protocol"] = serde_json::Value::Null;
+        let refused = http
+            .post(server.admin_url("/load"))
+            .json(&doc)
+            .send()
+            .await
+            .unwrap();
+        assert!(!refused.status().is_success());
+        let body = refused.text().await.unwrap();
+        assert!(body.contains("restart"), "expected restart error: {body}");
+
+        server.stop();
+
+        // 🚫 2) Untrusted transport peer is refused before touching the backend.
+        let untouched = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let untrusted_blocks = format!(
+            r#"
+        127.0.0.1:__PINGCLAIR_TEST_HTTP_PORT__ proxy_protocol {{
+            trusted_proxies 203.0.113.0/24
+            route {{
+                proxy {addr}
+            }}
+        }}
+"#,
+            addr = untouched.local_addr().unwrap(),
+        );
+        let mut untrusted_server =
+            TestServer::new_pingclairfile(&multi_listener_fixture(&untrusted_blocks));
+        assert!(
+            untrusted_server.wait_until_ready().await,
+            "untrusted server failed to start"
+        );
+        let mut peer = TcpStream::connect(untrusted_server.listener_address(0, 1))
+            .await
+            .unwrap();
+        let _ = peer
+            .write_all(b"PROXY TCP4 198.51.100.1 198.51.100.2 1234 443\r\n")
+            .await;
+        let mut drained = Vec::new();
+        let _ = timeout(Duration::from_secs(2), peer.read_to_end(&mut drained))
+            .await
+            .expect("untrusted peer must close promptly");
+        assert!(drained.is_empty());
+        assert!(
+            timeout(Duration::from_millis(50), untouched.accept())
+                .await
+                .is_err(),
+            "untrusted peer must never reach backend"
+        );
+        untrusted_server.stop();
+    })
+    .await
+    .unwrap();
+}
