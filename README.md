@@ -174,11 +174,10 @@ leading `v`) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 detached Cosign keyless `.pem` and `.sig` files (Cosign v2 format) in addition
 to GitHub Actions build provenance attestations.
 
-The Linux GNU tarballs are dynamically linked binaries built on Ubuntu 24.04
-(and Ubuntu 26.04 for `riscv64gc`). The x86_64 and aarch64 builds require glibc
-2.39 or newer and the GNU C++ runtime — `libstdc++.so.6`, `libgcc_s.so.1`, and
-`libm.so.6` alongside `libc.so.6`. `ldd pingclair` lists what a given host must
-provide. Copying the tarball's binary into `FROM scratch` or a distroless image
+The Linux GNU tarballs are dynamically linked binaries built on Ubuntu 24.04.
+They require glibc 2.39 or newer and the GNU C++ runtime — `libstdc++.so.6`,
+`libgcc_s.so.1`, and `libm.so.6` alongside `libc.so.6`. `ldd pingclair` lists
+what a given host must provide. Copying the tarball's binary into `FROM scratch` or a distroless image
 fails with `no such file or directory`, because the dynamic loader is part of
 the glibc the image is missing.
 

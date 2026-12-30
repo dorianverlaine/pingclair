@@ -6,7 +6,7 @@ name: Build extra release platforms
 #   - macOS x86_64  (native macos-15-intel)
 #   - FreeBSD x86_64  (FreeBSD 15.1 VM on ubuntu-24.04)
 #   - FreeBSD aarch64 (FreeBSD 15.1 VM on ubuntu-24.04-arm)
-#   - Linux riscv64   (Ubuntu 26.04 riscv64 container via Champollion binfmt_misc)
+#   - Linux riscv64   (Ubuntu 24.04 riscv64 container via Champollion binfmt_misc)
 #
 # Called by `release.yml` on tag pushes, and directly runnable via
 # `workflow_dispatch` to prove every leg before cutting a release.
@@ -282,7 +282,7 @@ jobs:
     env:
       CHAMPOLLION_VERSION: v0.1.1
       CHAMPOLLION_SHA256: f0d83e783855cbec0d1cfacd7165b63e95bbc3bf2a9ca8b7e15f5ab848ebe710
-      RISCV64_IMAGE: ubuntu:26.04@sha256:3372fd8d4a8250e44434062fca65a1209708d4007664c98dc0ed969c240ebe42
+      RISCV64_IMAGE: ubuntu:24.04@sha256:f8becc51cbafb38d88010b718904d43a62816d9e36a6f2bd152d46dc4b7ebd3f
       RUST_TARGET: riscv64gc-unknown-linux-gnu
       RUST_SHA256: ab968dbf14d353ae12646657ca480214c58f9cd6934f4668be5f5f7dae465291
       ASSET_KEY: linux-riscv64
@@ -317,7 +317,7 @@ jobs:
           echo "Guest architecture: ${got_arch}"
           test "${got_arch}" = "riscv64"
 
-      - name: Build and smoke test inside Ubuntu 26.04 riscv64 container
+      - name: Build and smoke test inside Ubuntu 24.04 riscv64 container
         env:
           VERSION_LABEL: ${{ inputs.version_label || '0.0.0-dev' }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
