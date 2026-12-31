@@ -281,6 +281,7 @@ pub struct RequestContext {
     pub response_decision_error: Option<u16>,
     /// 🌊 Whether response interception fully wrote and framed the downstream body.
     pub response_takeover_complete: bool,
+    drop_upstream_body: bool,
     /// 🔌 Whether Pingora's upstream loop has started, so a failure from here on
     /// ends with Pingora closing the client connection whatever
     /// `fail_to_proxy` asks for.
@@ -403,6 +404,7 @@ impl Default for RequestContext {
             intercepted_body_emitted: false,
             response_decision_error: None,
             response_takeover_complete: false,
+            drop_upstream_body: false,
             upstream_attempted: false,
             orig_uri: http::Uri::default(),
             handling_error: false,
@@ -3718,9 +3720,10 @@ impl PingclairProxy {
                     upstream_response.insert_header("Vary", "Accept-Encoding")?;
                 }
                 let verified_client_ip = ctx.verified_client_ip.map(|ip| ip.to_string());
-                for name in outcome.header_remove {
-                    upstream_response.remove_header(name.as_str());
-                }
+                crate::http_policy::remove_matching_response_headers(
+                    upstream_response,
+                    &outcome.header_remove,
+                );
                 for (name, template) in &outcome.header_set {
                     let resolved = resolve_caddy_placeholders(
                         template,
@@ -3799,9 +3802,10 @@ impl PingclairProxy {
             ctx.response_status = code.as_u16();
         }
         let verified_client_ip = ctx.verified_client_ip.map(|ip| ip.to_string());
-        for name in outcome.header_remove {
-            upstream_response.remove_header(name.as_str());
-        }
+        crate::http_policy::remove_matching_response_headers(
+            upstream_response,
+            &outcome.header_remove,
+        );
         for (name, template) in outcome.header_set {
             let resolved = resolve_caddy_placeholders(
                 &template,
@@ -5018,9 +5022,7 @@ impl PingclairProxy {
             }
         }
 
-        for name in remove {
-            let _ = header.remove_header(name.as_str());
-        }
+        crate::http_policy::remove_matching_request_headers(header, remove);
         Ok(())
     }
 
@@ -9410,7 +9412,7 @@ impl ProxyHttp for PingclairProxy {
                     || config
                         .headers_up_remove
                         .iter()
-                        .any(|key| key.eq_ignore_ascii_case(name))
+                        .any(|key| crate::http_policy::header_name_matches_pattern(key, name))
                     || config
                         .headers_up_replace
                         .iter()
@@ -9584,9 +9586,11 @@ impl ProxyHttp for PingclairProxy {
                 .as_ref()
                 .and_then(|state| state.error_proxy_for_status(upstream_response.status.as_u16()))
         {
+            let status = upstream_response.status.as_u16();
+            ctx.request_vars.set_error(status, None);
             ctx.error_scope = Some(crate::error_routes::ErrorScope {
                 route: route_index,
-                status: upstream_response.status.as_u16(),
+                status,
             });
             ctx.handling_error = true;
             ctx.proxy_index = Some(proxy_index);
@@ -9621,6 +9625,7 @@ impl ProxyHttp for PingclairProxy {
         {
             return Ok(());
         }
+        ctx.drop_upstream_body = upstream_response.status == http::StatusCode::RESET_CONTENT;
 
         let method = session.req_header().method.clone();
         let body_is_empty = session.as_mut().is_body_empty();
@@ -9798,6 +9803,11 @@ impl ProxyHttp for PingclairProxy {
             .allows_content_length()
         {
             upstream_response.remove_header(&http::header::CONTENT_LENGTH);
+        }
+        if upstream_response.status == http::StatusCode::RESET_CONTENT {
+            ctx.drop_upstream_body = true;
+            upstream_response.remove_header(&http::header::TRANSFER_ENCODING);
+            session.as_mut().set_keepalive(None);
         }
 
         // 🧾 RFC 9112 §6.1: `Transfer-Encoding` may only be sent to a client
@@ -10085,6 +10095,10 @@ impl ProxyHttp for PingclairProxy {
             } else {
                 *body = None;
             }
+            return Ok(None);
+        }
+        if ctx.drop_upstream_body {
+            *body = None;
             return Ok(None);
         }
 
@@ -11096,50 +11110,7 @@ mod streaming_flush_tests {
 }
 
 #[cfg(test)]
-mod gzip_type_tests {
-    use super::*;
-
-    #[test]
-    fn default_types_cover_text_json_xml_javascript_and_svg() {
-        assert!(is_compressible_content_type(
-            "text/html; charset=utf-8",
-            &[]
-        ));
-        assert!(is_compressible_content_type("application/json", &[]));
-        assert!(is_compressible_content_type(
-            "application/problem+json",
-            &[]
-        ));
-        assert!(is_compressible_content_type("application/rss+xml", &[]));
-        assert!(is_compressible_content_type("application/javascript", &[]));
-        assert!(is_compressible_content_type("image/svg+xml", &[]));
-        assert!(!is_compressible_content_type("image/png", &[]));
-    }
-
-    #[test]
-    fn configured_types_replace_defaults_and_ignore_case() {
-        let configured = vec!["application/wasm".to_string(), "FONT/*".to_string()];
-        assert!(is_compressible_content_type(
-            "application/wasm",
-            &configured
-        ));
-        assert!(is_compressible_content_type(
-            "font/ttf; charset=binary",
-            &configured
-        ));
-        assert!(!is_compressible_content_type("text/plain", &configured));
-    }
-
-    #[test]
-    fn all_types_wildcard_matches_any_nonempty_mime() {
-        let configured = vec!["*/*".to_string()];
-        assert!(is_compressible_content_type(
-            "application/octet-stream",
-            &configured
-        ));
-        assert!(!is_compressible_content_type("", &configured));
-    }
-}
+mod gzip_type_tests;
 
 #[cfg(test)]
 mod caddy_parity_tests;

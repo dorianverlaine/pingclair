@@ -256,6 +256,7 @@ pub(crate) fn encodes_a_body(method: &http::Method, header: &ResponseHeader) -> 
 fn full_representation(status: http::StatusCode, partial: bool) -> bool {
     !(status.is_informational()
         || status == http::StatusCode::NO_CONTENT
+        || status == http::StatusCode::RESET_CONTENT
         || status == http::StatusCode::PARTIAL_CONTENT
         || status == http::StatusCode::NOT_MODIFIED
         || partial)
@@ -741,6 +742,7 @@ mod tests {
             (200, &get, true, false, false),
             (206, &get, true, false, false),
             (204, &get, false, false, false),
+            (205, &get, false, false, false),
             (304, &get, false, false, false),
             (103, &get, false, false, false),
             (200, &http::Method::HEAD, false, true, false),

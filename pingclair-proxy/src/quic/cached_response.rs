@@ -179,9 +179,9 @@ pub(super) async fn serve_h3_cached_response(
         for (name, value) in base_header.headers.iter() {
             let lower = name.as_str();
             if is_h3_hop_by_hop_response_header_lower(lower, &connection_named)
-                || intercept_remove
-                    .iter()
-                    .any(|removed| removed.eq_ignore_ascii_case(lower))
+                || intercept_remove.iter().any(|removed| {
+                    crate::http_policy::response_header_removed_by(removed, lower.as_bytes())
+                })
             {
                 continue;
             }

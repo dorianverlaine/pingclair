@@ -232,9 +232,7 @@ pub(crate) fn prepare_request_header(
                 .map_err(|_| ())?;
         }
     }
-    for name in headers_up_remove {
-        prepared.remove_header(name.as_str());
-    }
+    crate::http_policy::remove_matching_request_headers(&mut prepared, headers_up_remove);
     Ok(prepared)
 }
 
@@ -940,5 +938,43 @@ mod tests {
         assert_eq!(header[1], 2, "record type 2 is ABORT_REQUEST");
         assert_eq!(u16::from_be_bytes([header[2], header[3]]), 1);
         assert_eq!(u16::from_be_bytes([header[4], header[5]]), 0);
+    }
+
+    #[test]
+    fn prepare_request_header_supports_wildcard_deletes_and_preserves_framing() {
+        let mut request = RequestHeader::build("POST", b"/index.php", None).unwrap();
+        request.insert_header("Host", "example.test").unwrap();
+        request.insert_header("Content-Length", "4").unwrap();
+        request
+            .insert_header("Transfer-Encoding", "chunked")
+            .unwrap();
+        request.insert_header("X-Secret-One", "1").unwrap();
+        request.insert_header("X-Tail-Secret", "2").unwrap();
+        request.insert_header("X-Keep", "ok").unwrap();
+
+        let prepared = prepare_request_header(
+            &request,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[
+                "X-Secret-*".to_string(),
+                "*-Secret".to_string(),
+                "*".to_string(),
+            ],
+            None,
+            "https",
+            &RequestVars::default(),
+        )
+        .unwrap();
+
+        assert!(prepared.headers.get("x-secret-one").is_none());
+        assert!(prepared.headers.get("x-tail-secret").is_none());
+        assert!(prepared.headers.get("x-keep").is_none());
+        assert_eq!(prepared.headers.get("host").unwrap(), "example.test");
+        assert_eq!(prepared.headers.get("content-length").unwrap(), "4");
+        assert_eq!(
+            prepared.headers.get("transfer-encoding").unwrap(),
+            "chunked"
+        );
     }
 }

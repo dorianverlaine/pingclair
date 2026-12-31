@@ -502,3 +502,102 @@ fn h3_send_timeout_aborts_stalled_stream_and_spares_progressing_stream() {
     assert_eq!(flowing.write_stall_deadline(), None);
     assert_eq!(app.next_write_stall_deadline(), None);
 }
+
+#[test]
+fn h3_apply_ops_supports_wildcard_deletes_and_preserves_pseudo_and_framing_headers() {
+    let mut headers = vec![
+        quiche::h3::Header::new(b":status", b"200"),
+        quiche::h3::Header::new(b"content-length", b"12"),
+        quiche::h3::Header::new(b"content-type", b"text/plain"),
+        quiche::h3::Header::new(b"x-secret-one", b"a"),
+        quiche::h3::Header::new(b"x-tail-secret", b"b"),
+        quiche::h3::Header::new(b"x-mid-secret-v", b"c"),
+        quiche::h3::Header::new(b"x-keep", b"d"),
+    ];
+    let mut policy = ResponseHeaderPolicy::default();
+    for pattern in ["X-Secret-*", "*-Secret", "*Secret*", "X*K*p"] {
+        policy.remove(pattern);
+    }
+    apply_h3_ops(&mut headers, &policy);
+    let names = |list: &[quiche::h3::Header]| -> Vec<String> {
+        list.iter()
+            .map(|h| String::from_utf8_lossy(h.name()).into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&headers),
+        vec![":status", "content-length", "content-type", "x-keep"]
+    );
+
+    let mut all_policy = ResponseHeaderPolicy::default();
+    all_policy.remove("*");
+    assert!(all_policy.suppresses_server());
+    assert!(all_policy.suppresses_via());
+    apply_h3_ops(&mut headers, &all_policy);
+    assert_eq!(names(&headers), vec![":status", "content-length"]);
+}
+
+#[test]
+fn h3_send_timeout_abort_logs_at_warn_level() {
+    struct WarnRecorder(Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for WarnRecorder {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let start = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(5);
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+    let mut stalled = StreamState {
+        headers_sent: true,
+        pending_body: VecDeque::from([Bytes::from_static(b"blocked")]),
+        pending_body_bytes: 7,
+        cancel_tx: Some(cancel_tx),
+        send_timeout: Some(timeout),
+        ..Default::default()
+    };
+    stalled.record_write_attempt(false, start);
+    let (resp_tx, resp_rx) = mpsc::channel(RESP_CHANNEL_CAPACITY);
+    let mut app = H3App {
+        proxy: Arc::new(PingclairProxy::new()),
+        connector: Arc::new(pingora_core::connectors::http::Connector::new(None)),
+        h3_config: Arc::new(quiche::h3::Config::new().unwrap()),
+        h3: None,
+        remote_addr: "127.0.0.1:443".parse().unwrap(),
+        local_addr: "127.0.0.1:443".parse().unwrap(),
+        streams: HashMap::from([(0, stalled)]),
+        resp_tx,
+        resp_rx,
+        deferred: DeferredEvents::new(),
+        response_write_pending: false,
+        body_notify: Arc::new(Notify::new()),
+        tls_identity: None,
+        _slot: ConnectionSlot(Arc::new(AtomicUsize::new(1))),
+        goaway_from: None,
+        last_request_stream: None,
+        lingering: Vec::new(),
+        open: None,
+        close_woken: false,
+        pending_headers: crate::h3_header_deadline::PendingHeaders::new(Duration::from_secs(20)),
+    };
+
+    let levels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = WarnRecorder(Arc::clone(&levels));
+    tracing::subscriber::with_default(subscriber, || {
+        assert_eq!(app.abort_stalled_streams_at(start + timeout), 1);
+        assert_eq!(app.abort_stalled_streams_at(start + timeout), 0);
+    });
+    assert_eq!(*levels.lock().unwrap(), vec![tracing::Level::WARN]);
+}
