@@ -245,7 +245,8 @@ pub(crate) fn run_server_with_adapter(
                     address.clone(),
                     Arc::new(
                         PublishedListenerPolicy::new(Arc::clone(&policy.client_auth))
-                            .with_default_sni(policy.default_sni.as_deref()),
+                            .with_default_sni(policy.default_sni.as_deref())
+                            .with_listener_ip_cert(policy.listener_ip_cert.as_deref()),
                     ),
                 )
             })

@@ -96,7 +96,14 @@ pub(super) async fn migrate_flat_certificates(
     candidates.sort();
 
     for flat_path in candidates {
-        migrate_one(&flat_path, certificates_path, issuer_url, loaded).await;
+        migrate_one(
+            store_root,
+            &flat_path,
+            certificates_path,
+            issuer_url,
+            loaded,
+        )
+        .await;
     }
 
     Ok(())
@@ -104,6 +111,7 @@ pub(super) async fn migrate_flat_certificates(
 
 /// 📦 Migrates one legacy flat JSON candidate if it is a valid certificate bundle.
 async fn migrate_one(
+    store_root: &Path,
     flat_path: &Path,
     certificates_path: &Path,
     issuer_url: &str,
@@ -269,7 +277,9 @@ async fn migrate_one(
             return;
         }
 
-        if let Err(error) = write_site_directory(certificates_path, &stem, &migrated_cert).await {
+        if let Err(error) =
+            write_site_directory(store_root, certificates_path, &stem, &migrated_cert).await
+        {
             tracing::warn!(
                 "⚠️ Failed to migrate newer legacy certificate {:?} for {}: {}; serving it from memory",
                 flat_path,
@@ -290,7 +300,9 @@ async fn migrate_one(
         return;
     }
 
-    if let Err(error) = write_site_directory(certificates_path, &stem, &migrated_cert).await {
+    if let Err(error) =
+        write_site_directory(store_root, certificates_path, &stem, &migrated_cert).await
+    {
         tracing::warn!(
             "⚠️ Failed to migrate legacy certificate {:?} for {}: {}; keeping flat file and serving it from memory",
             flat_path,

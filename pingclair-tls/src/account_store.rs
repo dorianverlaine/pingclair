@@ -196,5 +196,16 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        let issuer_dir = path.parent().unwrap();
+        let acme_dir = issuer_dir.parent().unwrap();
+        assert_eq!(
+            std::fs::metadata(issuer_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(acme_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

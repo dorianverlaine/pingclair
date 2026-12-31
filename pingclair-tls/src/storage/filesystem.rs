@@ -45,9 +45,14 @@ impl FilesystemStorage {
             .join(format!("{}.lock", sha256_hex(name.as_bytes()))))
     }
 
-    fn try_create_lock(path: &Path, owner: &str, ttl: Duration) -> Result<bool, StorageError> {
+    fn try_create_lock(
+        root: &Path,
+        path: &Path,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<bool, StorageError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::secure_file::ensure_private_dir_under(root, parent)?;
         }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -75,8 +80,8 @@ impl FilesystemStorage {
         }
     }
 
-    fn reap_if_expired(path: &Path) -> Result<(), StorageError> {
-        let Some(_guard) = try_acquire_lock_guard(path) else {
+    fn reap_if_expired(root: &Path, path: &Path) -> Result<(), StorageError> {
+        let Some(_guard) = try_acquire_lock_guard(root, path)? else {
             return Ok(());
         };
         let meta = match std::fs::symlink_metadata(path) {
@@ -128,7 +133,7 @@ impl LockReleaser for FilesystemStorage {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let path = this.lock_path(&name)?;
-                let _guard = acquire_lock_guard_blocking(&path);
+                let _guard = acquire_lock_guard_blocking(&this.root, &path)?;
                 let meta = match std::fs::symlink_metadata(&path) {
                     Ok(m) => m,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -173,7 +178,7 @@ impl LockReleaser for FilesystemStorage {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let path = this.lock_path(&name)?;
-                let _guard = acquire_lock_guard_blocking(&path);
+                let _guard = acquire_lock_guard_blocking(&this.root, &path)?;
                 let meta = match std::fs::symlink_metadata(&path) {
                     Ok(m) => m,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -276,6 +281,9 @@ impl StorageBackend for FilesystemStorage {
             }
             tokio::task::spawn_blocking(move || {
                 let path = this.key_path(&key)?;
+                if let Some(parent) = path.parent() {
+                    crate::secure_file::ensure_private_dir_under(&this.root, parent)?;
+                }
                 crate::secure_file::write_private_file(&path, &value)?;
                 Ok(())
             })
@@ -386,13 +394,14 @@ impl StorageBackend for FilesystemStorage {
             let mut attempt = 0u32;
             loop {
                 let p = path.clone();
+                let root = this.root.clone();
                 let tok = token.clone();
                 let acquired = tokio::task::spawn_blocking(move || {
-                    if Self::try_create_lock(&p, &tok, ttl)? {
+                    if Self::try_create_lock(&root, &p, &tok, ttl)? {
                         return Ok::<bool, StorageError>(true);
                     }
-                    Self::reap_if_expired(&p)?;
-                    Self::try_create_lock(&p, &tok, ttl)
+                    Self::reap_if_expired(&root, &p)?;
+                    Self::try_create_lock(&root, &p, &tok, ttl)
                 })
                 .await
                 .map_err(|err| StorageError::Backend {
@@ -429,40 +438,54 @@ fn guard_dir_for(lock_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn try_acquire_lock_guard(lock_path: &Path) -> Option<LockDirGuard> {
+fn try_acquire_lock_guard(
+    root: &Path,
+    lock_path: &Path,
+) -> Result<Option<LockDirGuard>, StorageError> {
     if let Some(parent) = lock_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        crate::secure_file::ensure_private_dir_under(root, parent)?;
     }
     let dir = guard_dir_for(lock_path);
-    match std::fs::create_dir(&dir) {
-        Ok(()) => Some(LockDirGuard { dir }),
-        Err(_) => {
-            // Reap orphaned guard directories older than 10s.
-            if let Ok(meta) = std::fs::symlink_metadata(&dir)
-                && meta
+    match crate::secure_file::create_private_dir(&dir) {
+        Ok(()) => Ok(Some(LockDirGuard { dir })),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Reap orphaned guard directories older than 10s; refuse symlinks.
+            if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Backend {
+                        backend: "file_system",
+                        message: "refusing to follow symlink lock guard directory".into(),
+                    });
+                }
+                if meta
                     .modified()
                     .ok()
                     .and_then(|m| m.elapsed().ok())
                     .is_some_and(|age| age > Duration::from_secs(10))
-            {
-                let _ = std::fs::remove_dir(&dir);
-                if std::fs::create_dir(&dir).is_ok() {
-                    return Some(LockDirGuard { dir });
+                {
+                    let _ = std::fs::remove_dir(&dir);
+                    if crate::secure_file::create_private_dir(&dir).is_ok() {
+                        return Ok(Some(LockDirGuard { dir }));
+                    }
                 }
             }
-            None
+            Ok(None)
         }
+        Err(err) => Err(err.into()),
     }
 }
 
-fn acquire_lock_guard_blocking(lock_path: &Path) -> Option<LockDirGuard> {
+fn acquire_lock_guard_blocking(
+    root: &Path,
+    lock_path: &Path,
+) -> Result<Option<LockDirGuard>, StorageError> {
     for _ in 0..50 {
-        if let Some(guard) = try_acquire_lock_guard(lock_path) {
-            return Some(guard);
+        if let Some(guard) = try_acquire_lock_guard(root, lock_path)? {
+            return Ok(Some(guard));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    None
+    Ok(None)
 }
 
 fn collect_keys(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), StorageError> {
@@ -499,4 +522,69 @@ fn collect_keys(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), St
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[tokio::test]
+    async fn put_and_lock_create_owner_only_directories_within_root() {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(outer.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store_root = outer.path().join("storage");
+        let storage = FilesystemStorage::new(&store_root);
+
+        storage
+            .put(
+                "certificates/local/example.test/example.test.key",
+                b"k".to_vec(),
+            )
+            .await
+            .unwrap();
+        let lock = storage
+            .lock("cert/example.test", Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        assert_eq!(mode(outer.path()), 0o755);
+        assert_eq!(mode(&store_root), 0o700);
+        assert_eq!(mode(&store_root.join("certificates")), 0o700);
+        assert_eq!(mode(&store_root.join("certificates/local")), 0o700);
+        assert_eq!(
+            mode(&store_root.join("certificates/local/example.test")),
+            0o700
+        );
+        assert_eq!(mode(&store_root.join("locks")), 0o700);
+
+        lock.unlock().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_fails_closed_when_locks_dir_is_a_symlink() {
+        let outer = tempfile::tempdir().unwrap();
+        let victim = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(victim.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store_root = outer.path().join("storage");
+        std::fs::create_dir(&store_root).unwrap();
+        std::os::unix::fs::symlink(victim.path(), store_root.join("locks")).unwrap();
+
+        let storage = FilesystemStorage::new(&store_root);
+        let err = storage
+            .lock("cert/example.test", Duration::from_secs(30))
+            .await
+            .expect_err("symlinked locks directory must fail closed");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(mode(victim.path()), 0o755);
+        assert!(std::fs::read_dir(victim.path()).unwrap().next().is_none());
+    }
 }

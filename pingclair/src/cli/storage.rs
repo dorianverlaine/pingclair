@@ -134,6 +134,8 @@ pub(crate) fn export_store<W: Write>(dir: &Path, writer: W) -> anyhow::Result<W>
 /// 🧪 Nothing reaches the store until that decision is made. See
 /// [`STAGING_DIRECTORY`] for why the unpack can no longer happen in place.
 pub(crate) fn import_store<R: Read>(dir: &Path, reader: R) -> anyhow::Result<()> {
+    pingclair_tls::secure_file::ensure_private_dir(dir)
+        .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
     let staging = Staging::new(dir)?;
     let mut archive = tar::Archive::new(reader);
     let entries = archive
@@ -175,12 +177,16 @@ pub(crate) fn import_store<R: Read>(dir: &Path, reader: R) -> anyhow::Result<()>
 
         let target = staging.path().join(&relative);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
+            pingclair_tls::secure_file::ensure_private_dir_under(staging.path(), parent)
                 .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
         }
         entry
             .unpack(&target)
             .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
+        if kind == tar::EntryType::Directory {
+            pingclair_tls::secure_file::ensure_private_dir_under(staging.path(), &target)
+                .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
+        }
         written.push(relative);
     }
 
@@ -211,11 +217,22 @@ impl Staging {
     /// 🏗️ Empties any staging left by an interrupted run, then creates it.
     fn new(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join(STAGING_DIRECTORY);
-        if path.exists() {
-            std::fs::remove_dir_all(&path)
-                .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "❌ Import refused: staging directory `{}` must not be a symlink",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
+            } else {
+                std::fs::remove_file(&path)
+                    .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
+            }
         }
-        std::fs::create_dir_all(&path)
+        pingclair_tls::secure_file::ensure_private_dir_under(dir, &path)
             .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
         Ok(Self(path))
     }
@@ -266,13 +283,13 @@ fn commit_staged_store(staging: &Path, dir: &Path) -> anyhow::Result<()> {
             // 🛡️ `DirEntry::file_type` reports what the directory entry is
             // rather than what it points at, so a link is never descended into.
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-                std::fs::create_dir_all(&target)
+                pingclair_tls::secure_file::ensure_private_dir_under(dir, &target)
                     .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
                 stack.push(path);
                 continue;
             }
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
+                pingclair_tls::secure_file::ensure_private_dir_under(dir, parent)
                     .map_err(|error| anyhow::anyhow!("❌ Import failed: {error}"))?;
             }
             std::fs::rename(&path, &target)
@@ -394,6 +411,34 @@ mod tests {
                 .unwrap(),
             "ROOTKEY"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for rel in [
+                "",
+                "pki",
+                "pki/authorities",
+                "pki/authorities/local",
+                "certificates",
+                "certificates/local",
+                "certificates/local/example.com",
+            ] {
+                let path = if rel.is_empty() {
+                    destination.path().to_path_buf()
+                } else {
+                    destination.path().join(rel)
+                };
+                assert_eq!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700,
+                    "{rel}"
+                );
+            }
+        }
     }
 
     /// 📦 An archive written by the older export still restores to the right

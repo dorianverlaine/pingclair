@@ -524,6 +524,7 @@ fn build_ssl_context_builder(
 
     let table = certs;
     let default_sni: Option<Arc<str>> = listener_policy.default_sni().map(Arc::from);
+    let listener_ip_cert: Option<Arc<str>> = listener_policy.listener_ip_cert().map(Arc::from);
     builder.set_select_certificate_callback(move |mut hello| {
         // 🪪 Installed before the certificate is chosen, which is well before
         // the `CertificateRequest` is written — the same window the TCP
@@ -543,10 +544,13 @@ fn build_ssl_context_builder(
         // Both lookups canonicalize the spelling themselves.
         let (client_auth, entry) = {
             let sni = hello.servername(NameType::HOST_NAME).unwrap_or("");
-            // 🏷️ Only an absent SNI uses the listener's default. Authentication
+            // 🏷️ Only an absent SNI uses the listener's default or its own
+            // configured IP-literal certificate (RFC 6066 §3). Authentication
             // still uses the actual offered name, exactly as TCP does.
             let certificate_name = if sni.is_empty() {
-                listener_policy.default_sni()
+                listener_policy
+                    .default_sni()
+                    .or_else(|| listener_policy.listener_ip_cert())
             } else {
                 Some(sni)
             };
@@ -595,7 +599,7 @@ fn build_ssl_context_builder(
     // exactly "this name is served here". The default is copied out once per
     // context rather than read per handshake; a reload that changes it is
     // refused as `restart_required`, so the copy cannot go stale.
-    install_name_alert(&mut builder, default_sni, |ssl, _name| {
+    install_name_alert(&mut builder, default_sni, listener_ip_cert, |ssl, _name| {
         ssl.certificate().is_some()
     });
 

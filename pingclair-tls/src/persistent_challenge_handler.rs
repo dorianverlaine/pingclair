@@ -74,9 +74,17 @@ impl PersistentChallengeHandler {
             }
         }
 
-        // 2. Ensure directory structure
-        if let Some(parent) = storage_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        // 2. Ensure directory structure (new dirs are owner-only on Unix;
+        // existing parent directories keep their mode).
+        if let Some(parent) = storage_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let parent = parent.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::secure_file::create_private_dir_all(&parent)
+            })
+            .await??;
         }
 
         let handler = Self {

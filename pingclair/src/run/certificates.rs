@@ -435,14 +435,12 @@ pub(super) fn prepare(
     // until a client refuses one of them.
     if remote_storage.is_none() {
         tracing::info!("🗄️ TLS store: {tls_store_path_str}");
-        if !tls_store_path.exists() {
-            std::fs::create_dir_all(tls_store_path).map_err(|error| {
-                anyhow::anyhow!(
-                    "🔐 TLS store {tls_store_path_str} cannot be created: {error} \
-                     (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
-                )
-            })?;
-        }
+        pingclair_tls::secure_file::ensure_private_dir(tls_store_path).map_err(|error| {
+            anyhow::anyhow!(
+                "🔐 TLS store {tls_store_path_str} cannot be created or secured: {error} \
+                 (set PINGCLAIR_TLS_STORE to a writable, persistent directory)"
+            )
+        })?;
         // 💾 Probe writeability before any ACME or internal-CA work: a store that
         // cannot persist certificates must fail startup with a clear message, not
         // a confusing mid-flight error later.

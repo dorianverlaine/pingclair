@@ -243,11 +243,13 @@ pub(super) fn register(
                 // answer 421 to every request.
                 let listener_policy = proxy_logic.listener_policy();
                 let requires_client_auth = listener_policy.client_auth_reload_capable();
+                let prepared_policy = prepared_listener_policies.get(addr);
                 let acceptor = DynamicCertResolver::new(Arc::clone(tls_manager))
                     .with_default_sni(
-                        prepared_listener_policies
-                            .get(addr)
-                            .and_then(|policy| policy.default_sni.as_deref()),
+                        prepared_policy.and_then(|policy| policy.default_sni.as_deref()),
+                    )
+                    .with_listener_ip_cert(
+                        prepared_policy.and_then(|policy| policy.listener_ip_cert.as_deref()),
                     )
                     .with_listener_policy(listener_policy);
                 let install_name_alert = acceptor.name_alert_installer();

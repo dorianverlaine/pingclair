@@ -80,6 +80,9 @@ pub(crate) struct DynamicCertResolver {
     /// allocating — the branch that reaches it is already the slow one for the
     /// client, and there is no reason to make it slower for the server.
     default_sni: Option<Arc<str>>,
+    /// 🔌 Matching IP-literal certificate name on this listener, used only
+    /// when a client omits SNI (RFC 6066 §3 forbids IP literals in SNI).
+    listener_ip_cert: Option<Arc<str>>,
     /// 🔐 The versioned handshake policy shared with routing and HTTP/3.
     ///
     /// `None` only for standalone resolver tests. Production listeners all
@@ -104,6 +107,7 @@ impl DynamicCertResolver {
             tls_manager,
             ssl_cache: Arc::new(RwLock::new(HashMap::new())),
             default_sni: None,
+            listener_ip_cert: None,
             listener_policy: None,
         }
     }
@@ -116,6 +120,13 @@ impl DynamicCertResolver {
     /// older tooling and anything dialling a bare IP still omit it.
     pub(crate) fn with_default_sni(mut self, default_sni: Option<&str>) -> Self {
         self.default_sni = default_sni.filter(|name| !name.is_empty()).map(Arc::from);
+        self
+    }
+
+    /// 🔌 Names this listener's own IP-literal certificate for SNI-less clients
+    /// when `default_sni` is unset (RFC 6066 §3).
+    pub(crate) fn with_listener_ip_cert(mut self, ip_cert: Option<&str>) -> Self {
+        self.listener_ip_cert = ip_cert.filter(|name| !name.is_empty()).map(Arc::from);
         self
     }
 
@@ -145,8 +156,9 @@ impl DynamicCertResolver {
     pub(crate) fn name_alert_installer(&self) -> impl FnOnce(&mut SslContextBuilder) + use<> {
         let tls_manager = Arc::clone(&self.tls_manager);
         let default_sni = self.default_sni.clone();
+        let listener_ip_cert = self.listener_ip_cert.clone();
         move |builder| {
-            install_name_alert(builder, default_sni, move |_ssl, name| {
+            install_name_alert(builder, default_sni, listener_ip_cert, move |_ssl, name| {
                 tls_manager.serves_name(name)
             });
         }
@@ -253,17 +265,24 @@ impl TlsAccept for DynamicCertResolver {
             0
         };
 
-        let sni: &str = match (&offered, self.default_sni.as_deref()) {
-            (Some(sni), _) => sni,
+        let sni: &str = match (
+            &offered,
+            self.default_sni.as_deref(),
+            self.listener_ip_cert.as_deref(),
+        ) {
+            (Some(sni), _, _) => sni,
             // 🔐 A client that sent no SNI used to get no certificate at all,
             // so the handshake failed with nothing to explain it. With a
             // configured name there is something to select by.
-            (None, Some(default)) => default,
+            (None, Some(default), _) => default,
+            // 🔌 RFC 6066 §3 forbids literal IP addresses in SNI `HostName`;
+            // serve this listener's own configured IP certificate when present.
+            (None, None, Some(ip_cert)) => ip_cert,
             // 🚫 Unreachable in a listener built by `run.rs`: the servername
             // callback from `name_alert_installer` has already refused this
             // handshake with `missing_extension`. Kept as a quiet return for
             // resolvers built without that callback, such as unit tests.
-            (None, None) => return,
+            (None, None, None) => return,
         };
 
         tracing::debug!("🔐 Resolving cert for SNI: {}", sni);

@@ -97,3 +97,145 @@ async fn test_unservable_names_are_refused_with_the_matching_alert() {
     );
     server.stop();
 }
+
+/// 🔌 RFC 6066 §3: an IP-literal site serves SNI-less clients on its own bound
+/// IP listener, while a sibling hostname-only listener on the same IP address
+/// still refuses SNI-less handshakes with `missing_extension`.
+#[tokio::test]
+async fn test_ip_literal_site_serves_without_sni_without_weakening_hostname_listener() {
+    let host_only_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind spare port");
+        listener.local_addr().expect("spare local addr").port()
+    };
+    let host_only_addr = SocketAddr::from(([127, 0, 0, 1], host_only_port));
+    let config = format!(
+        r#"
+        {{
+            admin off
+            http_port __PINGCLAIR_TEST_HTTP_PORT__
+        }}
+
+        https://127.0.0.1:__PINGCLAIR_TEST_PORT__ {{
+            tls internal
+
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "ip-ok"
+        }}
+
+        https://host-only.sandbox.test:{host_only_port} {{
+            bind 127.0.0.1
+            tls internal
+
+            respond "host-only"
+        }}
+    "#
+    );
+    let mut server = TestServer::new_pingclairfile(&config);
+    assert!(
+        server.wait_until_tls_ready("127.0.0.1").await,
+        "server failed to start"
+    );
+    let ip_addr = server.address(0);
+
+    let alerts = tokio::task::spawn_blocking(move || {
+        [
+            received_alert(ip_addr, None),
+            received_alert(ip_addr, Some("stranger.sandbox.test")),
+            received_alert(host_only_addr, Some("host-only.sandbox.test")),
+            received_alert(host_only_addr, None),
+        ]
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        alerts,
+        [None, Some(UNRECOGNIZED_NAME), None, Some(MISSING_EXTENSION),],
+        "ip without SNI, ip with unknown SNI, host-only with matching SNI, host-only without SNI"
+    );
+
+    // 📜 Verify the IP-literal listener serves HTTP over TLS without SNI and
+    // presents a certificate whose SAN contains the bound IP literal.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://{ip_addr}/probe"))
+        .send()
+        .await
+        .expect("HTTPS GET by IP literal must succeed without SNI");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "ip-ok");
+
+    let has_ip_san = tokio::task::spawn_blocking(move || {
+        use pingora_core::tls::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        let mut builder = SslConnector::builder(SslMethod::tls()).expect("tls connector builder");
+        builder.set_verify(SslVerifyMode::NONE);
+        let connector = builder.build();
+        let stream = std::net::TcpStream::connect(ip_addr).expect("connect to IP listener");
+        let mut configuration = connector.configure().expect("connect configuration");
+        configuration.set_verify_hostname(false);
+        configuration.set_use_server_name_indication(false);
+        let tls = configuration
+            .connect("unused.invalid", stream)
+            .expect("SNI-less IP handshake succeeds");
+        let leaf = tls.ssl().peer_certificate().expect("peer leaf cert");
+        leaf.subject_alt_names().is_some_and(|sans| {
+            sans.iter()
+                .any(|name| name.ipaddress() == Some(&[127, 0, 0, 1][..]))
+        })
+    })
+    .await
+    .unwrap();
+    assert!(has_ip_san, "presented leaf must carry IP SAN 127.0.0.1");
+    server.stop();
+}
+
+/// 🧱 A wildcard listener (`[::]:port`) stays fail-closed for SNI-less clients
+/// even when an IP-literal site is folded onto the same port, because the
+/// per-connection destination IP is not exposed to the handshake callbacks.
+#[tokio::test]
+async fn test_wildcard_listener_refuses_sni_less_even_with_ip_site() {
+    let config = r#"
+        {
+            admin off
+            http_port __PINGCLAIR_TEST_HTTP_PORT__
+        }
+
+        https://127.0.0.1:__PINGCLAIR_TEST_PORT__ {
+            tls internal
+
+            respond "ip-folded"
+        }
+
+        https://domain.sandbox.test:__PINGCLAIR_TEST_PORT__ {
+            tls internal
+
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "domain"
+        }
+    "#;
+    let mut server = TestServer::new_pingclairfile(config);
+    assert!(
+        server.wait_until_tls_ready("domain.sandbox.test").await,
+        "server failed to start"
+    );
+    let address = server.address(0);
+    let alerts = tokio::task::spawn_blocking(move || {
+        [
+            received_alert(address, Some("domain.sandbox.test")),
+            received_alert(address, None),
+        ]
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        alerts,
+        [None, Some(MISSING_EXTENSION)],
+        "wildcard listener serves named host and refuses SNI-less"
+    );
+    server.stop();
+}
