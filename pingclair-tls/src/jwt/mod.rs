@@ -557,16 +557,19 @@ impl JwtVerifier {
 
         let kid = match header.get("kid") {
             None => None,
-            Some(Value::String(kid)) if !kid.is_empty() => Some(kid.as_str()),
+            Some(Value::String(kid)) if !kid.trim().is_empty() => Some(kid.as_str()),
             Some(_) => return Err(JwtVerifyError::MalformedToken("invalid header `kid`")),
         };
 
         self.key_lookups.fetch_add(1, Ordering::Relaxed);
-        let key_set = match &self.keys {
-            JwtKeySource::Static(static_keys) => Arc::clone(static_keys),
-            JwtKeySource::Jwks(feed) => feed.active_keys_at(now_instant)?,
+        let (key_set, allow_single_unnamed_kid_hint) = match &self.keys {
+            JwtKeySource::Static(static_keys) => (
+                Arc::clone(static_keys),
+                static_keys.allows_single_unnamed_kid_hint(),
+            ),
+            JwtKeySource::Jwks(feed) => (feed.active_keys_at(now_instant)?, false),
         };
-        let candidates = key_set.candidates_for(alg, kid)?;
+        let candidates = key_set.candidates_for(alg, kid, allow_single_unnamed_kid_hint)?;
 
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(sig_b64)

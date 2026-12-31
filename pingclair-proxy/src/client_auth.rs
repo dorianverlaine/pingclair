@@ -717,7 +717,13 @@ fn add_trust_pool(
             }
         }
         TrustPool::File { pem_files } => {
+            if pem_files.is_empty() {
+                return Err("trust_pool file requires at least one PEM file path".to_string());
+            }
             for path in pem_files {
+                if path.trim().is_empty() {
+                    return Err("trust_pool file path must not be empty".to_string());
+                }
                 for certificate in read_pem_bundle(path)? {
                     builder
                         .add_cert(certificate)
@@ -934,6 +940,28 @@ mod tests {
             ..Default::default()
         });
         assert!(result.is_err(), "an empty bundle must not compile");
+
+        for bad_pool in [
+            TrustPool::File {
+                pem_files: Vec::new(),
+            },
+            TrustPool::File {
+                pem_files: vec![" ".to_string()],
+            },
+            TrustPool::Combined {
+                sources: vec![TrustPool::File {
+                    pem_files: Vec::new(),
+                }],
+            },
+        ] {
+            let err = CompiledClientAuth::compile(&ClientAuthConfig {
+                mode: Some(ClientAuthMode::RequireAndVerify),
+                trust_pool: Some(bad_pool),
+                ..Default::default()
+            })
+            .expect_err("empty or blank trust_pool file must fail closed at runtime compile");
+            assert!(err.contains("trust_pool file"), "{err}");
+        }
     }
 
     /// 🧩 `combined` is recursive, so the loader that walks it needs its own

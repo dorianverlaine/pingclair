@@ -153,7 +153,15 @@ fn parse_client_auth(d: &Directive) -> Result<ClientAuthConfig, AdapterError> {
             "trusted_leaf_cert_file" => auth
                 .trusted_leaf_cert_files
                 .push(expect_single(sub, "client_auth trusted_leaf_cert_file")?),
-            "trust_pool" => auth.trust_pool = Some(parse_trust_pool(sub, 0)?),
+            "trust_pool" => {
+                if auth.trust_pool.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "tls client_auth trust_pool".into(),
+                        "duplicate `trust_pool` directive; combine multiple sources with `trust_pool combined { source ... }`".into(),
+                    ));
+                }
+                auth.trust_pool = Some(parse_trust_pool(sub, 0)?);
+            }
             // 🍃 `verifier <module>` selects an extra check run against the
             // client's certificate, on top of chain verification. `leaf` is
             // the one the format ships and the one implemented here: the
@@ -203,6 +211,7 @@ fn parse_trust_pool(d: &Directive, depth: usize) -> Result<TrustPool, AdapterErr
         .args
         .first()
         .ok_or_else(|| AdapterError::ArgumentCount("tls client_auth trust_pool".into(), 1, 0))?;
+    let extra_args = &d.args[1..];
     let directives = d
         .block
         .as_ref()
@@ -211,6 +220,13 @@ fn parse_trust_pool(d: &Directive, depth: usize) -> Result<TrustPool, AdapterErr
 
     match provider.as_str() {
         "inline" => {
+            if !extra_args.is_empty() {
+                return Err(AdapterError::ArgumentCount(
+                    "tls client_auth trust_pool inline".into(),
+                    1,
+                    d.args.len(),
+                ));
+            }
             let mut trust_der = Vec::new();
             for sub in directives {
                 match sub.name.as_str() {
@@ -225,10 +241,31 @@ fn parse_trust_pool(d: &Directive, depth: usize) -> Result<TrustPool, AdapterErr
             Ok(TrustPool::Inline { trust_der })
         }
         "file" => {
-            let mut pem_files = Vec::new();
+            // 🚫 Refuse mixed positional paths and a block so precedence and duplicates cannot become ambiguous.
+            if !extra_args.is_empty() && d.block.is_some() {
+                return Err(AdapterError::InvalidArgument(
+                    "tls client_auth trust_pool file".into(),
+                    "cannot combine positional file paths with a `{ ... }` block".into(),
+                ));
+            }
+            let mut pem_files: Vec<String> = extra_args.to_vec();
             for sub in directives {
                 match sub.name.as_str() {
-                    "pem_file" => pem_files.extend(sub.args.iter().cloned()),
+                    "pem_file" => {
+                        if sub.block.is_some() {
+                            return Err(AdapterError::BlockNotAllowed(
+                                "trust_pool file pem_file".into(),
+                            ));
+                        }
+                        if sub.args.is_empty() {
+                            return Err(AdapterError::ArgumentCount(
+                                "trust_pool file pem_file".into(),
+                                1,
+                                0,
+                            ));
+                        }
+                        pem_files.extend(sub.args.iter().cloned());
+                    }
                     other => {
                         return Err(AdapterError::UnknownDirective(format!(
                             "trust_pool file: {other}"
@@ -236,13 +273,46 @@ fn parse_trust_pool(d: &Directive, depth: usize) -> Result<TrustPool, AdapterErr
                     }
                 }
             }
+            if pem_files.is_empty() {
+                return Err(AdapterError::InvalidArgument(
+                    "tls client_auth trust_pool file".into(),
+                    "requires at least one PEM file path".into(),
+                ));
+            }
+            if pem_files.iter().any(|path| path.trim().is_empty()) {
+                return Err(AdapterError::InvalidArgument(
+                    "tls client_auth trust_pool file".into(),
+                    "PEM file path must not be empty".into(),
+                ));
+            }
             Ok(TrustPool::File { pem_files })
         }
-        "system" => Ok(TrustPool::System),
+        "system" => {
+            if !extra_args.is_empty() {
+                return Err(AdapterError::ArgumentCount(
+                    "tls client_auth trust_pool system".into(),
+                    1,
+                    d.args.len(),
+                ));
+            }
+            if d.block.is_some() {
+                return Err(AdapterError::BlockNotAllowed(
+                    "tls client_auth trust_pool system".into(),
+                ));
+            }
+            Ok(TrustPool::System)
+        }
         // 🏛️ Parsed so a configuration written for upstream translates. The
         // refusal lives at startup, in `CompiledClientAuth::compile`, because
         // this build never becomes a CA and so has no such root to trust.
         "pki_root" | "pki_intermediate" => {
+            if !extra_args.is_empty() {
+                return Err(AdapterError::InvalidArgument(
+                    format!("tls client_auth trust_pool {provider}"),
+                    "unexpected positional arguments; configure `authority <name>` inside a block"
+                        .into(),
+                ));
+            }
             let mut authority = String::new();
             for sub in directives {
                 match sub.name.as_str() {
@@ -265,6 +335,13 @@ fn parse_trust_pool(d: &Directive, depth: usize) -> Result<TrustPool, AdapterErr
             })
         }
         "combined" => {
+            if !extra_args.is_empty() {
+                return Err(AdapterError::ArgumentCount(
+                    "tls client_auth trust_pool combined".into(),
+                    1,
+                    d.args.len(),
+                ));
+            }
             let mut sources = Vec::new();
             for sub in directives {
                 match sub.name.as_str() {
@@ -775,6 +852,94 @@ mod client_auth_tests {
         ))
         .expect_err("nesting past the bound must be refused");
         assert!(format!("{error}").contains("levels deep"), "{error}");
+    }
+
+    /// 📂 `trust_pool file` accepts positional paths or a `pem_file` block,
+    /// rejects mixing both, and fails closed when no file path is provided.
+    #[test]
+    fn trust_pool_file_parses_positional_and_block_forms_and_rejects_empty_or_mixed() {
+        let single = client_auth_of(
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool file /etc/ssl/ca.pem\n\t\t}\n\t}\n\trespond \"ok\"\n}",
+        );
+        assert_eq!(
+            single.trust_pool,
+            Some(TrustPool::File {
+                pem_files: vec!["/etc/ssl/ca.pem".to_string()]
+            })
+        );
+        assert_eq!(single.resolved_mode(), ClientAuthMode::RequireAndVerify);
+
+        let multi = client_auth_of(
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool file /etc/ssl/ca1.pem /etc/ssl/ca2.pem\n\t\t}\n\t}\n\trespond \"ok\"\n}",
+        );
+        assert_eq!(
+            multi.trust_pool,
+            Some(TrustPool::File {
+                pem_files: vec![
+                    "/etc/ssl/ca1.pem".to_string(),
+                    "/etc/ssl/ca2.pem".to_string()
+                ]
+            })
+        );
+
+        let block = client_auth_of(
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool file {\n\t\t\t\tpem_file /etc/ssl/ca1.pem /etc/ssl/ca2.pem\n\t\t\t\tpem_file /etc/ssl/ca3.pem\n\t\t\t}\n\t\t}\n\t}\n\trespond \"ok\"\n}",
+        );
+        assert_eq!(
+            block.trust_pool,
+            Some(TrustPool::File {
+                pem_files: vec![
+                    "/etc/ssl/ca1.pem".to_string(),
+                    "/etc/ssl/ca2.pem".to_string(),
+                    "/etc/ssl/ca3.pem".to_string(),
+                ]
+            })
+        );
+
+        for bad in [
+            "trust_pool file",
+            "trust_pool file {\n\t\t\t}",
+            "trust_pool file \"\"",
+            "trust_pool file \"   \"",
+            "trust_pool file {\n\t\t\t\tpem_file\n\t\t\t}",
+            "trust_pool file /etc/ssl/ca1.pem {\n\t\t\t\tpem_file /etc/ssl/ca2.pem\n\t\t\t}",
+            "trust_pool file /etc/ssl/ca1.pem {\n\t\t\t}",
+            "trust_pool combined {\n\t\t\t\tsource file\n\t\t\t}",
+        ] {
+            let err = compile(&format!(
+                "localhost {{\n\ttls {{\n\t\tclient_auth {{\n\t\t\t{bad}\n\t\t}}\n\t}}\n\trespond \"ok\"\n}}"
+            ))
+            .expect_err(&format!("must reject `{bad}`"));
+            assert!(
+                err.to_string().contains("trust_pool file"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+
+        // 🚫 Duplicate `trust_pool` directives must fail closed instead of silently overwriting.
+        let dup_err = compile(
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool file /etc/ssl/ca1.pem\n\t\t\ttrust_pool system\n\t\t}\n\t}\n\trespond \"ok\"\n}",
+        )
+        .expect_err("duplicate trust_pool must be refused");
+        assert!(
+            dup_err.to_string().contains("combined"),
+            "duplicate error should point to trust_pool combined: {dup_err}"
+        );
+
+        // 🚫 Other providers must not silently drop trailing positional args.
+        for bad in [
+            "trust_pool inline extra",
+            "trust_pool system extra",
+            "trust_pool system {\n\t\t\t}",
+            "trust_pool pki_root custom_ca",
+            "trust_pool pki_intermediate custom_ca",
+            "trust_pool combined extra",
+        ] {
+            compile(&format!(
+                "localhost {{\n\ttls {{\n\t\tclient_auth {{\n\t\t\t{bad}\n\t\t}}\n\t}}\n\trespond \"ok\"\n}}"
+            ))
+            .expect_err(&format!("must reject trailing args/block in `{bad}`"));
+        }
     }
 
     /// 🚫 The two ways of naming a trust source cannot both be given.
