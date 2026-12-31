@@ -12,6 +12,7 @@ use pingclair_core::config::{
     IpRanges, Layer4Dynamic, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
 };
 use pingclair_runtime::access_log::AccessLogger;
+use pingclair_runtime::trusted_proxy::{TrustedProxySnapshot, snapshot_contains};
 use prometheus::IntCounter;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -85,6 +86,7 @@ struct SessionPolicy {
 
 struct InboundProxyProtocol {
     trusted_proxies: IpRanges,
+    dynamic_trusted_proxies: Vec<TrustedProxySnapshot>,
     timeout: Duration,
 }
 
@@ -114,7 +116,7 @@ impl PreparedListener {
         blocked: &[String],
         previous: Option<&Self>,
     ) -> io::Result<Self> {
-        Self::prepare_inner(config, blocked, previous, None)
+        Self::prepare_inner(config, blocked, previous, None, Vec::new())
     }
 
     /// 🌐 Compiles dynamic sources into a draft owned by the executable's DNS coordinator.
@@ -124,7 +126,24 @@ impl PreparedListener {
         previous: Option<&Self>,
         dns: &mut DnsPreparation,
     ) -> io::Result<Self> {
-        Self::prepare_inner(config, blocked, previous, Some(dns))
+        Self::prepare_inner(config, blocked, previous, Some(dns), Vec::new())
+    }
+
+    /// ☁️ Compiles dynamic DNS sources and attaches live trusted-proxy CIDR snapshots.
+    pub fn prepare_with_dns_and_trusted_proxies(
+        config: &Layer4Server,
+        blocked: &[String],
+        previous: Option<&Self>,
+        dns: &mut DnsPreparation,
+        dynamic_trusted_proxies: Vec<TrustedProxySnapshot>,
+    ) -> io::Result<Self> {
+        Self::prepare_inner(
+            config,
+            blocked,
+            previous,
+            Some(dns),
+            dynamic_trusted_proxies,
+        )
     }
 
     fn prepare_inner(
@@ -132,6 +151,7 @@ impl PreparedListener {
         blocked: &[String],
         previous: Option<&Self>,
         mut dns: Option<&mut DnsPreparation>,
+        dynamic_trusted_proxies: Vec<TrustedProxySnapshot>,
     ) -> io::Result<Self> {
         if config.max_connections == 0 || config.max_connections > 4096 {
             return Err(io::Error::new(
@@ -161,12 +181,26 @@ impl PreparedListener {
             }
         }
         let inbound_proxy_protocol = match &config.proxy_protocol {
-            None => None,
-            Some(pp) => {
-                if pp.trusted_proxies.is_empty() {
+            None => {
+                if !dynamic_trusted_proxies.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "L4 proxy_protocol requires at least one trusted_proxies entry",
+                        "L4 dynamic trusted_proxy_sources require proxy_protocol on the listener",
+                    ));
+                }
+                None
+            }
+            Some(pp) => {
+                if pp.trusted_proxies.is_empty() && pp.trusted_proxy_sources.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "L4 proxy_protocol requires at least one trusted_proxies entry or dynamic source",
+                    ));
+                }
+                if dynamic_trusted_proxies.len() != pp.trusted_proxy_sources.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "L4 proxy_protocol dynamic trusted_proxy_sources count mismatch",
                     ));
                 }
                 if pp.timeout_ms == 0
@@ -182,6 +216,7 @@ impl PreparedListener {
                 Some(InboundProxyProtocol {
                     trusted_proxies: IpRanges::parse(pp.trusted_proxies.clone())
                         .map_err(io::Error::other)?,
+                    dynamic_trusted_proxies,
                     timeout: Duration::from_millis(pp.timeout_ms),
                 })
             }
@@ -260,9 +295,13 @@ impl PreparedListener {
 
     /// 🛡️ Reports whether the physical transport peer may send traffic to this listener.
     pub fn trusts_transport_peer(&self, peer: IpAddr) -> bool {
-        self.inbound_proxy_protocol
-            .as_ref()
-            .is_none_or(|pp| contains_peer(&pp.trusted_proxies, peer))
+        self.inbound_proxy_protocol.as_ref().is_none_or(|pp| {
+            contains_peer(&pp.trusted_proxies, peer)
+                || pp
+                    .dynamic_trusted_proxies
+                    .iter()
+                    .any(|snapshot| snapshot_contains(snapshot, peer))
+        })
     }
 
     /// 📊 Counts pre-session refusals without allocating an access-log entry.

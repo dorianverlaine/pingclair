@@ -222,10 +222,20 @@ pub(crate) fn run_server_with_adapter(
         .into_owned();
     let prepared_listener_policies = prepare_listener_policies(&config, automatic_http_available)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // ☁️ Build the deduplicated dynamic trusted-proxy feed handles before
+    // `layer4::prepare` so L4 and HTTP clone the same `ArcSwap` snapshots.
+    // The network fetch stays deferred until local startup checks succeed.
+    let trusted_proxy_manager = pingclair_proxy::TrustedProxyManager::from_config(&config)
+        .map_err(|error| anyhow::anyhow!("trusted proxy source setup failed: {error}"))?;
     let layer4 = Arc::new(crate::layer4::Runtime::default());
     layer4.publish(
-        crate::layer4::prepare(&config, &layer4, prepared_listener_policies.keys().cloned())
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+        crate::layer4::prepare(
+            &config,
+            &layer4,
+            &trusted_proxy_manager,
+            prepared_listener_policies.keys().cloned(),
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?,
     );
     let listener_security_by_address: HashMap<String, Arc<PublishedListenerPolicy>> =
         prepared_listener_policies
@@ -294,11 +304,9 @@ pub(crate) fn run_server_with_adapter(
     let blocked_client_networks =
         pingclair_proxy::proxy_protocol::parse_networks(&config.global.blocked_ips)?;
 
-    // ☁️ Initialize and fetch dynamic trusted-proxy sources (such as
-    // `trusted_proxies cloudflare`) before listeners accept traffic, then
-    // refresh them on their jittered schedules in the background.
-    let trusted_proxy_manager = pingclair_proxy::TrustedProxyManager::from_config(&config)
-        .map_err(|error| anyhow::anyhow!("trusted proxy source setup failed: {error}"))?;
+    // ☁️ Fetch initial dynamic trusted-proxy snapshots before listeners accept
+    // traffic, then start jittered background refreshes. HTTP and L4 already
+    // hold `Arc` handles to the shared `ArcSwap` snapshots.
     if !trusted_proxy_manager.is_empty() {
         bg_handle.block_on(trusted_proxy_manager.initial_refresh());
         trusted_proxy_manager.spawn_background_refreshes(&bg_handle);
@@ -422,6 +430,10 @@ pub(crate) fn run_server_with_adapter(
         Arc::new(RuntimeListeners::new(
             RuntimePublisherInputs {
                 layer4,
+                #[cfg(unix)]
+                trusted_proxy_manager: trusted_proxy_manager.clone(),
+                #[cfg(not(unix))]
+                trusted_proxy_manager,
                 #[cfg(unix)]
                 bootstrap: crate::runtime_listeners::BootstrapRuntime {
                     handle: bg_handle.clone(),

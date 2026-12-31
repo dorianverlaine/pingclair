@@ -21,6 +21,10 @@ build does.
   restart. Failed preparation publishes nothing. Static upstream names resolve
   at load/reload, without periodic DNS refresh or health checking.
 - Extract shared runtime infrastructure only when a concrete consumer needs it.
+  `pingclair-runtime::trusted_proxy::TrustedProxySnapshot` owns the shared
+  lock-free CIDR snapshot type consumed by both HTTP and Layer 4 through
+  `TrustedProxyManager` and wired into L4 via
+  `PreparedListener::prepare_with_dns_and_trusted_proxies`.
 
 ## 🔬 What the semantics rest on
 
@@ -67,10 +71,16 @@ and `proxy_half_close off`. Two buffers bound forwarding memory; the preread
 prefix may retain its configured capacity. Global HTTP listener options do not
 configure these raw TCP services. Inbound HAProxy PROXY protocol `v1`/`v2`
 headers are supported per listener through
-`:port proxy_protocol { trusted_proxies <ip|cidr|private_ranges>... }` or
-`proxy_protocol { allow <ip|cidr|private_ranges>...; timeout 5s; fallback_policy require }`
-(default timeout `5s`). Global HTTP `trusted_proxies` are never inherited by
-Layer 4 listeners. Untrusted transport peers are refused before acquiring
+`:port proxy_protocol { trusted_proxies <ip|cidr|private_ranges>... }`,
+`:port proxy_protocol { trusted_proxies cloudflare [{ interval <d>; timeout <d> }] }`,
+or `proxy_protocol { allow <ip|cidr|private_ranges>...; timeout 5s; fallback_policy require }`
+(default timeout `5s`). In JSON, `Layer4ProxyProtocol.trusted_proxy_sources`
+stores the tagged dynamic source list alongside backward-compatible
+`trusted_proxies`. Global HTTP `trusted_proxies` and dynamic sources are never
+inherited by Layer 4 listeners; identical `cloudflare` schedules across HTTP
+and L4 share one deduplicated `ArcSwap` feed via `TrustedProxyManager`, and an
+empty initial snapshot fails closed until refresh succeeds. Untrusted transport
+peers are refused before acquiring
 `max_connections` permits or spawning session tasks, and inbound PROXY headers
 are consumed before TLS ClientHello preread and excluded from `bytes_received`
 and `l4_bytes_total`. Outbound `proxy_protocol v1|v2` is supported on static

@@ -19,7 +19,11 @@ pub enum ProxyProtocolVersion {
 #[serde(deny_unknown_fields)]
 pub struct Layer4ProxyProtocol {
     /// 🛡️ Peer IPs or CIDRs authorized to supply an inbound PROXY header.
+    #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// ☁️ Dynamic trusted-proxy sources (`trusted_proxies cloudflare`) (#440).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_sources: Vec<super::TrustedProxySource>,
     /// ⏱️ Maximum time allowed to receive a complete PROXY header, in milliseconds.
     #[serde(default = "proxy_protocol_timeout")]
     pub timeout_ms: u64,

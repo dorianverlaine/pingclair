@@ -910,7 +910,7 @@ fn parse_trusted_proxies(
 
 /// ☁️ Parses the optional `{ interval <d>; timeout <d> }` block of
 /// `trusted_proxies cloudflare`, matching `WeidiDeng/caddy-cloudflare-ip`.
-fn parse_cloudflare_trusted_proxies(
+pub(super) fn parse_cloudflare_trusted_proxies(
     block: Option<&Block>,
 ) -> Result<pingclair_core::config::TrustedProxySource, AdapterError> {
     let mut interval_ms = None;

@@ -105,6 +105,7 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
         config.max_connections = 1;
         config.proxy_protocol = Some(Layer4ProxyProtocol {
             trusted_proxies: vec!["203.0.113.0/24".into()],
+            trusted_proxy_sources: vec![],
             timeout_ms: 5_000,
         });
         config.routes.push(Layer4Route {
@@ -160,6 +161,103 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             dns: runtime.2.prepare(vec![]),
         });
 
+        let mut trusted = TcpStream::connect(&address).await.unwrap();
+        trusted
+            .write_all(b"PROXY TCP4 203.0.113.10 198.51.100.1 54321 443\r\nhi")
+            .await
+            .unwrap();
+        trusted.shutdown().await.unwrap();
+        let (mut backend, _) = origin.accept().await.unwrap();
+        let mut got = Vec::new();
+        backend.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hi");
+
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_cloudflare_trust_updates_listener_admission_without_restart() {
+    use arc_swap::ArcSwap;
+    use pingclair_core::config::{Layer4ProxyProtocol, TrustedProxySource};
+
+    timeout(Duration::from_secs(10), async {
+        let runtime = Arc::new(Runtime(
+            arc_swap::ArcSwap::default(),
+            Arc::new(Semaphore::new(1)),
+            pingclair_l4::DnsRuntime::default(),
+        ));
+        let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, watch) = tokio::sync::watch::channel(false);
+
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let mut config = Layer4Server::new(address.clone());
+        config.max_connections = 1;
+        config.proxy_protocol = Some(Layer4ProxyProtocol {
+            trusted_proxies: vec![],
+            trusted_proxy_sources: vec![TrustedProxySource::Cloudflare {
+                interval_ms: 60_000,
+                timeout_ms: 5_000,
+            }],
+            timeout_ms: 5_000,
+        });
+        config.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: origin.local_addr().unwrap().to_string(),
+            proxy_protocol: None,
+        });
+        let snapshot = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let mut dns = runtime.2.prepare(vec![]);
+        let mut generation = super::super::Generation::new();
+        generation.insert(
+            address.clone(),
+            Arc::new(
+                PreparedListener::prepare_with_dns_and_trusted_proxies(
+                    &config,
+                    &[],
+                    None,
+                    &mut dns,
+                    vec![Arc::clone(&snapshot)],
+                )
+                .unwrap(),
+            ),
+        );
+        runtime.publish(super::super::PreparedGeneration {
+            listeners: generation,
+            dns,
+        });
+
+        let mut listener = Listener {
+            name: address.clone(),
+            address: address.clone(),
+            runtime: Arc::clone(&runtime),
+            quota: Arc::new(Semaphore::new(1)),
+            socket: Some(socket),
+        };
+        let task = tokio::spawn(async move {
+            listener.start_service(None, watch, 1).await;
+        });
+
+        // Empty initial Cloudflare snapshot fails closed before acquiring a permit.
+        let mut refused = TcpStream::connect(&address).await.unwrap();
+        let _ = refused
+            .write_all(b"PROXY TCP4 203.0.113.10 198.51.100.1 54321 443\r\nhi")
+            .await;
+        let mut drained = Vec::new();
+        let _ = timeout(Duration::from_secs(2), refused.read_to_end(&mut drained))
+            .await
+            .expect("peer must close promptly when Cloudflare snapshot is empty");
+        assert!(drained.is_empty());
+        assert_eq!(runtime.1.available_permits(), 1);
+
+        // Live ArcSwap update admits loopback without republishing or restarting the listener.
+        snapshot.store(Arc::new(vec!["127.0.0.1/32".parse().unwrap()]));
         let mut trusted = TcpStream::connect(&address).await.unwrap();
         trusted
             .write_all(b"PROXY TCP4 203.0.113.10 198.51.100.1 54321 443\r\nhi")

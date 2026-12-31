@@ -44,6 +44,8 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
         let mut pp_timeout_ms = Layer4ProxyProtocol::DEFAULT_TIMEOUT_MS;
         let mut allow_ranges: Option<Vec<String>> = None;
         let mut listener_trusted_proxies: Option<Vec<String>> = None;
+        let mut listener_trusted_proxy_sources: Vec<pingclair_core::config::TrustedProxySource> =
+            Vec::new();
         let mut options: HashSet<&str> = HashSet::new();
         match listener.args.as_slice() {
             [] => {}
@@ -162,6 +164,54 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 );
                 continue;
             }
+            if item.name == "trusted_proxies" {
+                if item.args.is_empty() {
+                    return Err(invalid(
+                        item,
+                        "expected at least one IP, CIDR, private_ranges or cloudflare",
+                    ));
+                }
+                if item.args[0] == "cloudflare" {
+                    if item.args.len() > 1 {
+                        return Err(invalid(
+                            item,
+                            &format!("unexpected argument `{}`", item.args[1]),
+                        ));
+                    }
+                    listener_trusted_proxy_sources.push(
+                        super::options::parse_cloudflare_trusted_proxies(item.block.as_ref())?,
+                    );
+                    continue;
+                }
+                if item.block.is_some() {
+                    return Err(invalid(
+                        item,
+                        "only `trusted_proxies cloudflare` accepts a configuration block",
+                    ));
+                }
+                let rules = if item.args[0] == "static" {
+                    if item.args.len() == 1 {
+                        return Err(invalid(
+                            item,
+                            "trusted_proxies static requires at least one IP, CIDR or private_ranges",
+                        ));
+                    }
+                    &item.args[1..]
+                } else if item.args[0] != "private_ranges"
+                    && !item.args[0]
+                        .bytes()
+                        .any(|byte| byte.is_ascii_digit() || byte == b':')
+                {
+                    return Err(AdapterError::UnsupportedFeature(
+                        format!("layer4: trusted_proxies {}", item.args[0]),
+                        "layer4 listeners support static IP/CIDR ranges, `private_ranges`, and `cloudflare` only".into(),
+                    ));
+                } else {
+                    &item.args
+                };
+                listener_trusted_proxies = Some(expand_ip_arguments(item, rules)?);
+                continue;
+            }
             if item.block.is_some() {
                 return Err(invalid(item, "option does not accept a block"));
             }
@@ -183,45 +233,18 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                         _ => return Err(invalid(item, "expected on or off")),
                     }
                 }
-                "trusted_proxies" => {
-                    if item.args.is_empty() {
-                        return Err(invalid(
-                            item,
-                            "expected at least one IP, CIDR or private_ranges",
-                        ));
-                    }
-                    let rules = if item.args[0] == "static" {
-                        if item.args.len() == 1 {
-                            return Err(invalid(
-                                item,
-                                "trusted_proxies static requires at least one IP, CIDR or private_ranges",
-                            ));
-                        }
-                        &item.args[1..]
-                    } else if item.args[0] != "private_ranges"
-                        && !item.args[0]
-                            .bytes()
-                            .any(|byte| byte.is_ascii_digit() || byte == b':')
-                    {
-                        return Err(AdapterError::UnsupportedFeature(
-                            format!("layer4: trusted_proxies {}", item.args[0]),
-                            "layer4 listeners support static IP/CIDR ranges and `private_ranges` only".into(),
-                        ));
-                    } else {
-                        &item.args
-                    };
-                    listener_trusted_proxies = Some(expand_ip_arguments(item, rules)?);
-                }
                 _ => return Err(unsupported(item)),
             }
         }
-        if listener_trusted_proxies.is_some() && !has_proxy_protocol {
+        let has_listener_trust =
+            listener_trusted_proxies.is_some() || !listener_trusted_proxy_sources.is_empty();
+        if has_listener_trust && !has_proxy_protocol {
             return Err(invalid(
                 listener,
                 "layer4 trusted_proxies requires proxy_protocol on the listener",
             ));
         }
-        if listener_trusted_proxies.is_some() && allow_ranges.is_some() {
+        if has_listener_trust && allow_ranges.is_some() {
             return Err(invalid(
                 listener,
                 "specify trusted peers with either listener trusted_proxies or proxy_protocol { allow ... }, not both",
@@ -233,6 +256,7 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 .unwrap_or_default();
             server.proxy_protocol = Some(Layer4ProxyProtocol {
                 trusted_proxies,
+                trusted_proxy_sources: listener_trusted_proxy_sources,
                 timeout_ms: pp_timeout_ms,
             });
         }

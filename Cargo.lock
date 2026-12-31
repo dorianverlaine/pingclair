@@ -2920,6 +2920,7 @@ dependencies = [
  "crossbeam-queue",
  "flate2",
  "http",
+ "ipnet",
  "pingclair-core",
  "pingora-core",
  "prometheus",

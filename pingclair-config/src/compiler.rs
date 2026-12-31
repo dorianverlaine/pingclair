@@ -2009,6 +2009,13 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             }
         }
     }
+    for server in &config.layer4 {
+        if let Some(pp) = &server.proxy_protocol {
+            for source in &pp.trusted_proxy_sources {
+                record_source(source)?;
+            }
+        }
+    }
     // 🙈 The admin API masks secrets in what it exports. Posting that export
     // back unchanged would install the placeholder itself as the admin key or
     // the DNS token — a string anyone can read in this source — so it is
@@ -5046,7 +5053,7 @@ pub(crate) fn validate_proxy_protocol_listeners(config: &PingclairConfig) -> Com
 }
 
 /// ☁️ Rejects zero or multi-year dynamic trusted-proxy refresh schedules.
-fn validate_trusted_proxy_source(
+pub(crate) fn validate_trusted_proxy_source(
     source: &pingclair_core::config::TrustedProxySource,
 ) -> CompileResult<()> {
     const MAX_DURATION_MS: u64 = 31_536_000_000;

@@ -48,9 +48,9 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         // 🛡️ Layer 4 never inherits HTTP `global.trusted_proxies` so edge CDN
         // trust cannot silently authorize raw TCP PROXY header spoofing.
         if let Some(pp) = &server.proxy_protocol {
-            if pp.trusted_proxies.is_empty() {
+            if pp.trusted_proxies.is_empty() && pp.trusted_proxy_sources.is_empty() {
                 return Err(invalid(
-                    "layer4 proxy_protocol requires at least one trusted_proxies IP or CIDR",
+                    "layer4 proxy_protocol requires at least one trusted_proxies IP, CIDR or dynamic source",
                 ));
             }
             for ip in &pp.trusted_proxies {
@@ -59,6 +59,9 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                         "layer4 proxy_protocol trusted_proxies contains invalid IP or CIDR {ip}"
                     )));
                 }
+            }
+            for source in &pp.trusted_proxy_sources {
+                crate::compiler::validate_trusted_proxy_source(source)?;
             }
             if pp.timeout_ms == 0 || pp.timeout_ms > i64::MAX as u64 {
                 return Err(invalid(
