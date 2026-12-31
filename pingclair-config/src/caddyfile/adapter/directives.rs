@@ -444,6 +444,7 @@ pub(super) fn adapt_php_fastcgi(d: Directive) -> Result<Handler, AdapterError> {
                             0,
                         ));
                     }
+                    validate_fastcgi_split_path("php_fastcgi split", &sub.args)?;
                     fastcgi.split_path = sub.args.clone();
                 }
                 "env" => match sub.args.as_slice() {
@@ -501,8 +502,6 @@ pub(super) fn adapt_php_fastcgi(d: Directive) -> Result<Handler, AdapterError> {
             }
         }
     }
-    validate_fastcgi_split_path(&fastcgi.split_path)?;
-
     let reverse_proxy_d = Directive {
         name: "reverse_proxy".to_string(),
         args: upstreams,

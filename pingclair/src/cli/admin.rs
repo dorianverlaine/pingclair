@@ -26,6 +26,101 @@ pub(crate) fn parse_header_pair(raw: &str) -> Result<(String, String), String> {
     Ok((name.trim().to_string(), value.trim().to_string()))
 }
 
+/// 🌐 Normalizes an Admin API `--address` argument (`host:port`, `[::1]:port`,
+/// `http://host:port`, or `http://host:port/`) into a validated `host:port`
+/// suitable for both `TcpStream::connect` and the HTTP `Host` header.
+pub(crate) fn parse_admin_address(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() {
+        anyhow::bail!("❌ Admin API --address must not be empty");
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("❌ Admin API --address must not contain whitespace or control characters");
+    }
+
+    let authority = if let Some((scheme, rest)) = raw.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            anyhow::bail!(
+                "❌ HTTPS is not supported for --address (`{raw}`); use `host:port` or `http://host:port`"
+            );
+        }
+        if !scheme.eq_ignore_ascii_case("http") {
+            anyhow::bail!(
+                "❌ Unsupported scheme `{scheme}://` in --address (`{raw}`); use `host:port` or `http://host:port`"
+            );
+        }
+        if rest.contains('?') {
+            anyhow::bail!("❌ Admin API --address must not contain a query string (`{raw}`)");
+        }
+        if rest.contains('#') {
+            anyhow::bail!("❌ Admin API --address must not contain a fragment (`{raw}`)");
+        }
+        let authority = match rest.split_once('/') {
+            Some((authority, "")) => authority,
+            Some((_, path)) => {
+                anyhow::bail!("❌ Admin API --address must not contain a path (`/{path}`)");
+            }
+            None => rest,
+        };
+        if authority.contains('@') {
+            anyhow::bail!("❌ Admin API --address must not contain userinfo (`{raw}`)");
+        }
+        authority
+    } else {
+        if raw.contains('@') {
+            anyhow::bail!("❌ Admin API --address must not contain userinfo (`{raw}`)");
+        }
+        if raw.contains('?') {
+            anyhow::bail!("❌ Admin API --address must not contain a query string (`{raw}`)");
+        }
+        if raw.contains('#') {
+            anyhow::bail!("❌ Admin API --address must not contain a fragment (`{raw}`)");
+        }
+        if raw.contains('/') {
+            anyhow::bail!("❌ Admin API --address must not contain a path (`{raw}`)");
+        }
+        raw
+    };
+
+    if authority.is_empty() {
+        anyhow::bail!("❌ Admin API --address is missing a host and port (`{raw}`)");
+    }
+
+    if authority.starts_with('[') {
+        let addr = authority.parse::<std::net::SocketAddrV6>().map_err(|_| {
+            anyhow::anyhow!(
+                "❌ Invalid bracketed IPv6 admin API address `{raw}`; expected `[::1]:2019` or `http://[::1]:2019`"
+            )
+        })?;
+        if addr.port() == 0 {
+            anyhow::bail!("❌ Admin API --address port must be between 1 and 65535 (`{raw}`)");
+        }
+    } else {
+        let Some((host, port_str)) = authority.rsplit_once(':') else {
+            anyhow::bail!(
+                "❌ Admin API --address must include a port (`{raw}`), e.g. `127.0.0.1:2019` or `http://127.0.0.1:2019`"
+            );
+        };
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            anyhow::bail!(
+                "❌ Invalid admin API host in `{raw}`; use an ASCII hostname/IPv4 or bracketed IPv6 as `[::1]:2019`"
+            );
+        }
+        let port = (!port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| port_str.parse::<u16>().ok())
+            .flatten()
+            .filter(|&port| port > 0);
+        if port.is_none() {
+            anyhow::bail!("❌ Admin API --address port must be between 1 and 65535 (`{raw}`)");
+        }
+    }
+
+    Ok(authority.to_string())
+}
+
 /// 📡 Minimal HTTP/1.1 client for the Admin API (`reload`/`stop`).
 ///
 /// The production binary has no HTTP client dependency; a tiny request is
@@ -41,11 +136,12 @@ pub(crate) fn admin_request(
 ) -> anyhow::Result<(u16, String)> {
     use std::io::{Read, Write};
 
+    let host_port = parse_admin_address(address)?;
     let body_bytes = body.unwrap_or("");
-    let mut stream = std::net::TcpStream::connect(address)
-        .map_err(|error| anyhow::anyhow!("❌ Cannot reach admin API at {address}: {error}"))?;
+    let mut stream = std::net::TcpStream::connect(&host_port)
+        .map_err(|error| anyhow::anyhow!("❌ Cannot reach admin API at {host_port}: {error}"))?;
     let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
     if let Some(content_type) = content_type {
         request.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
@@ -172,7 +268,9 @@ pub(crate) fn trust_internal_ca(trust: bool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::response_body;
+    use super::{admin_request, parse_admin_address, response_body};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     /// 🧾 The body, not the status line, is what a caller can act on.
     #[test]
@@ -182,5 +280,103 @@ mod tests {
         assert_eq!(response_body(response), "Invalid config: a tagged matcher");
         // A response that never finished its headers has no body to print.
         assert_eq!(response_body("HTTP/1.1 400 Bad Request\r\n"), "");
+    }
+
+    #[test]
+    fn parse_admin_address_accepts_bare_and_http_urls() {
+        for (input, expected) in [
+            ("127.0.0.1:2019", "127.0.0.1:2019"),
+            ("http://127.0.0.1:2019", "127.0.0.1:2019"),
+            ("http://127.0.0.1:2019/", "127.0.0.1:2019"),
+            ("HTTP://127.0.0.1:2019", "127.0.0.1:2019"),
+            ("localhost:2019", "localhost:2019"),
+            ("http://localhost:2019/", "localhost:2019"),
+            ("[::1]:2019", "[::1]:2019"),
+            ("http://[::1]:2019", "[::1]:2019"),
+            ("http://[::1]:2019/", "[::1]:2019"),
+        ] {
+            assert_eq!(
+                parse_admin_address(input).unwrap_or_else(|e| panic!("failed `{input}`: {e}")),
+                expected,
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_admin_address_refuses_invalid_schemes_components_and_control_bytes() {
+        for (input, needle) in [
+            ("", "empty"),
+            ("http://", "missing"),
+            ("https://127.0.0.1:2019", "HTTPS"),
+            ("HTTPS://[::1]:2019", "HTTPS"),
+            ("ftp://127.0.0.1:2019", "Unsupported scheme"),
+            ("http://user:pass@127.0.0.1:2019", "userinfo"),
+            ("http://user@[::1]:2019", "userinfo"),
+            ("user@127.0.0.1:2019", "userinfo"),
+            ("http://127.0.0.1:2019/load", "path"),
+            ("http://127.0.0.1:2019//", "path"),
+            ("http://[::1]:2019/stop", "path"),
+            ("127.0.0.1:2019/load", "path"),
+            ("http://127.0.0.1:2019?a=1", "query"),
+            ("http://127.0.0.1:2019/?", "query"),
+            ("http://[::1]:2019?a=1", "query"),
+            ("127.0.0.1:2019?a=1", "query"),
+            ("http://127.0.0.1:2019#frag", "fragment"),
+            ("http://[::1]:2019#frag", "fragment"),
+            ("127.0.0.1:2019#frag", "fragment"),
+            ("http://127.0.0.1", "port"),
+            ("http://[::1]", "IPv6"),
+            ("::1:2019", "IPv6"),
+            ("http://127.0.0.1:0", "port"),
+            ("http://[::1]:0", "port"),
+            ("http://127.0.0.1:99999", "port"),
+            ("127.0.0.1:+2019", "port"),
+            ("http://127.0.0.1:+2019", "port"),
+            ("http://127.0.0.1:2019\r\nX-Injected: 1", "control"),
+            ("127.0.0.1:2019\n", "control"),
+            ("127.0.0.1:2019\0", "control"),
+            ("http://127.0.0.1:2019 ", "whitespace"),
+            ("http://127.0.0.1\\:2019", "Invalid"),
+            ("127.0.0.1,evil:2019", "Invalid"),
+            ("http://host;evil:2019", "Invalid"),
+            ("http://host\"evil:2019", "Invalid"),
+            ("http://höst:2019", "Invalid"),
+            ("http://:2019", "Invalid"),
+        ] {
+            let err = parse_admin_address(input)
+                .expect_err(&format!("expected `{input}` to fail"))
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "input `{input}` produced `{err}`, expected substring `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_request_normalizes_http_url_for_host_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let read = stream.read(&mut buf).expect("read request");
+            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("write response");
+            req
+        });
+
+        let url = format!("http://{addr}/");
+        let (status, body) = admin_request("POST", "/stop", None, None, &url).expect("request");
+        let received = server.join().expect("server thread");
+        assert_eq!(status, 200);
+        assert_eq!(body, "ok");
+        assert!(
+            received.contains(&format!("\r\nHost: {addr}\r\n")),
+            "unexpected raw request: {received:?}"
+        );
     }
 }

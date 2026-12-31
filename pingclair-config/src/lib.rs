@@ -224,14 +224,27 @@ fn merge_files(
     paths: &[impl AsRef<Path>],
     validate: bool,
 ) -> Result<PingclairConfig, FullCompileError> {
-    let mut final_config = pingclair_core::config::PingclairConfig::default();
-    let mut claims = GlobalClaims::default();
-
+    let mut configs = Vec::with_capacity(paths.len());
     for path in paths {
         let source = std::fs::read_to_string(path.as_ref())
             .map_err(|e| FullCompileError::Io(e.to_string()))?;
         let config = compile_source_unvalidated(&source, path.as_ref())?;
+        configs.push((path.as_ref().to_path_buf(), config));
+    }
+    merge_configs(configs, validate)
+}
 
+/// 🗂️ Merges already-compiled per-file configs into one document, validating
+/// the combined result when requested. Shared by [`merge_files`] and
+/// `adapt --report` directory scanning.
+pub(crate) fn merge_configs(
+    configs: Vec<(std::path::PathBuf, PingclairConfig)>,
+    validate: bool,
+) -> Result<PingclairConfig, FullCompileError> {
+    let mut final_config = pingclair_core::config::PingclairConfig::default();
+    let mut claims = GlobalClaims::default();
+
+    for (path, config) in configs {
         final_config.debug = final_config.debug || config.debug;
         // 🌐 One socket may be served by one listener, no matter how many
         // files declare it: two sites on `:8080` in two files
@@ -250,7 +263,7 @@ fn merge_files(
                     // 📌 Leaked on purpose: the claims map outlives the loop
                     // and the set is as small as the number of listeners.
                     Box::leak(format!("listener {address}").into_boxed_str()),
-                    path.as_ref(),
+                    &path,
                 )?;
             }
         }
@@ -260,17 +273,12 @@ fn merge_files(
         // 🗂️ Two admin listeners is not a shape the runtime has, so a second
         // file naming one is refused rather than quietly replacing the first.
         if let Some(admin) = config.admin {
-            claims.claim("admin", path.as_ref())?;
+            claims.claim("admin", &path)?;
             final_config.admin = Some(admin);
         }
 
-        merge_globals(
-            &mut final_config.global,
-            config.global,
-            path.as_ref(),
-            &mut claims,
-        )?;
-        merge_logging(&mut final_config.logging, config.logging, path.as_ref())?;
+        merge_globals(&mut final_config.global, config.global, &path, &mut claims)?;
+        merge_logging(&mut final_config.logging, config.logging, &path)?;
     }
 
     // 🧭 A global option in one file must lower into a site in another; the
@@ -285,11 +293,24 @@ fn merge_files(
     Ok(final_config)
 }
 
+/// 🧩 Compiles expanded and coalesced directives without whole-configuration
+/// validation, for `adapt --report` directory retries.
+pub(crate) fn compile_coalesced_unvalidated(
+    coalesced: Vec<caddyfile::parser::caddy_ast::Directive>,
+) -> Result<PingclairConfig, FullCompileError> {
+    let ast = caddyfile::adapter::adapt_coalesced(coalesced)
+        .map_err(|error| FullCompileError::Analyze(AnalyzeError::Adapt(error)))?;
+    let analyzed = caddyfile::parser::SemanticAnalyzer::new()
+        .analyze(ast)
+        .map_err(|error| FullCompileError::Analyze(AnalyzeError::Semantic(error)))?;
+    compile_ast(&analyzed).map_err(Into::into)
+}
+
 /// 🧩 Compiles one file without the whole-configuration checks.
 ///
 /// Only for the directory path, where the checks belong on the merged result.
 /// Everything else must keep using [`compile_file`].
-fn compile_source_unvalidated(
+pub(crate) fn compile_source_unvalidated(
     source: &str,
     path: &Path,
 ) -> Result<PingclairConfig, FullCompileError> {
