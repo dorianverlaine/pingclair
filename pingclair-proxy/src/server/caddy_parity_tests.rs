@@ -866,3 +866,51 @@ async fn proxied_205_drops_fixed_and_chunked_bodies_and_keeps_upstream_pool_clea
         "upstream keep-alive connection must remain clean after drained 205 bodies"
     );
 }
+
+#[test]
+fn map_destination_resolves_both_shorthand_and_http_vars_without_shadowing_builtins() {
+    let config = pingclair_core::config::MapConfig {
+        source: "{path}".to_string(),
+        destinations: vec![
+            "{mapped}".to_string(),
+            "{host}".to_string(),
+            "{empty}".to_string(),
+        ],
+        mappings: vec![
+            pingclair_core::config::MapMapping {
+                input: Some("/map/chain".to_string()),
+                input_regex: None,
+                outputs: vec![
+                    Some("/map/target".to_string()),
+                    Some("override.example".to_string()),
+                    Some(String::new()),
+                ],
+            },
+            pingclair_core::config::MapMapping {
+                input: Some("/map/target".to_string()),
+                input_regex: None,
+                outputs: vec![Some("EXPANDED_TARGET".to_string()), None, None],
+            },
+        ],
+        defaults: vec!["NOMATCH".to_string()],
+    };
+    let plan = MapPlan::new(&config).unwrap();
+    let mut request = RequestHeader::build("GET", b"/map/chain", None).unwrap();
+    request.insert_header("Host", "real.example:8443").unwrap();
+    let mut vars = crate::http_policy::RequestVars::default();
+    vars.set("internal_only", "DO_NOT_EXPOSE");
+
+    apply_map(&plan, &request, Some("198.51.100.1"), "https", &mut vars);
+
+    let resolved = resolve_caddy_placeholders(
+        "short={mapped} long={http.vars.mapped} host={host} hostvar={http.vars.host} empty=[{empty}] unknown={other} internal={internal_only}",
+        &request,
+        Some("198.51.100.1"),
+        "https",
+        &vars,
+    );
+    assert_eq!(
+        resolved.as_ref(),
+        "short=/map/target long=/map/target host=real.example hostvar=override.example empty=[] unknown={other} internal={internal_only}"
+    );
+}
