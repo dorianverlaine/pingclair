@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Dorian Verlaine
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -83,6 +83,9 @@ pub struct RequestVars {
     response_replaces: Vec<Arc<crate::response_replace::CompiledResponseReplace>>,
     /// 🔢 `replace_status` plans armed for this request on H3 (#360).
     status_replaces: Vec<Arc<crate::response_replace::CompiledStatusReplace>>,
+    /// 🗺️ Destination names written by `map`, exposed via bare `{name}`
+    /// placeholders without shadowing built-ins or exposing internal keys (#435).
+    map_destinations: BTreeSet<String>,
 }
 
 impl RequestVars {
@@ -101,6 +104,23 @@ impl RequestVars {
     /// 🧩 Sets one variable, replacing any value an earlier rule wrote.
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         self.values.insert(name.into(), value.into());
+    }
+
+    /// 🗺️ Sets a `map` destination variable so both `{http.vars.<name>}` and
+    /// Caddy's bare `{<name>}` shorthand resolve to it (#435).
+    pub(crate) fn set_map_var(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        self.values.insert(name.clone(), value.into());
+        self.map_destinations.insert(name);
+    }
+
+    /// 🔎 Reads a `map` destination variable by its bare shorthand name (#435).
+    pub(crate) fn map_var(&self, name: &str) -> Option<&str> {
+        if self.map_destinations.contains(name) {
+            self.values.get(name).map(String::as_str)
+        } else {
+            None
+        }
     }
 
     /// 🔎 Reads one variable, or `None` when nothing set it.

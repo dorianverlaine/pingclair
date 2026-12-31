@@ -7084,7 +7084,7 @@ pub(crate) fn apply_map(
             })
         });
         if let Some(value) = value {
-            vars.set(destination.clone(), value);
+            vars.set_map_var(destination.clone(), value);
         }
     }
 }
@@ -7563,6 +7563,9 @@ fn resolve_single_placeholder(
         "dir" => path_part(req.uri.path(), "dir").unwrap_or_default(),
         "file" => path_part(req.uri.path(), "file").unwrap_or_default(),
         _ => {
+            if let Some(value) = vars.map_var(name) {
+                return value.to_string();
+            }
             // 🚧 Still missing: {dir}, {file}, {file.*}, {re.*}, {env.*},
             // {http.vars.*}, {err.*}.
             //
