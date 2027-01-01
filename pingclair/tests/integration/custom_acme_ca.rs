@@ -1336,7 +1336,7 @@ example.com {
     .expect("write invalid config");
 
     let bin = env!("CARGO_BIN_EXE_pingclair");
-    let adapt_out = std::process::Command::new(&bin)
+    let adapt_out = std::process::Command::new(bin)
         .args(["adapt", "--config"])
         .arg(&valid_path)
         .output()
@@ -1351,7 +1351,7 @@ example.com {
     assert_eq!(adapt_json["global"]["acme_eab"]["key_id"], "cli-kid");
     assert_eq!(adapt_json["servers"][0]["tls"]["eab"]["key_id"], "site-kid");
 
-    let validate_ok = std::process::Command::new(&bin)
+    let validate_ok = std::process::Command::new(bin)
         .args(["validate", "--config"])
         .arg(&valid_path)
         .output()
@@ -1362,7 +1362,7 @@ example.com {
         String::from_utf8_lossy(&validate_ok.stderr)
     );
 
-    let validate_bad = std::process::Command::new(&bin)
+    let validate_bad = std::process::Command::new(bin)
         .args(["validate", "--config"])
         .arg(&invalid_path)
         .output()
