@@ -208,7 +208,7 @@ fn write_stream_field(
         TemplateField::RemotePort => {
             let _ = write!(out, "{}", entry.remote.port());
         }
-        TemplateField::Protocol => out.push_str("TCP"),
+        TemplateField::Protocol => escape_transform_str(out, entry.protocol),
         TemplateField::Host => escape_transform_str(out, entry.listener),
         TemplateField::Status => {
             let _ = write!(out, "{}", entry.status);

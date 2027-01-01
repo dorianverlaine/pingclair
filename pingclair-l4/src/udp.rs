@@ -5,14 +5,16 @@
 //!
 //! Memory is bounded by construction. A listener admits at most
 //! `max_connections` live client sessions, UDP sessions share one process-wide
-//! budget that is separate from TCP, and every session owns one datagram-sized buffer.
-//! Datagrams are never queued: a full socket drops the datagram, as UDP does.
+//! budget that is separate from TCP, and every session owns one
+//! `proxy_buffer_size + 1` byte reply buffer (the extra byte detects truncated
+//! replies). Datagrams are never queued: a full socket drops the datagram, as
+//! UDP permits.
 
 use crate::metrics::Metrics;
-use crate::observation::{Observation, Phase};
+use crate::observation::{LiveCounts, Observation, Phase};
 use crate::session::Matcher;
 use crate::upstream::Upstream;
-use pingclair_core::config::{IpRanges, Layer4Network, Layer4Server};
+use pingclair_core::config::{IpRanges, Layer4Network, Layer4Server, udp_address_owns};
 use pingclair_runtime::access_log::AccessLogger;
 use std::collections::HashMap;
 use std::future::Future;
@@ -91,12 +93,11 @@ impl PreparedUdp {
             let upstream = Upstream::prepare(&route.upstream)?;
             // 🔁 A datagram relayed to its own listener would be relayed again, creating
             // one session per hop until a cap is hit.
-            if upstream.addresses().iter().any(|address| {
-                address.port() == listen.port()
-                    && (listen.ip().is_unspecified()
-                        || address.ip().is_unspecified()
-                        || address.ip().to_canonical() == listen.ip().to_canonical())
-            }) {
+            if upstream
+                .addresses()
+                .iter()
+                .any(|address| udp_address_owns(listen, *address))
+            {
                 return Err(invalid("L4 UDP upstream points at its own listener"));
             }
             let mut matches = Vec::with_capacity(route.matches.len());
@@ -150,30 +151,14 @@ impl PreparedUdp {
     }
 }
 
-/// 📤 Attempts one non-blocking send by polling the socket once.
-///
-/// `try_send` consults cached readiness and reports `WouldBlock` for a socket
-/// the reactor has not polled yet, which would drop the first datagram of every
-/// session. Polling the send attempts the system call and registers readiness.
-async fn send_once(
-    mut send: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<io::Result<usize>>,
-) -> Option<io::Result<usize>> {
-    std::future::poll_fn(|cx| {
-        std::task::Poll::Ready(match send(cx) {
-            std::task::Poll::Ready(result) => Some(result),
-            std::task::Poll::Pending => None,
-        })
-    })
-    .await
-}
-
-/// 🔗 One client's upstream socket and its activity clock.
+/// 🔗 One client's upstream socket, policy snapshot, and activity clock.
 struct Session {
     upstream: UdpSocket,
+    policy: Arc<Policy>,
+    metrics_enabled: bool,
     epoch: Instant,
     last_ms: AtomicU64,
-    from_client: AtomicU64,
-    to_upstream: AtomicU64,
+    counts: Arc<LiveCounts>,
 }
 
 impl Session {
@@ -184,40 +169,69 @@ impl Session {
     }
 
     fn idle_deadline(&self, idle: Duration) -> Instant {
-        self.epoch + Duration::from_millis(self.last_ms.load(Ordering::Relaxed)) + idle
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.epoch
+            .checked_add(last)
+            .and_then(|at| at.checked_add(idle))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400))
+    }
+
+    /// 📤 Performs a single nonblocking send on the connected upstream socket.
+    ///
+    /// Bypasses Tokio's cached write-readiness state so a fresh socket's first
+    /// datagram is sent immediately without stalling the recv loop or sharing
+    /// readiness state.
+    #[cfg(unix)]
+    fn send_upstream(&self, datagram: &[u8]) -> Option<io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        // 🛡️ `self.upstream` stays owned and open for the duration of `&self`,
+        // and `MSG_DONTWAIT` guarantees this call never blocks.
+        let rc = unsafe {
+            libc::send(
+                self.upstream.as_raw_fd(),
+                datagram.as_ptr().cast(),
+                datagram.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if rc >= 0 {
+            return Some(Ok(rc as usize));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            None
+        } else {
+            Some(Err(error))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn send_upstream(&self, datagram: &[u8]) -> Option<io::Result<usize>> {
+        match self.upstream.try_send(datagram) {
+            Ok(written) => Some(Ok(written)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// ➡️ Forwards one client datagram; a full socket drops it rather than queueing.
-    ///
-    /// A session's first datagram goes through [`Session::send_first`] instead:
-    /// a fresh socket has no cached write readiness, so a single poll reports
-    /// `Pending` even though the send would succeed.
-    async fn forward(&self, datagram: &[u8], policy: &Policy) {
-        match send_once(|cx| self.upstream.poll_send(cx, datagram)).await {
-            Some(Ok(written)) => self.record(datagram.len(), written, policy),
+    fn forward(&self, datagram: &[u8]) {
+        match self.send_upstream(datagram) {
+            Some(Ok(written)) => {
+                self.touch();
+                self.counts
+                    .downstream_read
+                    .fetch_add(datagram.len() as u64, Ordering::Relaxed);
+                self.counts
+                    .upstream_written
+                    .fetch_add(written as u64, Ordering::Relaxed);
+                if self.metrics_enabled {
+                    self.policy.metrics.to_upstream.inc_by(written as u64);
+                }
+            }
             None => {}
             // 🔌 ICMP errors also surface on the session's receive side, which ends it.
             Some(Err(error)) => tracing::debug!(%error, "📨 L4 UDP forward failed"),
-        }
-    }
-
-    /// 🥇 Sends the datagram that opened the session, waiting for the fresh socket's readiness.
-    async fn send_first(&self, datagram: &[u8], policy: &Policy) {
-        match tokio::time::timeout(DIAL_BUDGET, self.upstream.send(datagram)).await {
-            Ok(Ok(written)) => self.record(datagram.len(), written, policy),
-            Ok(Err(error)) => tracing::debug!(%error, "📨 L4 UDP forward failed"),
-            Err(_) => {}
-        }
-    }
-
-    fn record(&self, received: usize, written: usize, policy: &Policy) {
-        self.touch();
-        self.from_client
-            .fetch_add(received as u64, Ordering::Relaxed);
-        self.to_upstream
-            .fetch_add(written as u64, Ordering::Relaxed);
-        if pingclair_runtime::metrics::enabled() {
-            policy.metrics.to_upstream.inc_by(written as u64);
         }
     }
 }
@@ -245,18 +259,19 @@ impl Drop for Registered {
 
 struct Task {
     registered: Registered,
-    client: Arc<UdpSocket>,
+    // 📤 Cloned std socket avoids Tokio's single-writer `poll_send_to` constraint across sessions.
+    client_tx: Arc<std::net::UdpSocket>,
     canonical: SocketAddr,
     route: usize,
     upstream: SocketAddr,
-    policy: Arc<Policy>,
     _global: OwnedSemaphorePermit,
 }
 
 async fn run_session(task: Task) {
-    let policy = Arc::clone(&task.policy);
     let session = Arc::clone(&task.registered.session);
+    let policy = Arc::clone(&session.policy);
     let mut observation = Observation::new(&policy.metrics, policy.logger.is_some());
+    observation.protocol = "UDP";
     observation.log = policy
         .logger
         .as_ref()
@@ -264,9 +279,8 @@ async fn run_session(task: Task) {
     observation.route = Some(task.route);
     observation.upstream_addr = Some(task.upstream);
     observation.phase = Phase::Relay;
+    observation.live_counts = Some(Arc::clone(&session.counts));
     let result = relay_replies(&task, &session, &policy, &mut observation).await;
-    observation.downstream.read = session.from_client.load(Ordering::Relaxed);
-    observation.upstream.written = session.to_upstream.load(Ordering::Relaxed);
     observation.finish(&result);
 }
 
@@ -290,18 +304,18 @@ async fn relay_replies(
                     continue;
                 }
                 observation.upstream.read = observation.upstream.read.saturating_add(length as u64);
-                // 🌊 Never await the client socket: a full send buffer drops the datagram.
-                if let Some(Ok(written)) = send_once(|cx| {
-                    task.client.poll_send_to(cx, &buffer[..length], task.registered.peer)
-                })
-                .await
-                {
-                    session.touch();
-                    observation.downstream.written =
-                        observation.downstream.written.saturating_add(written as u64);
-                    if let Some(metrics) = observation.metrics {
-                        metrics.to_client.inc_by(written as u64);
+                // 🌊 Direct nonblocking send avoids Tokio's shared writer waker and never queues.
+                match task.client_tx.send_to(&buffer[..length], task.registered.peer) {
+                    Ok(written) => {
+                        session.touch();
+                        observation.downstream.written =
+                            observation.downstream.written.saturating_add(written as u64);
+                        if let Some(metrics) = observation.metrics {
+                            metrics.to_client.inc_by(written as u64);
+                        }
                     }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => tracing::debug!(%error, "📨 L4 UDP reply send failed"),
                 }
             }
             () = &mut sleep => {
@@ -335,7 +349,30 @@ pub async fn serve_udp(
     global: Arc<Semaphore>,
     stop: impl Future<Output = ()>,
 ) {
-    let socket = Arc::new(socket);
+    let std_rx = match socket.into_std() {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::error!(%error, "📨 Cannot detach L4 UDP listener socket");
+            return;
+        }
+    };
+    let client_tx = match std_rx.try_clone().and_then(|tx| {
+        tx.set_nonblocking(true)?;
+        Ok(tx)
+    }) {
+        Ok(tx) => Arc::new(tx),
+        Err(error) => {
+            tracing::error!(%error, "📨 Cannot clone L4 UDP listener socket for replies");
+            return;
+        }
+    };
+    let socket = match UdpSocket::from_std(std_rx) {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::error!(%error, "📨 Cannot reattach L4 UDP listener socket");
+            return;
+        }
+    };
     let table: Table = Arc::default();
     let mut sessions = JoinSet::new();
     let mut buffer = vec![0u8; RECEIVE_BUFFER];
@@ -361,9 +398,10 @@ pub async fn serve_udp(
         let Some(prepared) = current() else { continue };
         let datagram = &buffer[..length];
         let canonical_ip: IpAddr = peer.ip().to_canonical();
+        let metrics_enabled = pingclair_runtime::metrics::enabled();
         // 🛡️ Size and block policy apply to every datagram, not only to a session's first.
         if length > prepared.policy.datagram || prepared.blocked.contains(canonical_ip) {
-            if pingclair_runtime::metrics::enabled() {
+            if metrics_enabled {
                 prepared.policy.metrics.rejected.inc();
             }
             continue;
@@ -374,11 +412,11 @@ pub async fn serve_udp(
             .get(&peer)
             .cloned();
         if let Some(session) = existing {
-            session.forward(datagram, &prepared.policy).await;
+            session.forward(datagram);
             continue;
         }
         let reject = || {
-            if pingclair_runtime::metrics::enabled() {
+            if metrics_enabled {
                 prepared.policy.metrics.rejected.inc();
             }
         };
@@ -400,34 +438,53 @@ pub async fn serve_udp(
             reject();
             continue;
         };
+        let attempts = metrics_enabled.then(|| prepared.policy.metrics.attempts(index));
         let dialed = route
             .upstream
-            .connect_with(DIAL_BUDGET, |address| async move {
-                let socket = UdpSocket::bind(unspecified_for(address)).await?;
-                socket.connect(address).await?;
-                Ok(socket)
+            .connect_with(DIAL_BUDGET, |address| {
+                if let Some(counter) = attempts {
+                    counter.inc();
+                }
+                async move {
+                    let socket = UdpSocket::bind(unspecified_for(address)).await?;
+                    socket.connect(address).await?;
+                    Ok(socket)
+                }
             })
             .await;
         let upstream = match dialed {
             Ok(upstream) => upstream,
             Err(error) => {
                 tracing::debug!(%error, "📨 L4 UDP upstream unavailable");
-                reject();
+                if metrics_enabled {
+                    prepared
+                        .policy
+                        .metrics
+                        .record_connect_failure(error.kind() == io::ErrorKind::TimedOut);
+                }
                 continue;
             }
         };
-        let Ok(upstream_address) = upstream.peer_addr() else {
-            continue;
+        let upstream_address = match upstream.peer_addr() {
+            Ok(address) => address,
+            Err(error) => {
+                tracing::debug!(%error, "📨 L4 UDP upstream peer address unavailable");
+                if metrics_enabled {
+                    prepared.policy.metrics.record_connect_failure(false);
+                }
+                continue;
+            }
         };
         let session = Arc::new(Session {
             upstream,
+            policy: Arc::clone(&prepared.policy),
+            metrics_enabled,
             epoch: Instant::now(),
             last_ms: AtomicU64::new(0),
-            from_client: AtomicU64::new(0),
-            to_upstream: AtomicU64::new(0),
+            counts: Arc::default(),
         });
-        // 🥇 The opening datagram goes out before the entry is visible, so later ones cannot overtake it.
-        session.send_first(datagram, &prepared.policy).await;
+        // 🥇 The opening datagram goes out synchronously before the entry is visible, so later ones cannot overtake it.
+        session.forward(datagram);
         table
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -438,12 +495,18 @@ pub async fn serve_udp(
                 peer,
                 session,
             },
-            client: Arc::clone(&socket),
+            client_tx: Arc::clone(&client_tx),
             canonical: SocketAddr::new(canonical_ip, peer.port()),
             route: index,
             upstream: upstream_address,
-            policy: Arc::clone(&prepared.policy),
             _global: permit,
         }));
     }
+    // 🧹 Abort and join so every `Observation::drop` logs `cancelled` with final byte counts before exit.
+    sessions.abort_all();
+    while sessions.join_next().await.is_some() {}
 }
+
+#[cfg(test)]
+#[path = "udp_tests.rs"]
+mod tests;

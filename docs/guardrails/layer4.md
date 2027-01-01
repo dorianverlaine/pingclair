@@ -86,8 +86,9 @@ are consumed before TLS ClientHello preread and excluded from `bytes_received`
 and `l4_bytes_total`. Outbound `proxy_protocol v1|v2` is supported on static
 `proxy { upstream <addr> }`, `proxy <addr> { proxy_protocol v1|v2 }`, and
 `proxy { dynamic a { … } }` routes; proxy-generated PROXY headers are excluded
-from `l4_bytes_total` and `upstream_bytes_sent`. TLS termination, UDP, wildcard
-SNI, and weighted balancing remain outside this subset.
+from `l4_bytes_total` and `upstream_bytes_sent`. TLS termination, wildcard
+SNI, and weighted balancing remain outside this subset. UDP relay is described
+below.
 
 ## 🌐 Explicit dynamic DNS sources
 
@@ -337,30 +338,42 @@ A `udp/` listener (`Layer4Server.network = udp`) is served by `pingclair-l4/src/
 session path; the two share only `Matcher`, `Upstream`, `Metrics`, `Observation` and the process-wide
 session semaphore in `Runtime`.
 
-- **Bounded by construction.** `max_connections` caps the per-listener session table, a UDP-only 4096
-  semaphore (created in `register`, separate from the TCP one) caps the process, each session owns one `proxy_buffer_size` buffer, and no datagram is queued:
-  steady-state sends use a single `poll_send` and drop on `Pending`. A fresh socket has no cached write
-  readiness, so `try_send` *and* a single poll both drop a session's first datagram; that one is sent with
-  an awaited `send` inside the session task (`Session::send_first`).
+- **Bounded by construction.** `max_connections` caps the per-listener session table, a UDP-only
+  `MAX_UDP_SESSIONS` (4096) semaphore (created in `register`, separate from the TCP one) caps the process,
+  each session owns one `proxy_buffer_size + 1` byte reply buffer (the extra byte detects truncation), and
+  no datagram is queued: upstream sends bypass Tokio's cached readiness via nonblocking `send(2)` on Unix
+  (zero extra fds per session), and replies use a cloned nonblocking `std::net::UdpSocket` (one extra fd
+  per listener) so concurrent session tasks never contend on Tokio's single writer waker. Full sockets drop
+  datagrams immediately.
 - **Table entries leave through a drop guard** (`Registered`), so an aborted or panicking session task
   cannot strand a slot.
 - **Routes are read only at admission.** Established sessions keep the policy (metrics, logger, idle, limit)
-  and their upstream socket; a reload affects new sessions. Listener address and limits are restart-only.
-- **Spoofed sources can fill the table.** A source address is only a key. The cap bounds the damage; it does
-  not make a full table distinguishable from an attack. Use `remote_ip` routes to limit who is admitted.
-- **Fail closed.** `validate_udp_options` and the adapter refuse every TCP-only option by name, and an
-  upstream that resolves to the listener's own address is refused in `PreparedUdp::prepare`.
+  and their upstream socket; a reload affects new sessions. Listener address and limits are restart-only,
+  and `ensure_hot_compatible` keys listeners by `(network, listen)` so TCP and UDP can share a port.
+- **Spoofed sources can fill the table.** A source address is only a key. One `max_connections 4096` UDP
+  listener can consume the process-wide UDP budget and starve other UDP listeners, though TCP admission
+  stays isolated. Use `remote_ip` routes to limit who is admitted.
+- **Fail closed.** `validate_udp_options` and the adapter refuse every TCP-only option by name (including
+  unused `@name tls` definitions in the DSL), and an upstream that resolves to the listener's own address
+  is refused in `PreparedUdp::prepare`. JSON validation cannot distinguish explicit TCP-default values from
+  omitted fields so round-tripping serialized configs stays valid.
 - UDP sockets conflict only with other UDP sockets and with the QUIC sockets HTTP/3 binds;
-  `h3_udp_addresses` mirrors the runtime's HTTP/3 selection (global `http3`, per-listener option, PROXY protocol).
+  `pingclair_core::config::h3_udp_addresses` runs `bind_listeners` and `SharedPortFold` to mirror the
+  runtime's HTTP/3 selection, and `socket_addresses_overlap` canonicalizes IPv4-mapped IPv6 in both
+  validation and `layer4::prepare`.
 - **Reflection and spoofing.** Replies go to the unauthenticated source address, so a UDP relay in front of
   an amplifying upstream (DNS) can reflect. Use `remote_ip` routes. A UDP
   `proxy_timeout` defaults to 30s in both the Pingclairfile and JSON (`Layer4ServerWire` resolves the
   default from `network`), so spoofed sources hold slots briefly. Each session costs one descriptor and one
-  `proxy_buffer_size` buffer; `fd_budget` counts the UDP sockets and the `max_connections` ceiling.
+  `proxy_buffer_size + 1` byte buffer; `fd_budget` counts two descriptors per UDP listener plus the capped
+  `udp_sessions` ceiling.
 - **Size and block policy run per datagram**; oversized client datagrams and oversized (truncated) upstream
   replies are dropped, never forwarded cut short.
-- **Shutdown does not drain UDP sessions**; they are aborted and logged as `cancelled`.
+- **Shutdown does not drain UDP sessions**; `serve_udp` aborts and joins all session tasks under a
+  `drain::OpenConnection` guard so `Observation::drop` records `cancelled` with final `LiveCounts` byte
+  totals and `protocol: "UDP"` before exit.
 - **Loops are refused**: a listener dialing itself, or a cycle through several UDP listeners, fails
   validation (literal addresses, `validate_udp_loops`) and preparation (resolved addresses,
-  `udp_relay_cycle`). Because UDP upstreams are static and resolved only at load or reload, an external hop
-  forwarding back to a listener is what remains bounded only by the session caps.
+  `udp_relay_cycle`). `udp_address_owns` respects dual-stack `[::]` vs IPv4-only `0.0.0.0`. Because UDP
+  upstreams are static and resolved only at load or reload, an external hop forwarding back to a listener
+  is what remains bounded only by the session caps.

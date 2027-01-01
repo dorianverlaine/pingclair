@@ -947,6 +947,8 @@ fn udp_listener_refuses_tcp_only_options_by_name_in_the_dsl() {
     }
     let tls = "{\n layer4 {\n udp/:5353 {\n @t tls sni example.test\n route @t {\n proxy udp/127.0.0.1:53\n }\n }\n }\n}";
     assert!(adapt_error(tls).contains("tls matcher"));
+    let unused_tls = "{\n layer4 {\n udp/:5353 {\n @unused tls sni example.test\n route {\n proxy udp/127.0.0.1:53\n }\n }\n }\n}";
+    assert!(adapt_error(unused_tls).contains("tls matcher"));
     let outbound = "{\n layer4 {\n udp/:5353 {\n route {\n proxy udp/127.0.0.1:53 {\n proxy_protocol v2\n }\n }\n }\n }\n}";
     assert!(adapt_error(outbound).contains("TCP-only"));
 }
@@ -1136,4 +1138,59 @@ fn udp_loops_between_listeners_and_http3_sockets_are_refused() {
         },
     );
     crate::compiler::validate_config(&pp_disables_h3).unwrap();
+
+    // 🧭 default_bind applies before proxy_protocol_listen matching, matching run.rs.
+    let bound_pp: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "global": {
+            "http3": true,
+            "https_port": 8443,
+            "default_bind": ["127.0.0.1"],
+            "trusted_proxies": ["127.0.0.1/32"]
+        },
+        "servers": [{
+            "name": "example.test",
+            "listen": [":8443"],
+            "proxy_protocol_listen": [":8443"],
+            "tls": {},
+            "routes": []
+        }],
+        "layer4": [listener("127.0.0.1:8443", "127.0.0.1:9")],
+    }))
+    .unwrap();
+    crate::compiler::validate_config(&bound_pp).unwrap();
+
+    // 🔀 SharedPortFold rewrites 127.0.0.1:8443 into [::]:8443 before listener_options lookup.
+    let folded_off: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "global": {
+            "http3": true,
+            "https_port": 8443,
+            "listener_options": { "[::]:8443": { "http3": false } }
+        },
+        "servers": [
+            { "name": "a.test", "listen": ["127.0.0.1:8443"], "tls": {}, "routes": [] },
+            { "name": "b.test", "listen": ["[::]:8443"], "tls": {}, "routes": [] }
+        ],
+        "layer4": [listener("127.0.0.1:8443", "127.0.0.1:9")],
+    }))
+    .unwrap();
+    crate::compiler::validate_config(&folded_off).unwrap();
+
+    // 🌐 IPv4-mapped IPv6 overlaps its canonical IPv4 listener.
+    let mapped_overlap = check(serde_json::json!([
+        listener("127.0.0.1:5353", "127.0.0.1:9"),
+        listener("[::ffff:127.0.0.1]:5353", "127.0.0.1:10"),
+    ]))
+    .unwrap_err();
+    assert!(mapped_overlap.contains("overlaps"), "{mapped_overlap}");
+
+    // 🧭 Dual-stack [::] owns IPv4 targets; IPv4-only 0.0.0.0 does not own [::1].
+    assert!(pingclair_core::config::udp_address_owns(
+        "[::]:5001".parse().unwrap(),
+        "127.0.0.1:5001".parse().unwrap(),
+    ));
+    assert!(!pingclair_core::config::udp_address_owns(
+        "0.0.0.0:5001".parse().unwrap(),
+        "[::1]:5001".parse().unwrap(),
+    ));
+    check(serde_json::json!([listener("0.0.0.0:5001", "[::1]:5001")])).unwrap();
 }

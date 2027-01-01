@@ -5,8 +5,8 @@
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    Layer4Network, Layer4Server, PingclairConfig, covering_wildcard, normalize_domain_host,
-    normalize_listen_addr,
+    Layer4Network, Layer4Server, PingclairConfig, h3_udp_addresses, normalize_domain_host,
+    normalize_listen_addr, socket_addresses_overlap,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -141,15 +141,9 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
             (listeners.iter().chain(http.iter()).collect(), "TCP")
         };
         for other in peers {
-            let same = *other == address.to_string();
-            let covered =
-                address.ip().is_unspecified() && covering_wildcard(other, &[address]).is_some();
-            let covering = other
-                .parse::<SocketAddr>()
-                .ok()
-                .filter(|other| other.ip().is_unspecified())
-                .is_some_and(|other| covering_wildcard(&address.to_string(), &[other]).is_some());
-            if same || covered || covering {
+            if let Ok(other_addr) = other.parse::<SocketAddr>()
+                && socket_addresses_overlap(address, other_addr)
+            {
                 return Err(invalid(format!(
                     "layer4 listener {address} overlaps {kind} listener {other}"
                 )));
@@ -234,55 +228,6 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
     }
     validate_udp_loops(config)?;
     Ok(())
-}
-
-/// 🚀 UDP addresses that HTTP/3 binds, following the runtime's selection rules.
-fn h3_udp_addresses(config: &PingclairConfig) -> Vec<String> {
-    let (http_port, https_port) = (config.global.http_port, config.global.https_port);
-    let mut proxy_protocol_addresses: std::collections::HashSet<String> = config
-        .servers
-        .iter()
-        .flat_map(|server| {
-            server
-                .proxy_protocol_listen
-                .iter()
-                .map(|declared| normalize_listen_addr(declared))
-        })
-        .collect();
-    for (address, options) in &config.global.listener_options {
-        let normalized = normalize_listen_addr(address);
-        match options.proxy_protocol {
-            Some(true) => {
-                proxy_protocol_addresses.insert(normalized);
-            }
-            Some(false) => {
-                proxy_protocol_addresses.remove(&normalized);
-            }
-            None => {}
-        }
-    }
-    let mut addresses = Vec::new();
-    for server in &config.servers {
-        let mut server = server.clone();
-        server.inherit_default_bind(&config.global.default_bind);
-        server.apply_bind();
-        for address in server.listen_addresses(http_port, https_port) {
-            if !server.requires_tls_on(&address, http_port, https_port) {
-                continue;
-            }
-            let explicit = pingclair_core::config::listener_options_for(
-                &config.global.listener_options,
-                &address,
-            )
-            .and_then(|o| o.http3);
-            if !proxy_protocol_addresses.contains(&address)
-                && explicit.unwrap_or(config.global.http3)
-            {
-                addresses.push(address);
-            }
-        }
-    }
-    addresses
 }
 
 /// 🔁 Refuses literal upstreams that route one UDP listener into another in a cycle.

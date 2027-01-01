@@ -192,7 +192,9 @@ impl Service for UdpListener {
             .expect("reserved L4 UDP socket must attach to the service runtime");
         let runtime = Arc::clone(&self.runtime);
         let address = self.address.clone();
-        // 🛑 Sessions are dropped rather than drained: idle datagram state is not worth waiting for.
+        // 🛑 Sessions are aborted and joined on shutdown so `Observation::drop`
+        // runs with final byte counts before the exit budget expires.
+        let _open = pingclair_proxy::drain::OpenConnection::enter();
         let stop = async move {
             loop {
                 if *shutdown.borrow() {

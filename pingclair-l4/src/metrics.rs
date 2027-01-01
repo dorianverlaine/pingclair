@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Dorian Verlaine
 
-//! 📊 Configuration-bound labels and precomputed handles for TCP sessions.
+//! 📊 Configuration-bound labels and precomputed handles for TCP and UDP sessions.
 
 use crate::observation::Outcome;
 use pingclair_runtime::metrics::REGISTRY;
@@ -55,7 +55,7 @@ static COLLECTORS: LazyLock<Collectors> = LazyLock::new(|| {
         ),
         attempts: counters(
             "l4_upstream_connect_attempts_total",
-            "TCP connection attempts, including address fallback, by configured route.",
+            "Upstream connection attempts, including address fallback, by configured route.",
             &["listener", "route"],
         ),
         bytes: counters(
@@ -142,6 +142,10 @@ impl Metrics {
 
     pub fn attempts(&self, route: usize) -> &IntCounter {
         &self.attempts[route]
+    }
+
+    pub fn record_connect_failure(&self, timeout: bool) {
+        self.connect[usize::from(!timeout)].inc();
     }
 
     pub fn finish(&self, route: Option<usize>, outcome: Outcome, seconds: f64) {

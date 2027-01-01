@@ -93,6 +93,9 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 if set == Layer4Matcher::default() {
                     return Err(invalid(item, "empty matcher set"));
                 }
+                if udp && set.tls.is_some() {
+                    return Err(tcp_only(item, "tls matcher"));
+                }
                 matchers.insert(item.name.clone(), set);
             }
         }

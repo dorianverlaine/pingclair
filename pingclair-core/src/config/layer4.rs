@@ -153,6 +153,102 @@ impl From<Layer4ServerWire> for Layer4Server {
     }
 }
 
+/// 🔌 Returns whether two socket addresses conflict on the same transport.
+///
+/// Canonicalizes IPv4-mapped IPv6 addresses (`[::ffff:127.0.0.1]` == `127.0.0.1`)
+/// and accounts for dual-stack `[::]` and IPv4-only `0.0.0.0` wildcards.
+pub fn socket_addresses_overlap(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    let a = std::net::SocketAddr::new(a.ip().to_canonical(), a.port());
+    let b = std::net::SocketAddr::new(b.ip().to_canonical(), b.port());
+    if a == b {
+        return true;
+    }
+    (a.ip().is_unspecified() && super::covering_wildcard(&b.to_string(), &[a]).is_some())
+        || (b.ip().is_unspecified() && super::covering_wildcard(&a.to_string(), &[b]).is_some())
+}
+
+/// 📡 Returns whether a datagram sent to `target` can land on `listener`.
+///
+/// Matches dual-stack semantics: `[::]` receives IPv4 and IPv6 traffic, while
+/// `0.0.0.0` receives IPv4 only.
+pub fn udp_address_owns(listener: std::net::SocketAddr, target: std::net::SocketAddr) -> bool {
+    if listener.port() != target.port() {
+        return false;
+    }
+    let l = listener.ip().to_canonical();
+    let t = target.ip().to_canonical();
+    if l == t {
+        return true;
+    }
+    match (
+        l.is_unspecified(),
+        l.is_ipv6(),
+        t.is_unspecified(),
+        t.is_ipv6(),
+    ) {
+        (true, true, _, _) | (_, _, true, true) => true,
+        (true, false, _, _) => t.is_ipv4(),
+        (_, _, true, false) => l.is_ipv4(),
+        _ => false,
+    }
+}
+
+/// 🚀 Computes the UDP socket addresses that HTTP/3 binds for `config`.
+///
+/// Applies `bind_listeners` and `SharedPortFold` first so `proxy_protocol_listen`
+/// and `listener_options` match the runtime's exact listener addresses.
+pub fn h3_udp_addresses(config: &super::PingclairConfig) -> Vec<String> {
+    let bound = super::bind_listeners(config);
+    let effective = match super::SharedPortFold::plan(&bound, &[]) {
+        Ok(fold) if !fold.folded().is_empty() => {
+            let mut owned = bound.into_owned();
+            fold.apply(&mut owned);
+            std::borrow::Cow::Owned(owned)
+        }
+        _ => bound,
+    };
+    let (http_port, https_port) = (effective.global.http_port, effective.global.https_port);
+    let mut proxy_protocol_addresses: std::collections::HashSet<String> = effective
+        .servers
+        .iter()
+        .flat_map(|server| {
+            server
+                .proxy_protocol_listen
+                .iter()
+                .map(|declared| super::normalize_listen_addr(declared))
+        })
+        .collect();
+    for (address, options) in &effective.global.listener_options {
+        let normalized = super::normalize_listen_addr(address);
+        match options.proxy_protocol {
+            Some(true) => {
+                proxy_protocol_addresses.insert(normalized);
+            }
+            Some(false) => {
+                proxy_protocol_addresses.remove(&normalized);
+            }
+            None => {}
+        }
+    }
+    let mut addresses = Vec::new();
+    for server in &effective.servers {
+        for address in server.listen_addresses(http_port, https_port) {
+            if !server.requires_tls_on(&address, http_port, https_port) {
+                continue;
+            }
+            let explicit =
+                super::listener_options_for(&effective.global.listener_options, &address)
+                    .and_then(|o| o.http3);
+            if !proxy_protocol_addresses.contains(&address)
+                && explicit.unwrap_or(effective.global.http3)
+            {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
 /// 🔁 Finds a UDP relay loop among listeners.
 ///
 /// Each entry is a listener address and the literal addresses its routes dial. A
@@ -161,17 +257,15 @@ impl From<Layer4ServerWire> for Layer4Server {
 pub fn udp_relay_cycle(
     listeners: &[(std::net::SocketAddr, Vec<std::net::SocketAddr>)],
 ) -> Option<std::net::SocketAddr> {
-    let owns = |listener: std::net::SocketAddr, target: std::net::SocketAddr| {
-        listener.port() == target.port()
-            && (listener.ip().is_unspecified()
-                || target.ip().is_unspecified()
-                || listener.ip().to_canonical() == target.ip().to_canonical())
-    };
     let edges: Vec<Vec<usize>> = listeners
         .iter()
         .map(|(_, targets)| {
             (0..listeners.len())
-                .filter(|&other| targets.iter().any(|&t| owns(listeners[other].0, t)))
+                .filter(|&other| {
+                    targets
+                        .iter()
+                        .any(|&t| udp_address_owns(listeners[other].0, t))
+                })
                 .collect()
         })
         .collect();
