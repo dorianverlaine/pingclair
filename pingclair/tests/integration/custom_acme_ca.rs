@@ -126,6 +126,7 @@ pub(super) struct TestAcmeServer {
     pub(super) root_pem: String,
     pub(super) challenge_http_port: Arc<AtomicU16>,
     pub(super) new_account_calls: Arc<AtomicUsize>,
+    pub(super) new_account_bodies: Arc<Mutex<Vec<String>>>,
     pub(super) new_order_calls: Arc<AtomicUsize>,
     pub(super) alt_chain_downloads: Arc<AtomicUsize>,
     pub(super) verified_challenges: Arc<AtomicUsize>,
@@ -197,6 +198,7 @@ impl TestAcmeServer {
 
         let challenge_http_port = Arc::new(AtomicU16::new(0));
         let new_account_calls = Arc::new(AtomicUsize::new(0));
+        let new_account_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let new_order_calls = Arc::new(AtomicUsize::new(0));
         let alt_chain_downloads = Arc::new(AtomicUsize::new(0));
         let verified_challenges = Arc::new(AtomicUsize::new(0));
@@ -206,6 +208,7 @@ impl TestAcmeServer {
 
         let task_http_port = Arc::clone(&challenge_http_port);
         let task_new_account = Arc::clone(&new_account_calls);
+        let task_new_account_bodies = Arc::clone(&new_account_bodies);
         let task_new_order = Arc::clone(&new_order_calls);
         let task_alt_downloads = Arc::clone(&alt_chain_downloads);
         let task_verified = Arc::clone(&verified_challenges);
@@ -225,6 +228,7 @@ impl TestAcmeServer {
                 let next_id = Arc::clone(&next_id);
                 let challenge_http_port = Arc::clone(&task_http_port);
                 let new_account_calls = Arc::clone(&task_new_account);
+                let new_account_bodies = Arc::clone(&task_new_account_bodies);
                 let new_order_calls = Arc::clone(&task_new_order);
                 let alt_chain_downloads = Arc::clone(&task_alt_downloads);
                 let verified_challenges = Arc::clone(&task_verified);
@@ -260,6 +264,7 @@ impl TestAcmeServer {
                             &next_id,
                             &challenge_http_port,
                             &new_account_calls,
+                            &new_account_bodies,
                             &new_order_calls,
                             &alt_chain_downloads,
                             &verified_challenges,
@@ -282,6 +287,7 @@ impl TestAcmeServer {
             root_pem: tls_root_cert.pem(),
             challenge_http_port,
             new_account_calls,
+            new_account_bodies,
             new_order_calls,
             alt_chain_downloads,
             verified_challenges,
@@ -395,6 +401,7 @@ async fn handle_acme_request(
     next_id: &Arc<AtomicUsize>,
     challenge_http_port: &Arc<AtomicU16>,
     new_account_calls: &Arc<AtomicUsize>,
+    new_account_bodies: &Arc<Mutex<Vec<String>>>,
     new_order_calls: &Arc<AtomicUsize>,
     alt_chain_downloads: &Arc<AtomicUsize>,
     verified_challenges: &Arc<AtomicUsize>,
@@ -414,6 +421,9 @@ async fn handle_acme_request(
     }
     if method == "POST" && path == "/new-account" {
         new_account_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(raw) = std::str::from_utf8(body) {
+            new_account_bodies.lock().unwrap().push(raw.to_string());
+        }
         let id = next_id.fetch_add(1, Ordering::SeqCst);
         let account_url = format!("{base_url}/acct/{id}");
         let body = serde_json::json!({ "status": "valid" }).to_string();
@@ -1103,5 +1113,304 @@ async fn custom_acme_ca_refuses_untrusted_acme_server_without_matching_ca_root()
     assert_eq!(acme.new_account_calls.load(Ordering::SeqCst), 0);
     assert_eq!(acme.new_order_calls.load(Ordering::SeqCst), 0);
     assert!(!Path::new(&store).join("certificates").exists());
+    drop(server);
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    boring::base64::encode_block(input)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+/// 🔑 Verifies end-to-end against a real local HTTPS ACME server that:
+/// - Global `acme_eab` and per-site `tls { issuer acme { eab ... } }` emit
+///   valid RFC 8555 §7.3.4 HS256 `externalAccountBinding` JWS objects.
+/// - Two EAB `key_id`s on the same directory URL persist isolated mode-0600
+///   `account.json` files inside mode-0700 directories.
+/// - `mac_key` never appears in server logs or CLI validation errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_eab_end_to_end_binds_and_isolates_accounts() {
+    const GLOBAL_KID: &str = "global-e2e-kid";
+    const GLOBAL_MAC_BYTES: &[u8] = b"global-e2e-hmac-secret-key-bytes";
+    const SITE_KID: &str = "site-e2e-kid";
+    const SITE_MAC_BYTES: &[u8] = b"site-e2e-hmac-secret-key-bytes!!";
+    let global_mac_b64 = base64url_encode(GLOBAL_MAC_BYTES);
+    let site_mac_b64 = base64url_encode(SITE_MAC_BYTES);
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let store = workspace.path().join("store");
+    let root_path = workspace.path().join("acme-root.pem");
+
+    let acme = TestAcmeServer::spawn("EabCA", "EabCA Default Root", "EabCA TLS Root").await;
+    std::fs::write(&root_path, &acme.root_pem).expect("write root");
+
+    let config = format!(
+        r#"
+        {{
+            admin off
+            storage file_system {store}
+            acme_ca {ca}
+            acme_ca_root {root}
+            acme_eab {{
+                key_id {global_kid}
+                mac_key {global_mac}
+            }}
+            http_port __PINGCLAIR_TEST_HTTP_PORT__
+            https_port __PINGCLAIR_TEST_HTTPS_PORT__
+        }}
+
+        https://global-eab.sandbox.test:__PINGCLAIR_TEST_PORT__ {{
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "global-eab"
+        }}
+
+        https://site-eab.sandbox.test:__PINGCLAIR_TEST_PORT__ {{
+            tls {{
+                issuer acme {{
+                    dir {ca}
+                    trusted_roots {root}
+                    eab {site_kid} {site_mac}
+                }}
+            }}
+            respond "site-eab"
+        }}
+        "#,
+        store = store.display(),
+        ca = acme.directory_url(),
+        root = root_path.display(),
+        global_kid = GLOBAL_KID,
+        global_mac = global_mac_b64,
+        site_kid = SITE_KID,
+        site_mac = site_mac_b64,
+    );
+
+    let mut server = start_server_with_acme(&config, &[&acme]).await;
+    let _ = wait_for_chain(
+        &mut server,
+        "global-eab.sandbox.test",
+        Duration::from_secs(15),
+    )
+    .await;
+    let _ = wait_for_chain(
+        &mut server,
+        "site-eab.sandbox.test",
+        Duration::from_secs(15),
+    )
+    .await;
+
+    let bodies = acme.new_account_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "two distinct EAB key_ids must register two separate ACME accounts"
+    );
+
+    let expected_url = format!("https://{}/new-account", acme.address);
+    let mut seen_kids = std::collections::HashSet::new();
+    for raw in &bodies {
+        let outer: serde_json::Value = serde_json::from_str(raw).expect("outer JWS");
+        let outer_prot: serde_json::Value = serde_json::from_slice(
+            &base64url_decode(outer["protected"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let outer_payload: serde_json::Value =
+            serde_json::from_slice(&base64url_decode(outer["payload"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let binding = &outer_payload["externalAccountBinding"];
+        let eab_prot_b64 = binding["protected"].as_str().expect("eab protected");
+        let eab_payload_b64 = binding["payload"].as_str().expect("eab payload");
+        let eab_sig_b64 = binding["signature"].as_str().expect("eab sig");
+        let eab_prot: serde_json::Value =
+            serde_json::from_slice(&base64url_decode(eab_prot_b64).unwrap()).unwrap();
+        let eab_payload: serde_json::Value =
+            serde_json::from_slice(&base64url_decode(eab_payload_b64).unwrap()).unwrap();
+
+        assert_eq!(eab_prot["alg"], "HS256");
+        assert_eq!(eab_prot["url"], expected_url);
+        assert!(eab_prot.get("nonce").is_none());
+        assert_eq!(eab_payload, outer_prot["jwk"]);
+
+        let kid = eab_prot["kid"].as_str().unwrap();
+        let secret = match kid {
+            GLOBAL_KID => GLOBAL_MAC_BYTES,
+            SITE_KID => SITE_MAC_BYTES,
+            other => panic!("unexpected EAB kid: {other}"),
+        };
+        let expected_sig = base64url_encode(
+            &boring::hash::hmac_sha256(
+                secret,
+                format!("{eab_prot_b64}.{eab_payload_b64}").as_bytes(),
+            )
+            .expect("hmac_sha256"),
+        );
+        assert_eq!(eab_sig_b64, expected_sig);
+        seen_kids.insert(kid.to_string());
+    }
+    assert!(seen_kids.contains(GLOBAL_KID));
+    assert!(seen_kids.contains(SITE_KID));
+
+    // Verify isolated on-disk account files and strict Unix permissions.
+    let global_acct = pingclair_tls::account_store::credentials_path_for_account(
+        &store,
+        &acme.directory_url(),
+        Some(GLOBAL_KID),
+    )
+    .expect("global account path");
+    let site_acct = pingclair_tls::account_store::credentials_path_for_account(
+        &store,
+        &acme.directory_url(),
+        Some(SITE_KID),
+    )
+    .expect("site account path");
+    assert_ne!(global_acct, site_acct);
+    assert!(global_acct.is_file());
+    assert!(site_acct.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for acct in [&global_acct, &site_acct] {
+            assert_eq!(
+                std::fs::metadata(acct).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(acct.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    // Verify mac_key values never appear in logs.
+    let stdout = std::fs::read_to_string(&server.stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&server.stderr_path).unwrap_or_default();
+    let logs = format!("{stdout}\n{stderr}");
+    assert!(
+        !logs.contains(&global_mac_b64),
+        "global mac_key leaked in logs"
+    );
+    assert!(!logs.contains(&site_mac_b64), "site mac_key leaked in logs");
+
+    drop(server);
+}
+
+/// 🚫 Admin API `POST /load` rejects invalid base64url EAB `mac_key` fail-closed
+/// without echoing the secret, and CLI `adapt`/`validate` handle valid & invalid EAB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_eab_admin_load_and_cli_fail_closed() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let valid_path = workspace.path().join("valid.Pingclairfile");
+    let invalid_path = workspace.path().join("invalid.Pingclairfile");
+    let bad_secret = "not+valid/base64url!!!";
+    std::fs::write(
+        &valid_path,
+        r#"{
+    acme_eab {
+        key_id cli-kid
+        mac_key dGVzdC1tYWMta2V5
+    }
+}
+example.com {
+    tls {
+        issuer acme {
+            eab site-kid YWJjZA==
+        }
+    }
+    respond "ok"
+}
+"#,
+    )
+    .expect("write valid config");
+    std::fs::write(
+        &invalid_path,
+        format!(
+            "example.com {{\n    tls {{\n        eab bad-kid {bad_secret}\n    }}\n    respond \"ok\"\n}}\n"
+        ),
+    )
+    .expect("write invalid config");
+
+    let bin = env!("CARGO_BIN_EXE_pingclair");
+    let adapt_out = std::process::Command::new(bin)
+        .args(["adapt", "--config"])
+        .arg(&valid_path)
+        .output()
+        .expect("run pingclair adapt");
+    assert!(
+        adapt_out.status.success(),
+        "adapt failed: {}",
+        String::from_utf8_lossy(&adapt_out.stderr)
+    );
+    let adapt_json: serde_json::Value =
+        serde_json::from_slice(&adapt_out.stdout).expect("adapt json");
+    assert_eq!(adapt_json["global"]["acme_eab"]["key_id"], "cli-kid");
+    assert_eq!(adapt_json["servers"][0]["tls"]["eab"]["key_id"], "site-kid");
+
+    let validate_ok = std::process::Command::new(bin)
+        .args(["validate", "--config"])
+        .arg(&valid_path)
+        .output()
+        .expect("run pingclair validate");
+    assert!(
+        validate_ok.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&validate_ok.stderr)
+    );
+
+    let validate_bad = std::process::Command::new(bin)
+        .args(["validate", "--config"])
+        .arg(&invalid_path)
+        .output()
+        .expect("run pingclair validate (invalid)");
+    assert!(!validate_bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&validate_bad.stderr);
+    assert!(
+        bad_stderr.contains("base64url"),
+        "expected base64url error, got: {bad_stderr}"
+    );
+    assert!(!bad_stderr.contains(bad_secret), "CLI leaked mac_key");
+
+    // Admin API POST /load must also reject invalid base64url EAB without echoing it.
+    let mut server =
+        TestServer::new_pingclairfile(&admin_test_pingclairfile("/ready-eab", "ready-eab"));
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+    let bad_json = serde_json::json!({
+        "admin": {
+            "listen": server.admin_address.unwrap().to_string(),
+            "enabled": true
+        },
+        "global": {
+            "acme_eab": {
+                "key_id": "bad-kid",
+                "mac_key": bad_secret
+            }
+        },
+        "servers": [{
+            "name": "_",
+            "names": [],
+            "listen": [server.server_addresses[0][0].to_string()],
+            "routes": []
+        }]
+    });
+    let resp = client
+        .post(server.admin_url("/load"))
+        .json(&bad_json)
+        .send()
+        .await
+        .expect("POST /load");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = resp.text().await.unwrap_or_default();
+    assert!(body.contains("base64url"), "unexpected /load body: {body}");
+    assert!(!body.contains(bad_secret), "Admin /load leaked mac_key");
     drop(server);
 }

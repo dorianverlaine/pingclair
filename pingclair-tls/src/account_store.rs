@@ -4,12 +4,14 @@
 //! ACME Account Credential Persistence
 //!
 //! 🔑 Stores the ACME account credentials (account URL + private key) on disk
-//! keyed per ACME directory URL so pointing at staging or a private CA never
-//! reuses another authority's account.
+//! keyed per ACME directory URL — and, when External Account Binding is
+//! configured, per EAB `key_id` — so pointing at staging, a private CA, or a
+//! distinct EAB binding never reuses another account.
 //!
 //! **Layout:**
-//! - Per-directory: `<tls_store>/acme/<issuer_key>/account.json`
-//! - Legacy read fallback (only when the per-directory file is absent):
+//! - Per-directory (no EAB): `<tls_store>/acme/<issuer_key>/account.json`
+//! - Per-directory + EAB: `<tls_store>/acme/<issuer_key>-eab-<sha256[:16]>/account.json`
+//! - Legacy read fallback (only when EAB is unset and the per-directory file is absent):
 //!   - Let's Encrypt Production: `<tls_store>/acme/account.json`
 //!   - Let's Encrypt Staging: `<tls_store>/acme/account.staging.json`
 //!
@@ -20,16 +22,46 @@ use std::path::{Path, PathBuf};
 
 // MARK: - Paths
 
+/// Returns the deterministic storage key segment for `(directory_url, eab_key_id)`.
+///
+/// When `eab_key_id` is `None`, returns [`crate::cert_store::acme_issuer_key`]
+/// unchanged so existing account directories stay valid. When `eab_key_id` is
+/// `Some(kid)`, appends `-eab-<first-16-hex-of-sha256(kid)>` so two EAB
+/// credentials targeting the same directory URL never collide and raw key
+/// identifiers never become unsafe path segments.
+pub fn account_storage_key(
+    directory_url: &str,
+    eab_key_id: Option<&str>,
+) -> Result<String, crate::cert_store::CertStoreError> {
+    let issuer_key = crate::cert_store::acme_issuer_key(directory_url)?;
+    match eab_key_id {
+        None => Ok(issuer_key),
+        Some(key_id) => {
+            let digest = crate::storage::sha256_hex(key_id.as_bytes());
+            Ok(format!("{issuer_key}-eab-{}", &digest[..16]))
+        }
+    }
+}
+
+/// Returns the per-account credentials file for `(directory_url, eab_key_id)`.
+pub fn credentials_path_for_account(
+    store_root: &Path,
+    directory_url: &str,
+    eab_key_id: Option<&str>,
+) -> Result<PathBuf, crate::cert_store::CertStoreError> {
+    let account_key = account_storage_key(directory_url, eab_key_id)?;
+    Ok(store_root
+        .join("acme")
+        .join(account_key)
+        .join("account.json"))
+}
+
 /// Returns the per-directory account credentials file for `directory_url`.
 pub fn credentials_path_for_directory(
     store_root: &Path,
     directory_url: &str,
 ) -> Result<PathBuf, crate::cert_store::CertStoreError> {
-    let issuer_key = crate::cert_store::acme_issuer_key(directory_url)?;
-    Ok(store_root
-        .join("acme")
-        .join(issuer_key)
-        .join("account.json"))
+    credentials_path_for_account(store_root, directory_url, None)
 }
 
 /// Returns the legacy flat credentials path for Let's Encrypt production or staging.
@@ -69,22 +101,34 @@ pub fn load(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+/// Loads credentials for `(directory_url, eab_key_id)`, checking the
+/// per-account file first and falling back to legacy Let's Encrypt paths only
+/// when `eab_key_id` is `None`.
+pub fn load_for_account(
+    store_root: &Path,
+    directory_url: &str,
+    eab_key_id: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, crate::cert_store::CertStoreError> {
+    let primary = credentials_path_for_account(store_root, directory_url, eab_key_id)?;
+    if let Some(json) = load(&primary)? {
+        return Ok(Some((primary, json)));
+    }
+    if eab_key_id.is_none()
+        && let Some(legacy) = legacy_credentials_path(store_root, directory_url)
+        && let Some(json) = load(&legacy)?
+    {
+        return Ok(Some((legacy, json)));
+    }
+    Ok(None)
+}
+
 /// Loads credentials for `directory_url`, checking the per-directory file first
 /// and falling back to the legacy Let's Encrypt file only when appropriate.
 pub fn load_for_directory(
     store_root: &Path,
     directory_url: &str,
 ) -> Result<Option<(PathBuf, String)>, crate::cert_store::CertStoreError> {
-    let primary = credentials_path_for_directory(store_root, directory_url)?;
-    if let Some(json) = load(&primary)? {
-        return Ok(Some((primary, json)));
-    }
-    if let Some(legacy) = legacy_credentials_path(store_root, directory_url)
-        && let Some(json) = load(&legacy)?
-    {
-        return Ok(Some((legacy, json)));
-    }
-    Ok(None)
+    load_for_account(store_root, directory_url, None)
 }
 
 /// Saves the serialized account credentials to disk.
@@ -206,6 +250,42 @@ mod tests {
         assert_eq!(
             std::fs::metadata(acme_dir).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+    }
+
+    #[test]
+    fn eab_key_id_isolates_account_paths_and_skips_legacy_fallback() {
+        let root = Path::new("/tmp/store");
+        let dir_url = "https://acme.example.test/directory";
+        let no_eab = credentials_path_for_account(root, dir_url, None).unwrap();
+        let plain = credentials_path_for_directory(root, dir_url).unwrap();
+        let eab_a = credentials_path_for_account(root, dir_url, Some("kid-alpha")).unwrap();
+        let eab_b = credentials_path_for_account(root, dir_url, Some("kid-beta")).unwrap();
+        let eab_traversal =
+            credentials_path_for_account(root, dir_url, Some("../escape/kid")).unwrap();
+
+        assert_eq!(no_eab, plain);
+        assert_ne!(no_eab, eab_a);
+        assert_ne!(eab_a, eab_b);
+        assert_eq!(
+            eab_traversal.parent().unwrap().parent().unwrap(),
+            root.join("acme")
+        );
+        assert!(!eab_traversal.to_string_lossy().contains("../"));
+        assert!(!eab_traversal.to_string_lossy().contains("kid-alpha"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_prod = dir.path().join("acme/account.json");
+        save(&legacy_prod, r#"{"id":"legacy-prod"}"#).unwrap();
+        assert!(
+            load_for_account(
+                dir.path(),
+                crate::acme::directory::LETS_ENCRYPT_PRODUCTION,
+                Some("kid-alpha"),
+            )
+            .unwrap()
+            .is_none(),
+            "EAB-bound lookup must never reuse a non-EAB legacy account file"
         );
     }
 }

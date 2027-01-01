@@ -7,7 +7,9 @@ use super::args::{
 };
 use crate::caddyfile::parser::ast::*;
 use crate::caddyfile::parser::caddy_ast::Directive;
-use pingclair_core::config::{ClientAuthConfig, ClientAuthMode, DnsProviderConfig, TrustPool};
+use pingclair_core::config::{
+    AcmeEabConfig, ClientAuthConfig, ClientAuthMode, DnsProviderConfig, SecretString, TrustPool,
+};
 
 // MARK: - 🔐 TLS Directive
 
@@ -371,9 +373,193 @@ fn expect_single(d: &Directive, name: &str) -> Result<String, AdapterError> {
     }
 }
 
+/// 🔑 Reads `eab <key_id> <mac_key>` shared by flat `tls { eab ... }` and
+/// `tls { issuer acme { eab ... } }` so both spellings enforce identical syntax.
+fn parse_site_eab(d: &Directive, context: &str) -> Result<AcmeEabConfig, AdapterError> {
+    if d.block.is_some() {
+        return Err(AdapterError::BlockNotAllowed(context.into()));
+    }
+    let [key_id, mac_key] = d.args.as_slice() else {
+        return Err(AdapterError::ArgumentCount(context.into(), 2, d.args.len()));
+    };
+    Ok(AcmeEabConfig {
+        key_id: key_id.clone(),
+        mac_key: SecretString::from(mac_key.as_str()),
+    })
+}
+
+/// 🏛️ Merges `ca` / `dir` into `tls.ca`, rejecting duplicate declarations across
+/// flat `tls` options and `tls { issuer acme { ... } }`.
+fn set_acme_directory(
+    tls: &mut TlsDirective,
+    sub: &Directive,
+    context: &str,
+) -> Result<(), AdapterError> {
+    if sub.block.is_some() {
+        return Err(AdapterError::BlockNotAllowed(context.into()));
+    }
+    if tls.ca.is_some() {
+        return Err(AdapterError::InvalidArgument(
+            context.into(),
+            "a second `ca`/`dir` option is not allowed in the same `tls` block".into(),
+        ));
+    }
+    tls.ca = Some(expect_single(sub, context)?);
+    Ok(())
+}
+
+/// 🔑 Merges `eab` into `tls.eab`, rejecting duplicate declarations across flat
+/// `tls` options and `tls { issuer acme { ... } }`.
+fn set_acme_eab(
+    tls: &mut TlsDirective,
+    sub: &Directive,
+    context: &str,
+) -> Result<(), AdapterError> {
+    if tls.eab.is_some() {
+        return Err(AdapterError::InvalidArgument(
+            context.into(),
+            "a second `eab` option is not allowed in the same `tls` block".into(),
+        ));
+    }
+    tls.eab = Some(parse_site_eab(sub, context)?);
+    Ok(())
+}
+
+/// 🔗 Merges `preferred_chains` into `tls.preferred_chains`, rejecting duplicate
+/// declarations across flat `tls` options and `tls { issuer acme { ... } }`.
+fn set_preferred_chains(
+    tls: &mut TlsDirective,
+    sub: &Directive,
+    context: &str,
+) -> Result<(), AdapterError> {
+    if tls.preferred_chains.is_some() {
+        return Err(AdapterError::InvalidArgument(
+            context.into(),
+            "a second `preferred_chains` option is not allowed in the same `tls` block".into(),
+        ));
+    }
+    tls.preferred_chains = Some(super::options::parse_preferred_chains(sub)?);
+    Ok(())
+}
+
+/// 📧 Merges `email` / `acme_email` into `tls.acme_email`, rejecting duplicate
+/// declarations when `issuer acme` and flat `tls` both specify one.
+fn set_acme_email(
+    tls: &mut TlsDirective,
+    sub: &Directive,
+    context: &str,
+    reject_duplicate: bool,
+) -> Result<(), AdapterError> {
+    if sub.block.is_some() {
+        return Err(AdapterError::BlockNotAllowed(context.into()));
+    }
+    if reject_duplicate && tls.acme_email.is_some() {
+        return Err(AdapterError::InvalidArgument(
+            context.into(),
+            "a second `email`/`acme_email` option is not allowed in the same `tls` block".into(),
+        ));
+    }
+    tls.acme_email = Some(expect_single(sub, context)?);
+    Ok(())
+}
+
+/// 🏛️ Parses the supported Caddy-standard `tls { issuer acme { ... } }` subset,
+/// converging directly into the same `TlsDirective` fields used by flat `tls`
+/// options.
+///
+/// Kept as one self-contained `match` so future ACME challenge controls
+/// (e.g. `disable_http_challenge`, `disable_tlsalpn_challenge`, `alt_tlsalpn_port`)
+/// attach cleanly here.
+fn parse_acme_issuer_block(
+    d: &Directive,
+    tls: &mut TlsDirective,
+    flat_ca_roots: bool,
+    issuer_ca_roots: &mut bool,
+) -> Result<(), AdapterError> {
+    let Some(module) = d.args.first() else {
+        return Err(AdapterError::ArgumentCount("tls issuer".into(), 1, 0));
+    };
+    if module != "acme" {
+        return Err(AdapterError::UnsupportedFeature(
+            format!("tls issuer {module}"),
+            "Pingclair only implements the `acme` issuer module".into(),
+        ));
+    }
+    if d.args.len() > 1 {
+        return Err(AdapterError::ArgumentCount(
+            "tls issuer acme".into(),
+            1,
+            d.args.len(),
+        ));
+    }
+
+    let Some(block) = &d.block else {
+        return Ok(());
+    };
+
+    for sub in &block.directives {
+        match sub.name.as_str() {
+            "dir" | "ca" => set_acme_directory(tls, sub, "tls issuer acme dir")?,
+            "eab" => set_acme_eab(tls, sub, "tls issuer acme eab")?,
+            "email" => set_acme_email(tls, sub, "tls issuer acme email", true)?,
+            "trusted_roots" => {
+                if sub.block.is_some() {
+                    return Err(AdapterError::BlockNotAllowed(
+                        "tls issuer acme trusted_roots".into(),
+                    ));
+                }
+                if sub.args.is_empty() {
+                    return Err(AdapterError::ArgumentCount(
+                        "tls issuer acme trusted_roots".into(),
+                        1,
+                        0,
+                    ));
+                }
+                if flat_ca_roots {
+                    return Err(AdapterError::InvalidArgument(
+                        "tls issuer acme trusted_roots".into(),
+                        "cannot combine flat `ca_root` with `issuer acme { trusted_roots ... }`"
+                            .into(),
+                    ));
+                }
+                *issuer_ca_roots = true;
+                tls.ca_roots.extend(sub.args.iter().cloned());
+            }
+            "ca_root" => {
+                if sub.block.is_some() {
+                    return Err(AdapterError::BlockNotAllowed(
+                        "tls issuer acme ca_root".into(),
+                    ));
+                }
+                if flat_ca_roots {
+                    return Err(AdapterError::InvalidArgument(
+                        "tls issuer acme ca_root".into(),
+                        "cannot combine flat `ca_root` with `issuer acme { ca_root ... }`".into(),
+                    ));
+                }
+                *issuer_ca_roots = true;
+                tls.ca_roots
+                    .push(expect_single(sub, "tls issuer acme ca_root")?);
+            }
+            "preferred_chains" => {
+                set_preferred_chains(tls, sub, "tls issuer acme preferred_chains")?;
+            }
+            other => {
+                return Err(AdapterError::UnknownDirective(format!(
+                    "tls issuer acme: {other}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 🔐 Adapts the supported downstream TLS directive forms.
 pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, AdapterError> {
     let mut tls = TlsDirective::default();
+    let mut saw_issuer = false;
+    let mut flat_ca_roots = false;
+    let mut issuer_ca_roots = false;
 
     // 📧 Positional arguments mean the same with and without a block, so they
     // are read once. A single argument containing `@` is the ACME account
@@ -421,37 +607,43 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
             match sub.name.as_str() {
                 "cert" => tls.cert = sub.args.first().cloned(),
                 "key" => tls.key = sub.args.first().cloned(),
-                "acme_email" | "email" => tls.acme_email = sub.args.first().cloned(),
-                // 🏛️ Per-site ACME directory URL overriding global `acme_ca`.
-                "ca" => {
-                    if sub.block.is_some() {
-                        return Err(AdapterError::BlockNotAllowed("tls ca".into()));
-                    }
-                    if tls.ca.is_some() {
-                        return Err(AdapterError::InvalidArgument(
-                            "tls ca".into(),
-                            "a second `ca` option is not allowed in the same `tls` block".into(),
-                        ));
-                    }
-                    tls.ca = Some(expect_single(sub, "tls ca")?);
+                "acme_email" | "email" => {
+                    set_acme_email(&mut tls, sub, "tls email", saw_issuer)?;
                 }
+                // 🏛️ Per-site ACME directory URL overriding global `acme_ca`.
+                "ca" => set_acme_directory(&mut tls, sub, "tls ca")?,
+                // 🔑 Per-site ACME External Account Binding credentials.
+                "eab" => set_acme_eab(&mut tls, sub, "tls eab")?,
                 // 🔐 Per-site PEM root bundle(s) overriding global `acme_ca_root`.
                 // Repeatable per Caddy v2.11.4 `builtins.go:458`.
                 "ca_root" => {
                     if sub.block.is_some() {
                         return Err(AdapterError::BlockNotAllowed("tls ca_root".into()));
                     }
+                    if issuer_ca_roots {
+                        return Err(AdapterError::InvalidArgument(
+                            "tls ca_root".into(),
+                            "cannot combine flat `ca_root` with `issuer acme { trusted_roots ... }`"
+                                .into(),
+                        ));
+                    }
+                    flat_ca_roots = true;
                     tls.ca_roots.push(expect_single(sub, "tls ca_root")?);
                 }
                 // 🔗 Per-site ACME alternate-chain preference overriding global `preferred_chains`.
                 "preferred_chains" => {
-                    if tls.preferred_chains.is_some() {
+                    set_preferred_chains(&mut tls, sub, "tls preferred_chains")?;
+                }
+                // 🏛️ Caddy-standard `tls { issuer acme { ... } }` subset.
+                "issuer" => {
+                    if saw_issuer {
                         return Err(AdapterError::InvalidArgument(
-                            "tls preferred_chains".into(),
-                            "a second `preferred_chains` option is not allowed in the same `tls` block".into(),
+                            "tls issuer".into(),
+                            "only one `issuer` directive is allowed in the same `tls` block".into(),
                         ));
                     }
-                    tls.preferred_chains = Some(super::options::parse_preferred_chains(sub)?);
+                    saw_issuer = true;
+                    parse_acme_issuer_block(sub, &mut tls, flat_ca_roots, &mut issuer_ca_roots)?;
                 }
                 "auto" => tls.auto = true,
                 "internal" => {
@@ -579,6 +771,8 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
             || tls.acme_email.is_some()
             || tls.dns_challenge.is_some()
             || tls.ca.is_some()
+            || tls.eab.is_some()
+            || saw_issuer
             || !tls.ca_roots.is_empty()
             || tls.preferred_chains.is_some())
     {
@@ -587,6 +781,12 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
             "internal cannot be combined with auto, cert/key, an ACME email, ACME issuer options, or DNS-01 options"
                 .into(),
         ));
+    }
+
+    // 🏛️ A bare `tls { issuer acme }` implies automatic public issuance when
+    // neither a manual certificate nor `internal` is configured.
+    if saw_issuer && tls.cert.is_none() && !tls.internal {
+        tls.auto = true;
     }
 
     Ok(tls)
@@ -618,12 +818,14 @@ pub(super) fn is_tls_option(name: &str) -> bool {
 }
 
 /// 🧾 Every `tls { … }` option this crate implements.
-const SUPPORTED_TLS_OPTIONS: [&str; 21] = [
+const SUPPORTED_TLS_OPTIONS: [&str; 23] = [
     "cert",
     "key",
     "acme_email",
     "email",
     "ca",
+    "eab",
+    "issuer",
     "ca_root",
     "preferred_chains",
     "auto",
@@ -646,15 +848,13 @@ const SUPPORTED_TLS_OPTIONS: [&str; 21] = [
 ///
 /// 📌 A table rather than a `matches!` keeps recognition explicit and makes the
 /// refusal path easy to audit when the supported surface changes.
-const RECOGNISED_TLS_OPTIONS: [&str; 13] = [
+const RECOGNISED_TLS_OPTIONS: [&str; 11] = [
     "protocols",
     "ciphers",
     "curves",
     "alpn",
     "load",
     "key_type",
-    "eab",
-    "issuer",
     "get_certificate",
     "on_demand",
     "reuse_private_keys",

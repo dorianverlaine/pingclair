@@ -18,7 +18,7 @@ pub use http::load_trust_roots;
 
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType as AcmeChallengeType,
-    Identifier, NewAccount, NewOrder, OrderStatus,
+    ExternalAccountKey, Identifier, NewAccount, NewOrder, OrderStatus,
 };
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -589,6 +589,45 @@ impl CertificateIssuer for IssuerPolicy {
     }
 }
 
+/// 🔑 Validated ACME External Account Binding credentials (RFC 8555 §7.3.4).
+///
+/// `Debug` redacts `mac_key` so formatting an enclosing config or error never
+/// leaks the HMAC secret.
+#[derive(Clone)]
+pub struct AcmeEabCredentials {
+    pub key_id: String,
+    mac_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for AcmeEabCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AcmeEabCredentials")
+            .field("key_id", &self.key_id)
+            .field("mac_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl AcmeEabCredentials {
+    /// Builds validated EAB credentials from a non-empty `key_id` and raw
+    /// (already base64url-decoded) HMAC-SHA256 `mac_key` bytes.
+    pub fn new(key_id: impl Into<String>, mac_key: Vec<u8>) -> Result<Self, AcmeError> {
+        let key_id = key_id.into();
+        if key_id.trim().is_empty() {
+            return Err(AcmeError::Account("EAB `key_id` must not be empty".into()));
+        }
+        if mac_key.is_empty() {
+            return Err(AcmeError::Account("EAB `mac_key` must not be empty".into()));
+        }
+        Ok(Self { key_id, mac_key })
+    }
+
+    pub(crate) fn to_external_account_key(&self) -> ExternalAccountKey {
+        ExternalAccountKey::new(self.key_id.clone(), &self.mac_key)
+    }
+}
+
 /// The high-level client for ACME operations.
 pub struct AcmeClient {
     /// 🌐 ACME directory URL (Let's Encrypt production/staging or custom CA).
@@ -596,6 +635,9 @@ pub struct AcmeClient {
 
     /// Contact email for account registration and expiration notices.
     email: Option<String>,
+
+    /// 🔑 Optional External Account Binding credentials for `newAccount`.
+    eab: Option<AcmeEabCredentials>,
 
     /// Root directory of the TLS store where the ACME account credentials
     /// are persisted. When `None`, the account is not persisted.
@@ -630,6 +672,7 @@ impl AcmeClient {
         Self {
             directory_url: directory_url.into(),
             email: None,
+            eab: None,
             account_store_root: None,
             account_storage: None,
             trust_roots: None,
@@ -641,6 +684,12 @@ impl AcmeClient {
     /// Sets the contact email.
     pub fn with_email(mut self, email: impl Into<String>) -> Self {
         self.email = Some(email.into());
+        self
+    }
+
+    /// 🔑 Sets External Account Binding credentials for new account registration.
+    pub fn with_eab(mut self, eab: AcmeEabCredentials) -> Self {
+        self.eab = Some(eab);
         self
     }
 
@@ -883,15 +932,16 @@ impl AcmeClient {
                 .await;
         }
 
+        let eab_key_id = self.eab.as_ref().map(|eab| eab.key_id.as_str());
         let primary_path = match &self.account_store_root {
             Some(root) => Some(
-                crate::account_store::credentials_path_for_directory(root, directory_url)
+                crate::account_store::credentials_path_for_account(root, directory_url, eab_key_id)
                     .map_err(|e| AcmeError::Account(format!("Invalid ACME directory key: {e}")))?,
             ),
             None => None,
         };
 
-        // 🔒 Serialize load/register per directory file so concurrent orders
+        // 🔒 Serialize load/register per account file so concurrent orders
         // do not register duplicate accounts against the authority.
         let path_lock = primary_path.as_ref().map(|path| {
             let mut locks = self.account_locks.lock();
@@ -906,9 +956,9 @@ impl AcmeClient {
             None => None,
         };
 
-        // 1. Try to restore persisted credentials for this directory.
+        // 1. Try to restore persisted credentials for this directory (and EAB key ID).
         if let Some(root) = &self.account_store_root {
-            match crate::account_store::load_for_directory(root, directory_url) {
+            match crate::account_store::load_for_account(root, directory_url, eab_key_id) {
                 Ok(Some((loaded_path, json))) => {
                     let stored_directory = serde_json::from_str::<serde_json::Value>(&json)
                         .ok()
@@ -1000,10 +1050,18 @@ impl AcmeClient {
             only_return_existing: false,
         };
 
+        let external_account = self
+            .eab
+            .as_ref()
+            .map(AcmeEabCredentials::to_external_account_key);
         let builder = Account::builder_with_http(Box::new(http.clone()));
 
         let (account, credentials) = builder
-            .create(&new_account, directory_url.to_string(), None)
+            .create(
+                &new_account,
+                directory_url.to_string(),
+                external_account.as_ref(),
+            )
             .await
             .map_err(|e| AcmeError::Account(format!("Registration failed: {e}")))?;
 
@@ -1034,10 +1092,11 @@ impl AcmeClient {
         http: &http::AcmeHttpClient,
         backend: Arc<dyn crate::storage::StorageBackend>,
     ) -> Result<(Account, AccountCredentials), AcmeError> {
-        let issuer_key = crate::cert_store::acme_issuer_key(directory_url)
+        let eab_key_id = self.eab.as_ref().map(|eab| eab.key_id.as_str());
+        let account_key = crate::account_store::account_storage_key(directory_url, eab_key_id)
             .map_err(|e| AcmeError::Account(format!("Invalid ACME directory key: {e}")))?;
-        let key = format!("acme/{issuer_key}/account.json");
-        let lock_name = format!("account/{issuer_key}");
+        let key = format!("acme/{account_key}/account.json");
+        let lock_name = format!("account/{account_key}");
 
         let remote_lock = backend
             .lock(&lock_name, crate::storage::DEFAULT_LOCK_TTL)
@@ -1105,9 +1164,17 @@ impl AcmeClient {
                 terms_of_service_agreed: true,
                 only_return_existing: false,
             };
+            let external_account = self
+                .eab
+                .as_ref()
+                .map(AcmeEabCredentials::to_external_account_key);
             let builder = Account::builder_with_http(Box::new(http.clone()));
             let (account, credentials) = builder
-                .create(&new_account, directory_url.to_string(), None)
+                .create(
+                    &new_account,
+                    directory_url.to_string(),
+                    external_account.as_ref(),
+                )
                 .await
                 .map_err(|e| AcmeError::Account(format!("Registration failed: {e}")))?;
 
@@ -1575,6 +1642,177 @@ mod tests {
         assert_eq!(
             policy.solver_for("b.example.com").challenge_type,
             ChallengeType::Dns01
+        );
+    }
+
+    #[test]
+    fn eab_credentials_redact_mac_key_in_debug_and_reject_empty() {
+        let creds = AcmeEabCredentials::new("kid-1", b"super-secret-hmac-bytes".to_vec())
+            .expect("valid credentials");
+        let rendered = format!("{creds:?}");
+        assert!(rendered.contains("kid-1"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+
+        assert!(AcmeEabCredentials::new("   ", b"abc".to_vec()).is_err());
+        assert!(AcmeEabCredentials::new("kid", Vec::new()).is_err());
+    }
+
+    /// 🔐 Verifies RFC 8555 §7.3.4 `externalAccountBinding` JWS emitted during
+    /// `AccountBuilder::create`: HS256 protected header with `kid` and `url`,
+    /// no `nonce`, payload matching the outer account JWK, and a valid
+    /// HMAC-SHA256 signature computed with the decoded `mac_key`.
+    #[tokio::test]
+    async fn new_account_jws_carries_valid_hs256_external_account_binding() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use http_body_util::BodyExt as _;
+
+        const DIR_URL: &str = "https://acme.example.test/directory";
+        const NONCE_URL: &str = "https://acme.example.test/new-nonce";
+        const NEW_ACCOUNT_URL: &str = "https://acme.example.test/new-account";
+        const KEY_ID: &str = "eab-test-kid";
+        const MAC_KEY: &[u8] = b"test-mac-key-for-rfc8555-eab";
+
+        struct MockEabHttp {
+            captured_new_account: Arc<parking_lot::Mutex<Option<String>>>,
+        }
+
+        impl HttpClient for MockEabHttp {
+            fn request(
+                &self,
+                request: hyper::Request<BodyWrapper<Bytes>>,
+            ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>>
+            {
+                let target = request.uri().to_string();
+                let captured = Arc::clone(&self.captured_new_account);
+                Box::pin(async move {
+                    let (status, location, body) = match target.as_str() {
+                        DIR_URL => (
+                            200,
+                            None,
+                            serde_json::json!({
+                                "newNonce": NONCE_URL,
+                                "newAccount": NEW_ACCOUNT_URL,
+                                "newOrder": "https://acme.example.test/new-order",
+                                "revokeCert": "https://acme.example.test/revoke-cert"
+                            })
+                            .to_string(),
+                        ),
+                        NONCE_URL => (200, None, String::new()),
+                        NEW_ACCOUNT_URL => {
+                            let bytes = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("collect body")
+                                .to_bytes();
+                            *captured.lock() =
+                                Some(String::from_utf8(bytes.to_vec()).expect("utf8 jws"));
+                            (
+                                201,
+                                Some("https://acme.example.test/acct/1"),
+                                r#"{"status":"valid","orders":"https://acme.example.test/acct/1/orders"}"#
+                                    .to_string(),
+                            )
+                        }
+                        unexpected => panic!("unexpected mock ACME request to {unexpected}"),
+                    };
+
+                    let mut response = hyper::Response::builder()
+                        .status(status)
+                        .header("replay-nonce", "nonce-1");
+                    if let Some(location) = location {
+                        response = response.header("location", location);
+                    }
+                    Ok(BytesResponse::from(
+                        response
+                            .body(http_body_util::Full::new(Bytes::from(body)))
+                            .expect("mock response"),
+                    ))
+                })
+            }
+        }
+
+        let captured = Arc::new(parking_lot::Mutex::new(None));
+        let http = MockEabHttp {
+            captured_new_account: Arc::clone(&captured),
+        };
+        let eab = AcmeEabCredentials::new(KEY_ID, MAC_KEY.to_vec()).expect("valid eab");
+        let eab_key = eab.to_external_account_key();
+        let new_account = NewAccount {
+            contact: &["mailto:ops@example.test"],
+            terms_of_service_agreed: true,
+            only_return_existing: false,
+        };
+
+        let _ = Account::builder_with_http(Box::new(http))
+            .create(&new_account, DIR_URL.to_string(), Some(&eab_key))
+            .await
+            .expect("account registration with EAB must succeed");
+
+        let raw_jws = captured
+            .lock()
+            .take()
+            .expect("mock server must receive newAccount JWS");
+        let outer: serde_json::Value = serde_json::from_str(&raw_jws).expect("outer JWS JSON");
+
+        let outer_protected_b64 = outer["protected"].as_str().expect("outer protected");
+        let outer_protected: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(outer_protected_b64)
+                .expect("outer protected b64"),
+        )
+        .expect("outer protected json");
+        let account_jwk = &outer_protected["jwk"];
+        assert!(account_jwk.is_object(), "outer protected must carry jwk");
+
+        let outer_payload_b64 = outer["payload"].as_str().expect("outer payload");
+        let outer_payload: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(outer_payload_b64)
+                .expect("outer payload b64"),
+        )
+        .expect("outer payload json");
+        let binding = &outer_payload["externalAccountBinding"];
+        assert!(binding.is_object(), "newAccount payload must carry EAB");
+
+        let eab_protected_b64 = binding["protected"].as_str().expect("eab protected");
+        let eab_payload_b64 = binding["payload"].as_str().expect("eab payload");
+        let eab_sig_b64 = binding["signature"].as_str().expect("eab signature");
+
+        let eab_protected: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(eab_protected_b64)
+                .expect("eab protected b64"),
+        )
+        .expect("eab protected json");
+        assert_eq!(eab_protected["alg"], "HS256");
+        assert_eq!(eab_protected["kid"], KEY_ID);
+        assert_eq!(eab_protected["url"], NEW_ACCOUNT_URL);
+        assert!(
+            eab_protected.get("nonce").is_none(),
+            "RFC 8555 §7.3.4 forbids nonce in EAB protected header"
+        );
+
+        let eab_payload: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(eab_payload_b64)
+                .expect("eab payload b64"),
+        )
+        .expect("eab payload json");
+        assert_eq!(
+            &eab_payload, account_jwk,
+            "EAB payload must equal the outer account JWK"
+        );
+
+        let signing_input = format!("{eab_protected_b64}.{eab_payload_b64}");
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, MAC_KEY);
+        let expected_tag = ring::hmac::sign(&hmac_key, signing_input.as_bytes());
+        assert_eq!(
+            eab_sig_b64,
+            URL_SAFE_NO_PAD.encode(expected_tag.as_ref()),
+            "EAB signature must be a valid HS256 HMAC over protected.payload"
         );
     }
 }

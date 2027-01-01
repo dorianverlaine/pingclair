@@ -140,6 +140,8 @@ pub struct GlobalBlock {
     pub default_bind: Vec<String>,
     /// 🏛️ Default ACME directory URL (`acme_ca <directory_url>`).
     pub acme_ca: Option<String>,
+    /// 🔑 Default ACME External Account Binding credentials (`acme_eab { ... }`).
+    pub acme_eab: Option<pingclair_core::config::AcmeEabConfig>,
     /// 🔐 PEM root bundle for verifying the ACME server (`acme_ca_root <pem_file>`).
     pub acme_ca_root: Option<String>,
     /// 🔗 The issuer chain an operator prefers (`preferred_chains`).
@@ -393,6 +395,10 @@ pub struct TlsDirective {
 
     /// 🏛️ Per-site ACME directory URL (`tls { ca <directory_url> }`).
     pub ca: Option<String>,
+
+    /// 🔑 Per-site ACME External Account Binding credentials
+    /// (`tls { eab <key_id> <mac_key> }` or `tls { issuer acme { eab ... } }`).
+    pub eab: Option<pingclair_core::config::AcmeEabConfig>,
 
     /// 🔐 Per-site PEM root bundle(s) for verifying the ACME server (`tls { ca_root <pem_file> }`).
     pub ca_roots: Vec<String>,

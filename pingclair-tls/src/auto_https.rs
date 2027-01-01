@@ -44,6 +44,8 @@ pub struct SiteAcmeIssuerConfig {
     pub directory_url: String,
     /// Optional ACME contact email for this site.
     pub email: Option<String>,
+    /// Optional External Account Binding credentials for this site.
+    pub eab: Option<crate::acme::AcmeEabCredentials>,
     /// Optional PEM root bundle paths replacing WebPKI roots for this site's CA.
     pub ca_roots: Vec<std::path::PathBuf>,
     /// Optional alternate-chain selection preference for this site.
@@ -74,6 +76,9 @@ pub struct AutoHttpsConfig {
 
     /// Email used for ACME account registration and expiry notices.
     pub email: Option<String>,
+
+    /// 🔑 Optional External Account Binding credentials for the default ACME issuer.
+    pub eab: Option<crate::acme::AcmeEabCredentials>,
 
     /// How often to scan for certificates needing renewal.
     pub renewal_interval: Duration,
@@ -119,6 +124,7 @@ impl Default for AutoHttpsConfig {
             preferred_chains: None,
             site_issuers: HashMap::new(),
             email: None,
+            eab: None,
             renewal_interval: Duration::from_secs(12 * 60 * 60), // Check every 12 hours
             renewal_window_ratio: crate::acme::DEFAULT_RENEWAL_WINDOW_RATIO,
             renewal_windows: std::collections::HashMap::new(),
@@ -390,6 +396,7 @@ impl AutoHttps {
         let make_client =
             |directory_url: &str,
              email: Option<&str>,
+             eab: Option<&crate::acme::AcmeEabCredentials>,
              roots: Option<Arc<rustls::RootCertStore>>,
              preferred: Option<&crate::acme::ChainPreference>| {
                 let mut client = AcmeClient::with_directory_url(directory_url)
@@ -401,6 +408,9 @@ impl AutoHttps {
                 }
                 if let Some(email) = email {
                     client = client.with_email(email);
+                }
+                if let Some(eab) = eab {
+                    client = client.with_eab(eab.clone());
                 }
                 if let Some(roots) = roots {
                     client = client.with_trust_roots(roots);
@@ -420,6 +430,7 @@ impl AutoHttps {
         let default_client = make_client(
             default_url,
             config.email.as_deref(),
+            config.eab.as_ref(),
             default_roots,
             config.preferred_chains.as_ref(),
         );
@@ -430,6 +441,7 @@ impl AutoHttps {
             let client = make_client(
                 &site.directory_url,
                 site.email.as_deref(),
+                site.eab.as_ref(),
                 roots,
                 site.preferred_chains.as_ref(),
             );

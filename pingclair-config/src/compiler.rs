@@ -370,9 +370,12 @@ fn compile_global(global: &GlobalBlock, config: &mut PingclairConfig) -> Compile
     if !global.default_bind.is_empty() {
         config.global.default_bind = global.default_bind.clone();
     }
-    // 🏛️ Custom ACME directory URL and root CA bundle.
+    // 🏛️ Custom ACME directory URL, External Account Binding, and root CA bundle.
     if let Some(ca) = &global.acme_ca {
         config.global.acme_ca = Some(ca.clone());
+    }
+    if let Some(eab) = &global.acme_eab {
+        config.global.acme_eab = Some(eab.clone());
     }
     if let Some(ca_root) = &global.acme_ca_root {
         config.global.acme_ca_root = Some(ca_root.clone());
@@ -697,6 +700,9 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         if tls.ca.is_some() {
             merged.ca = tls.ca.clone();
         }
+        if tls.eab.is_some() {
+            merged.eab = tls.eab.clone();
+        }
         if !tls.ca_roots.is_empty() {
             merged.ca_roots = tls.ca_roots.clone();
         }
@@ -732,6 +738,7 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         // `internal` is configured.
         if (merged.acme_email.is_some()
             || merged.ca.is_some()
+            || merged.eab.is_some()
             || !merged.ca_roots.is_empty()
             || merged.preferred_chains.is_some()
             || merged.dns_challenge.is_some())
@@ -1316,11 +1323,41 @@ pub fn jwt_token_headers(config: &PingclairConfig) -> Vec<String> {
 
 // 📡 DNS-01 providers and challenge settings are validated in `crate::dns_providers`.
 
+/// 🔑 Validates an ACME External Account Binding config across both
+/// Pingclairfile and Admin JSON `/load` paths without echoing `mac_key`.
+fn validate_acme_eab(
+    field: &str,
+    eab: &pingclair_core::config::AcmeEabConfig,
+) -> CompileResult<()> {
+    if eab.key_id.trim().is_empty() {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}.key_id` must not be empty"),
+        });
+    }
+    if eab.mac_key.expose() == pingclair_core::config::SecretString::REDACTED {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "`{field}.mac_key` cannot be the redacted placeholder `{}`",
+                pingclair_core::config::SecretString::REDACTED
+            ),
+        });
+    }
+    if let Err(reason) = eab.decode_mac_key() {
+        return Err(CompileError::InvalidServer {
+            message: format!("`{field}.mac_key` {reason}"),
+        });
+    }
+    Ok(())
+}
+
 /// 🏛️ Validates global and per-site ACME issuer options across both the
 /// Pingclairfile and Admin JSON `/load` paths.
 fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
     if let Some(url) = config.global.acme_ca.as_deref() {
         validate_acme_directory_url("acme_ca", url)?;
+    }
+    if let Some(eab) = &config.global.acme_eab {
+        validate_acme_eab("acme_eab", eab)?;
     }
     if let Some(root) = config.global.acme_ca_root.as_deref() {
         validate_ca_root_path("acme_ca_root", root)?;
@@ -1331,6 +1368,7 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
 
     type EffectiveIssuer<'a> = (
         &'a str,
+        Option<&'a pingclair_core::config::AcmeEabConfig>,
         Vec<&'a str>,
         Option<&'a str>,
         Option<&'a pingclair_core::config::PreferredChains>,
@@ -1349,6 +1387,9 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
         if let Some(url) = tls.ca.as_deref() {
             validate_acme_directory_url("tls.ca", url)?;
         }
+        if let Some(eab) = &tls.eab {
+            validate_acme_eab("tls.eab", eab)?;
+        }
         for root in &tls.ca_roots {
             validate_ca_root_path("tls.ca_roots", root)?;
         }
@@ -1357,6 +1398,7 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
         }
         if tls.internal
             && (tls.ca.is_some()
+                || tls.eab.is_some()
                 || !tls.ca_roots.is_empty()
                 || tls.preferred_chains.is_some()
                 || tls.acme_email.is_some()
@@ -1364,7 +1406,7 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
         {
             return Err(CompileError::InvalidServer {
                 message: "`tls.internal` cannot be combined with ACME issuer options \
-                          (`ca`, `ca_roots`, `preferred_chains`, `acme_email`, or `dns_challenge`)"
+                          (`ca`, `eab`, `ca_roots`, `preferred_chains`, `acme_email`, or `dns_challenge`)"
                     .to_string(),
             });
         }
@@ -1384,11 +1426,18 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
             .as_deref()
             .or(config.global.acme_ca.as_deref())
             .unwrap_or(LETS_ENCRYPT_PRODUCTION_DIRECTORY);
-        // Only inherit `global.acme_ca_root` when the site stays on the global
-        // ACME directory; overriding `tls.ca` to another authority without
-        // `ca_root` uses default WebPKI roots.
+        // Only inherit `global.acme_ca_root` and `global.acme_eab` when the
+        // site stays on the global ACME directory; overriding `tls.ca` to
+        // another authority without `ca_root`/`eab` uses WebPKI roots and no EAB.
         let overrides_global_ca =
             tls.ca.is_some() && tls.ca.as_deref() != config.global.acme_ca.as_deref();
+        let effective_eab = if tls.eab.is_some() {
+            tls.eab.as_ref()
+        } else if overrides_global_ca {
+            None
+        } else {
+            config.global.acme_eab.as_ref()
+        };
         let mut effective_roots: Vec<&str> = if !tls.ca_roots.is_empty() {
             tls.ca_roots.iter().map(String::as_str).collect()
         } else if overrides_global_ca {
@@ -1405,6 +1454,7 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
             .or(config.global.preferred_chains.as_ref());
         let candidate: EffectiveIssuer<'_> = (
             effective_ca,
+            effective_eab,
             effective_roots,
             effective_email,
             effective_chains,
@@ -6597,7 +6647,7 @@ mod tests {
     /// conflicting values are refused on both Pingclairfile and JSON paths.
     #[test]
     fn acme_issuer_options_validate_and_fail_closed() {
-        use pingclair_core::config::{PreferredChains, ServerConfig, TlsConfig};
+        use pingclair_core::config::{AcmeEabConfig, PreferredChains, ServerConfig, TlsConfig};
 
         let mut config = PingclairConfig::default();
         config.global.allow_empty = true;
@@ -6663,6 +6713,125 @@ mod tests {
             validate_config(&mixed_internal).is_err(),
             "tls.internal combined with tls.ca must be refused in validate_config"
         );
+
+        let mut internal_with_eab = PingclairConfig::default();
+        internal_with_eab.servers.push(ServerConfig {
+            name: Some("internal-eab.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                internal: true,
+                eab: Some(AcmeEabConfig {
+                    key_id: "kid-1".to_string(),
+                    mac_key: "dGVzdC1tYWMta2V5".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&internal_with_eab).is_err(),
+            "tls.internal combined with tls.eab must be refused in validate_config"
+        );
+
+        // Valid unpadded and padded base64url pass; invalid values fail closed without echoing mac_key.
+        for valid_key in ["dGVzdC1tYWMta2V5LWZvci1leGFtcGxl", "YWJjZA==", "YWI="] {
+            let mut candidate = PingclairConfig::default();
+            candidate.global.allow_empty = true;
+            candidate.global.acme_eab = Some(AcmeEabConfig {
+                key_id: "kid-ok".to_string(),
+                mac_key: valid_key.into(),
+            });
+            assert!(
+                validate_config(&candidate).is_ok(),
+                "expected valid base64url EAB key {valid_key:?} to pass"
+            );
+        }
+        for bad_key in [
+            "",
+            "!!!not-base64!!!",
+            "abc+def/ghi=",
+            "YWJj=",
+            "YWJj===",
+            "YWJj\n",
+            "[redacted]",
+        ] {
+            let mut candidate = PingclairConfig::default();
+            candidate.global.acme_eab = Some(AcmeEabConfig {
+                key_id: "kid-bad".to_string(),
+                mac_key: bad_key.into(),
+            });
+            let err = validate_config(&candidate)
+                .expect_err(&format!("expected refusal for global mac_key={bad_key:?}"))
+                .to_string();
+            if !bad_key.is_empty() && bad_key != "[redacted]" {
+                assert!(!err.contains(bad_key), "error leaked mac_key: {err}");
+            }
+
+            let mut site_candidate = PingclairConfig::default();
+            site_candidate.servers.push(ServerConfig {
+                name: Some("eab.sandbox.test".to_string()),
+                tls: Some(TlsConfig {
+                    auto: true,
+                    eab: Some(AcmeEabConfig {
+                        key_id: "kid-bad".to_string(),
+                        mac_key: bad_key.into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let site_err = validate_config(&site_candidate)
+                .expect_err(&format!("expected refusal for site mac_key={bad_key:?}"))
+                .to_string();
+            if !bad_key.is_empty() && bad_key != "[redacted]" {
+                assert!(
+                    !site_err.contains(bad_key),
+                    "error leaked mac_key: {site_err}"
+                );
+            }
+        }
+        let mut empty_kid = PingclairConfig::default();
+        empty_kid.global.acme_eab = Some(AcmeEabConfig {
+            key_id: "   ".to_string(),
+            mac_key: "YWJj".into(),
+        });
+        assert!(validate_config(&empty_kid).is_err());
+
+        // Conflicting EAB across two server blocks for the same host must fail.
+        let mut conflicting_eab = PingclairConfig::default();
+        conflicting_eab.servers.push(ServerConfig {
+            name: Some("eab-dup.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                eab: Some(AcmeEabConfig {
+                    key_id: "kid-a".to_string(),
+                    mac_key: "YWJj".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        conflicting_eab.servers.push(ServerConfig {
+            name: Some("eab-dup.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                eab: Some(AcmeEabConfig {
+                    key_id: "kid-b".to_string(),
+                    mac_key: "ZGVm".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(validate_config(&conflicting_eab).is_err());
+
+        let redacted_dbg = format!(
+            "{:?}",
+            AcmeEabConfig {
+                key_id: "kid-dbg".to_string(),
+                mac_key: "super-secret-mac".into(),
+            }
+        );
+        assert!(!redacted_dbg.contains("super-secret-mac"), "{redacted_dbg}");
 
         let mut conflicting = PingclairConfig::default();
         conflicting.servers.push(ServerConfig {

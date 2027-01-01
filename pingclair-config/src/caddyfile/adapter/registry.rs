@@ -484,6 +484,7 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("acme_ca"),
     implemented("acme_ca_root"),
     implemented("acme_dns"),
+    implemented("acme_eab"),
     implemented("admin"),
     implemented("allow_empty"),
     implemented("auto_https"),
@@ -531,7 +532,6 @@ pub(super) static GLOBAL_OPTIONS: &[Spec] = &[
     implemented("tls_resolvers"),
     implemented("trusted_proxies"),
     // MARK: - Recognised, not implemented
-    recognised("acme_eab"),
     recognised("cert_issuer"),
     recognised("cert_lifetime"),
     recognised("ech"),

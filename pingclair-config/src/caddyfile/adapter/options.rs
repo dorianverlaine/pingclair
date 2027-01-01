@@ -512,6 +512,17 @@ pub(super) fn adapt_global(d: Directive) -> Result<GlobalBlock, AdapterError> {
                     }
                     global.acme_ca = Some(url.clone());
                 }
+                // 🔑 `acme_eab { key_id <id>; mac_key <key> }` binds new ACME
+                // accounts using RFC 8555 §7.3.4 External Account Binding.
+                "acme_eab" => {
+                    if global.acme_eab.is_some() {
+                        return Err(AdapterError::InvalidArgument(
+                            "acme_eab".into(),
+                            "a second `acme_eab` global option is not allowed".into(),
+                        ));
+                    }
+                    global.acme_eab = Some(parse_acme_eab_global(&sub)?);
+                }
                 // 🔐 `acme_ca_root <pem_file>` trusts a custom PEM root bundle
                 // when connecting to the ACME server.
                 "acme_ca_root" => {
@@ -1431,6 +1442,81 @@ fn parse_proxy_protocol_options(block: &Block) -> Result<(), AdapterError> {
         }
     }
     Ok(())
+}
+
+/// 🔑 Reads the global `acme_eab { key_id <id>; mac_key <key> }` block.
+fn parse_acme_eab_global(
+    directive: &Directive,
+) -> Result<pingclair_core::config::AcmeEabConfig, AdapterError> {
+    if !directive.args.is_empty() {
+        return Err(AdapterError::ArgumentCount(
+            "acme_eab".into(),
+            0,
+            directive.args.len(),
+        ));
+    }
+    let Some(block) = &directive.block else {
+        return Err(AdapterError::InvalidArgument(
+            "acme_eab".into(),
+            "acme_eab requires a `{ key_id <id>; mac_key <key> }` block".into(),
+        ));
+    };
+
+    let mut key_id: Option<String> = None;
+    let mut mac_key: Option<pingclair_core::config::SecretString> = None;
+    for sub in &block.directives {
+        if sub.block.is_some() {
+            return Err(AdapterError::BlockNotAllowed(format!(
+                "acme_eab {}",
+                sub.name
+            )));
+        }
+        match sub.name.as_str() {
+            "key_id" => {
+                let [value] = sub.args.as_slice() else {
+                    return Err(AdapterError::ArgumentCount(
+                        "acme_eab key_id".into(),
+                        1,
+                        sub.args.len(),
+                    ));
+                };
+                if key_id.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "acme_eab key_id".into(),
+                        "duplicate `key_id` in `acme_eab` block".into(),
+                    ));
+                }
+                key_id = Some(value.clone());
+            }
+            "mac_key" => {
+                let [value] = sub.args.as_slice() else {
+                    return Err(AdapterError::ArgumentCount(
+                        "acme_eab mac_key".into(),
+                        1,
+                        sub.args.len(),
+                    ));
+                };
+                if mac_key.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "acme_eab mac_key".into(),
+                        "duplicate `mac_key` in `acme_eab` block".into(),
+                    ));
+                }
+                mac_key = Some(pingclair_core::config::SecretString::from(value.as_str()));
+            }
+            other => {
+                return Err(AdapterError::UnknownDirective(format!("acme_eab: {other}")));
+            }
+        }
+    }
+
+    let (Some(key_id), Some(mac_key)) = (key_id, mac_key) else {
+        return Err(AdapterError::InvalidArgument(
+            "acme_eab".into(),
+            "acme_eab requires both `key_id` and `mac_key`".into(),
+        ));
+    };
+    Ok(pingclair_core::config::AcmeEabConfig { key_id, mac_key })
 }
 
 /// 🔗 Reads `preferred_chains smallest` or a block naming issuer common names.

@@ -2712,6 +2712,7 @@ mod tests {
             crate::auto_https::SiteAcmeIssuerConfig {
                 directory_url: ca_b.to_string(),
                 email: None,
+                eab: None,
                 ca_roots: Vec::new(),
                 preferred_chains: None,
             },
@@ -2765,6 +2766,7 @@ mod tests {
             crate::auto_https::SiteAcmeIssuerConfig {
                 directory_url: ca_b.to_string(),
                 email: None,
+                eab: None,
                 ca_roots: Vec::new(),
                 preferred_chains: None,
             },

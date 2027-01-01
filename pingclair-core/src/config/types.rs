@@ -388,6 +388,12 @@ pub struct GlobalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acme_ca: Option<String>,
 
+    /// 🔑 Default ACME External Account Binding credentials (`acme_eab`).
+    /// Inherited by sites that stay on the global ACME directory and do not
+    /// declare their own `tls { eab ... }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_eab: Option<AcmeEabConfig>,
+
     /// 🔐 PEM bundle of root CA certificate(s) trusted when connecting to the
     /// ACME server (`acme_ca_root <pem_file>`). `None` uses the default WebPKI
     /// trust roots.
@@ -703,6 +709,7 @@ impl Default for GlobalConfig {
             renewal_window_ratio: None,
             default_bind: Vec::new(),
             acme_ca: None,
+            acme_eab: None,
             acme_ca_root: None,
             preferred_chains: None,
             geoip2: None,
@@ -1182,6 +1189,11 @@ pub struct TlsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<String>,
 
+    /// 🔑 Per-site ACME External Account Binding credentials
+    /// (`tls { eab <key_id> <mac_key> }` or `tls { issuer acme { eab ... } }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eab: Option<AcmeEabConfig>,
+
     /// 🔐 Per-site PEM root bundle(s) for verifying the ACME server's TLS
     /// certificate (`tls { ca_root <pem_file> }`), overriding
     /// [`GlobalConfig::acme_ca_root`] when non-empty.
@@ -1233,6 +1245,53 @@ pub struct TlsConfig {
     /// two policies sit side by side, and which one applies is decided by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_window_ratio: Option<f64>,
+}
+
+/// 🔑 ACME External Account Binding credentials (RFC 8555 §7.3.4).
+///
+/// Sent only when registering a new ACME account (`newAccount`). `mac_key` is
+/// wrapped in [`super::SecretString`] so derived `Debug` output never reveals
+/// the key material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeEabConfig {
+    /// Key identifier (`kid`) issued by the ACME CA.
+    pub key_id: String,
+    /// Base64url-encoded HMAC-SHA256 MAC key issued by the ACME CA.
+    pub mac_key: super::SecretString,
+}
+
+impl AcmeEabConfig {
+    /// Decodes `mac_key` from padded or unpadded base64url (RFC 8555 §7.3.4).
+    ///
+    /// Never echoes the key material in the returned error.
+    pub fn decode_mac_key(&self) -> Result<Vec<u8>, &'static str> {
+        decode_eab_mac_key(self.mac_key.expose())
+    }
+}
+
+/// Decodes an ACME EAB `mac_key` from padded or unpadded base64url.
+///
+/// Rejects empty values, whitespace, standard base64 (`+`/`/`), malformed
+/// padding, non-canonical trailing bits, and empty decoded keys. Returned
+/// errors never echo the input.
+pub fn decode_eab_mac_key(encoded: &str) -> Result<Vec<u8>, &'static str> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+
+    if encoded.is_empty() {
+        return Err("must not be empty");
+    }
+    let decoded = if encoded.contains('=') {
+        URL_SAFE.decode(encoded)
+    } else {
+        URL_SAFE_NO_PAD.decode(encoded)
+    }
+    .map_err(|_| "must be valid base64url (padded or unpadded)")?;
+    if decoded.is_empty() {
+        return Err("decoded key must not be empty");
+    }
+    Ok(decoded)
 }
 
 /// 🏛️ One certificate authority declared by the global `pki` block.
@@ -4053,6 +4112,7 @@ impl Default for TlsConfig {
             key: None,
             acme_email: None,
             ca: None,
+            eab: None,
             ca_roots: Vec::new(),
             preferred_chains: None,
             http3: true,
