@@ -695,6 +695,8 @@ fn prepare_probes_transparent_support_and_fails_closed_when_unavailable() {
         dynamic: None,
         matches: vec![],
         upstream: "127.0.0.1:8443".into(),
+        upstreams: vec![],
+        lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
         proxy_protocol: None,
         transparent: true,
     });
