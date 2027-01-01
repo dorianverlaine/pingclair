@@ -26,6 +26,7 @@ async fn cancellation_logs_once_and_unchanged_destinations_reuse_the_writer() {
             remote_ip: vec![],
         }],
         proxy_protocol: None,
+        transparent: false,
     });
     let first = Arc::new(PreparedListener::prepare(&config, &[]).unwrap());
     config.routes[0].upstream = "127.0.0.1:2".into();

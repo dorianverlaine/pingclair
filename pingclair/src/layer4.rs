@@ -226,6 +226,7 @@ mod tests {
             matches: vec![],
             upstream: upstream.into(),
             proxy_protocol: None,
+            transparent: false,
         });
         config.layer4.push(server);
         config
@@ -272,6 +273,7 @@ mod tests {
                 matches: vec![],
                 upstream: upstream.into(),
                 proxy_protocol: None,
+                transparent: false,
             });
             config.layer4.push(server);
         }
@@ -294,6 +296,7 @@ mod tests {
                 matches: vec![],
                 upstream: "127.0.0.1:8053".into(),
                 proxy_protocol: None,
+                transparent: false,
             });
             config.layer4.push(tcp);
             if include_udp {
@@ -306,6 +309,7 @@ mod tests {
                     matches: vec![],
                     upstream: "127.0.0.1:9053".into(),
                     proxy_protocol: None,
+                    transparent: false,
                 });
                 config.layer4.push(udp);
             }

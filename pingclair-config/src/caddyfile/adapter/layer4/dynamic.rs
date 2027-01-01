@@ -8,11 +8,22 @@ use super::{Result, children, duration, expect_one_argument, invalid};
 use crate::caddyfile::parser::caddy_ast::Directive;
 use pingclair_core::config::{Layer4Dns, Layer4Dynamic, Layer4IpVersions, ProxyProtocolVersion};
 
-pub(super) fn source(
-    proxy: &Directive,
-) -> Result<(String, Option<Layer4Dynamic>, Option<ProxyProtocolVersion>)> {
+/// 🧭 Parsed fields from a Layer 4 `proxy` directive.
+pub(super) struct ProxySource {
+    pub(super) upstream: String,
+    pub(super) dynamic: Option<Layer4Dynamic>,
+    pub(super) proxy_protocol: Option<ProxyProtocolVersion>,
+    pub(super) transparent: bool,
+}
+
+pub(super) fn source(proxy: &Directive) -> Result<ProxySource> {
     if proxy.block.is_none() {
-        return Ok((expect_one_argument(proxy)?.into(), None, None));
+        return Ok(ProxySource {
+            upstream: expect_one_argument(proxy)?.into(),
+            dynamic: None,
+            proxy_protocol: None,
+            transparent: false,
+        });
     }
 
     let mut static_upstream = if proxy.args.is_empty() {
@@ -22,6 +33,7 @@ pub(super) fn source(
     };
     let mut dynamic = None;
     let mut proxy_protocol = None;
+    let mut transparent = false;
 
     for option in children(proxy)? {
         match option.name.as_str() {
@@ -62,6 +74,20 @@ pub(super) fn source(
                     _ => return Err(invalid(option, "proxy_protocol requires v1 or v2")),
                 });
             }
+            "proxy_bind" => {
+                if option.block.is_some() {
+                    return Err(invalid(option, "proxy_bind does not accept a block"));
+                }
+                if transparent {
+                    return Err(invalid(option, "duplicate proxy_bind setting"));
+                }
+                match expect_one_argument(option)? {
+                    "transparent" => transparent = true,
+                    _ => {
+                        return Err(invalid(option, "proxy_bind supports only `transparent`"));
+                    }
+                }
+            }
             _ => {
                 return Err(invalid(option, "unsupported L4 proxy option"));
             }
@@ -69,8 +95,18 @@ pub(super) fn source(
     }
 
     match (static_upstream, dynamic) {
-        (Some(upstream), None) => Ok((upstream, None, proxy_protocol)),
-        (None, Some(dyn_src)) => Ok((String::new(), Some(dyn_src), proxy_protocol)),
+        (Some(upstream), None) => Ok(ProxySource {
+            upstream,
+            dynamic: None,
+            proxy_protocol,
+            transparent,
+        }),
+        (None, Some(dyn_src)) => Ok(ProxySource {
+            upstream: String::new(),
+            dynamic: Some(dyn_src),
+            proxy_protocol,
+            transparent,
+        }),
         _ => Err(invalid(
             proxy,
             "proxy requires an upstream or dynamic a source",

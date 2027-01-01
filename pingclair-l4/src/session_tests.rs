@@ -38,6 +38,7 @@ fn config(address: SocketAddr) -> Layer4Server {
         }],
         upstream: address.to_string(),
         proxy_protocol: None,
+        transparent: false,
     });
     config
 }
@@ -79,6 +80,7 @@ async fn plain_input_reaches_only_the_fallback_route() {
         matches: vec![],
         upstream: origin.local_addr().unwrap().to_string(),
         proxy_protocol: None,
+        transparent: false,
     });
     let prepared = PreparedListener::prepare(&cfg, &[]).unwrap();
     let (mut client, stream) = duplex(32);
@@ -109,6 +111,7 @@ async fn timeout_and_overflow_do_not_dial_the_fallback() {
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
             proxy_protocol: None,
+            transparent: false,
         });
         let prepared = PreparedListener::prepare(&cfg, &[]).unwrap();
         let (mut client, stream) = duplex(32);
@@ -219,6 +222,7 @@ async fn proxy_protocol_header_precedes_payload_and_excludes_header_bytes_from_m
             matches: vec![],
             upstream: origin_addr.to_string(),
             proxy_protocol: Some(ProxyProtocolVersion::V2),
+            transparent: false,
         });
         let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
         let before_written = prepared.policy.metrics.to_upstream.get();
@@ -335,6 +339,7 @@ async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
             matches: vec![],
             upstream: refused_port.to_string(),
             proxy_protocol: Some(ProxyProtocolVersion::V2),
+            transparent: false,
         });
         let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
         let logger = prepared.policy.logger.clone().unwrap();
@@ -395,6 +400,7 @@ async fn inbound_proxy_protocol_strips_header_canonicalizes_identity_and_exclude
             }],
             upstream: origin_addr.to_string(),
             proxy_protocol: None,
+            transparent: false,
         });
         let prepared = Arc::new(PreparedListener::prepare(&cfg, &["198.51.100.9".into()]).unwrap());
         let logger = prepared.policy.logger.clone().unwrap();
@@ -573,6 +579,7 @@ async fn dynamic_cloudflare_trust_fails_closed_updates_live_and_canonicalizes_ma
         matches: vec![],
         upstream: origin_addr.to_string(),
         proxy_protocol: None,
+        transparent: false,
     });
 
     // 🚫 Miswired prepare (missing dynamic snapshot) fails closed loudly.
@@ -665,4 +672,34 @@ async fn dynamic_cloudflare_trust_fails_closed_updates_live_and_canonicalizes_ma
     assert!(!prepared.trusts_transport_peer(cf_v4));
     assert!(!prepared.trusts_transport_peer(cf_mapped_v6));
     assert!(prepared.trusts_transport_peer(other));
+}
+
+#[test]
+fn prepare_probes_transparent_support_and_fails_closed_when_unavailable() {
+    let mut cfg = Layer4Server::new("127.0.0.1:9443".into());
+    cfg.routes.push(Layer4Route {
+        dynamic: None,
+        matches: vec![],
+        upstream: "127.0.0.1:8443".into(),
+        proxy_protocol: None,
+        transparent: true,
+    });
+    match PreparedListener::prepare(&cfg, &[]) {
+        Ok(_) => {
+            #[cfg(not(target_os = "linux"))]
+            panic!("non-Linux builds must refuse transparent routes at prepare time");
+        }
+        Err(err) => {
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+                assert!(err.to_string().contains("Linux"), "{err}");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+                assert!(err.to_string().contains("IP_TRANSPARENT"), "{err}");
+            }
+        }
+    }
 }

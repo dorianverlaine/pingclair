@@ -190,6 +190,19 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                     "layer4 dynamic upstreams and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
                 ));
             }
+            if udp && route.transparent {
+                return Err(invalid(
+                    "layer4 transparent source binding is TCP-only and is refused on UDP listeners",
+                ));
+            }
+            // 🛡️ Fail closed outside Linux so JSON/Admin API loads cannot accept
+            // a source-IP preservation guarantee this platform cannot honor.
+            #[cfg(not(target_os = "linux"))]
+            if route.transparent {
+                return Err(invalid(
+                    "layer4 transparent source binding (IP_TRANSPARENT / IPV6_TRANSPARENT) requires Linux with CAP_NET_ADMIN / CAP_NET_RAW and policy routing",
+                ));
+            }
             if route.dynamic.is_none() && !valid {
                 return Err(invalid(format!(
                     "layer4 proxy requires one static host:port, got {upstream}"

@@ -478,6 +478,7 @@ async fn established_relay_drops_the_route_generation_and_dynamic_pool() {
             upstream: String::new(),
             dynamic: Some(Layer4Dynamic::A(config)),
             proxy_protocol: None,
+            transparent: false,
         });
         let prepared = Arc::new(
             crate::PreparedListener::prepare_with_dns(&listener, &[], None, &mut draft).unwrap(),

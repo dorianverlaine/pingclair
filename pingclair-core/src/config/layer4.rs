@@ -310,6 +310,10 @@ pub struct Layer4Route {
     /// 🪪 Optional outbound HAProxy PROXY protocol header version (#345).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<ProxyProtocolVersion>,
+    /// 🎭 Binds the downstream client's source IP on Linux via `IP_TRANSPARENT` /
+    /// `IPV6_TRANSPARENT` so upstreams observe the original client address (#418).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transparent: bool,
 }
 
 /// 🔎 Conditions within a set are ANDed; values within a condition are ORed.
@@ -334,6 +338,10 @@ pub struct Layer4TlsMatcher {
     /// 🤝 Exact case-sensitive protocol identifiers offered by the client.
     #[serde(default)]
     pub alpn: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn max_connections() -> usize {

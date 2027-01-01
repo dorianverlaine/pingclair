@@ -133,19 +133,24 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 if proxy.name != "proxy" {
                     return Err(unsupported(proxy));
                 }
-                let (upstream, dynamic, proxy_protocol) = dynamic::source(proxy)?;
-                let upstream = route_upstream(proxy, network, upstream, dynamic.is_some())?;
-                if udp && (dynamic.is_some() || proxy_protocol.is_some()) {
+                let source = dynamic::source(proxy)?;
+                let upstream =
+                    route_upstream(proxy, network, source.upstream, source.dynamic.is_some())?;
+                if udp && (source.dynamic.is_some() || source.proxy_protocol.is_some()) {
                     return Err(tcp_only(
                         proxy,
                         "dynamic upstreams and outbound proxy_protocol",
                     ));
                 }
+                if udp && source.transparent {
+                    return Err(tcp_only(proxy, "proxy_bind transparent"));
+                }
                 server.routes.push(Layer4Route {
-                    dynamic,
+                    dynamic: source.dynamic,
                     matches: sets,
                     upstream,
-                    proxy_protocol,
+                    proxy_protocol: source.proxy_protocol,
+                    transparent: source.transparent,
                 });
                 continue;
             }

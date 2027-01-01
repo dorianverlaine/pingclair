@@ -61,12 +61,14 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                 }],
                 upstream: "backend.example:443".into(),
                 proxy_protocol: None,
+                transparent: false,
             },
             Layer4Route {
                 dynamic: None,
                 matches: vec![],
                 upstream: "127.0.0.1:8443".into(),
                 proxy_protocol: None,
+                transparent: false,
             },
         ],
     };
@@ -1193,4 +1195,110 @@ fn udp_loops_between_listeners_and_http3_sockets_are_refused() {
         "[::1]:5001".parse().unwrap(),
     ));
     check(serde_json::json!([listener("0.0.0.0:5001", "[::1]:5001")])).unwrap();
+}
+
+#[test]
+fn layer4_transparent_bind_parses_round_trips_and_fails_closed() {
+    let source = r#"{
+        layer4 {
+            :9443 {
+                route {
+                    proxy 127.0.0.1:8443 {
+                        proxy_bind transparent
+                    }
+                }
+            }
+            :9444 {
+                route {
+                    proxy {
+                        proxy_bind transparent
+                        dynamic a {
+                            name backend.example.test
+                            port 8443
+                            versions ipv4
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+    let adapted = crate::adapt(source).expect("proxy_bind transparent adapts");
+    assert!(adapted.layer4[0].routes[0].transparent);
+    assert!(adapted.layer4[1].routes[0].transparent);
+
+    let json = serde_json::to_value(&adapted).unwrap();
+    assert_eq!(json["layer4"][0]["routes"][0]["transparent"], true);
+    let round_trip: PingclairConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip.layer4, adapted.layer4);
+
+    // 🧹 False stays omitted in serialized JSON for backward compatibility.
+    let default_cfg = crate::adapt(SOURCE).unwrap();
+    let default_json = serde_json::to_value(&default_cfg).unwrap();
+    assert!(
+        default_json["layer4"][0]["routes"][0]
+            .get("transparent")
+            .is_none()
+    );
+
+    // 🚫 Invalid syntax, unexpected args, duplicates, blocks, and UDP listeners fail closed.
+    for (bad, expected) in [
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy 127.0.0.1:8443 {\n proxy_bind 127.0.0.1\n }\n }\n }\n }\n}",
+            "only `transparent`",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy 127.0.0.1:8443 {\n proxy_bind transparent extra\n }\n }\n }\n }\n}",
+            "expects 1 argument",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy 127.0.0.1:8443 {\n proxy_bind transparent\n proxy_bind transparent\n }\n }\n }\n }\n}",
+            "duplicate proxy_bind",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy 127.0.0.1:8443 {\n proxy_bind transparent {\n }\n }\n }\n }\n }\n}",
+            "does not accept a block",
+        ),
+        (
+            "{\n layer4 {\n udp/:5353 {\n route {\n proxy udp/127.0.0.1:8053 {\n proxy_bind transparent\n }\n }\n }\n }\n}",
+            "TCP-only",
+        ),
+    ] {
+        let err = crate::adapt(bad)
+            .expect_err(&format!("accepted invalid proxy_bind: {bad}"))
+            .to_string();
+        assert!(err.contains(expected), "{bad}: {err}");
+    }
+
+    // 🛡️ JSON cannot bypass UDP refusal in common validation.
+    let udp_json: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "layer4": [{
+            "listen": ":5353",
+            "network": "udp",
+            "routes": [{ "upstream": "127.0.0.1:8053", "transparent": true }]
+        }]
+    }))
+    .unwrap();
+    let udp_err = crate::compiler::validate_config(&udp_json)
+        .unwrap_err()
+        .to_string();
+    assert!(udp_err.contains("TCP-only"), "{udp_err}");
+
+    // 🛡️ Non-Linux builds fail closed in `validate_config` for both DSL and JSON.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let dsl_err = crate::compile(source).unwrap_err().to_string();
+        assert!(dsl_err.contains("Linux"), "{dsl_err}");
+        assert!(dsl_err.contains("CAP_NET_ADMIN"), "{dsl_err}");
+
+        let json_err = crate::compiler::validate_config(&round_trip)
+            .unwrap_err()
+            .to_string();
+        assert!(json_err.contains("Linux"), "{json_err}");
+        assert!(json_err.contains("CAP_NET_ADMIN"), "{json_err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::compiler::validate_config(&round_trip).unwrap();
+    }
 }

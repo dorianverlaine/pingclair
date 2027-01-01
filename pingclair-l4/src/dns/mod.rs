@@ -95,6 +95,11 @@ impl Pool {
 pub(crate) struct Source(Arc<Pool>);
 
 impl Source {
+    /// 🌐 Returns the configured address families for load-time transparent probes.
+    pub(crate) fn versions(&self) -> pingclair_core::config::Layer4IpVersions {
+        self.0.config.versions
+    }
+
     pub(crate) async fn connect_with<F, Fut, T>(&self, budget: Duration, dial: F) -> io::Result<T>
     where
         F: FnMut(SocketAddr) -> Fut,

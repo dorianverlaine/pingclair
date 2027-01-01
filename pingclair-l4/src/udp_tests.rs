@@ -30,6 +30,7 @@ fn udp_config(
         }],
         upstream: upstream.to_string(),
         proxy_protocol: None,
+        transparent: false,
     });
     config
 }
