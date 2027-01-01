@@ -143,5 +143,4 @@ where
 }
 
 #[cfg(test)]
-#[path = "../upstream_tests.rs"]
 mod tests;
