@@ -1,0 +1,88 @@
+diff --git a/src/protocols/http/server.rs b/src/protocols/http/server.rs
+index a043e642..77312494 100644
+--- a/src/protocols/http/server.rs
++++ b/src/protocols/http/server.rs
+@@ -469 +469,3 @@ impl Session {
+-    /// This is a noop for h2 because informational responses are always ignored.
++    /// For HTTP/2 this is a noop if the response is Continue and
++    /// Expect: 100-continue was set on the request; 101 Switching Protocols
++    /// is always ignored on HTTP/2 (RFC 9113 §8.1 / §8.6).
+@@ -475 +477 @@ impl Session {
+-            Self::H2(_) => {} // always ignored
++            Self::H2(s) => s.set_ignore_info_resp(ignore),
+diff --git a/src/protocols/http/v2/server.rs b/src/protocols/http/v2/server.rs
+index d4832a9d..1e947ebc 100644
+--- a/src/protocols/http/v2/server.rs
++++ b/src/protocols/http/v2/server.rs
+@@ -293,0 +294,3 @@ pub struct HttpSession {
++    // Whether to ignore informational (1xx) responses other than 100 Continue
++    // when the request carried `Expect: 100-continue`.
++    ignore_info_resp: bool,
+@@ -366,0 +370,10 @@ fn invalid_request_authority(request: &RequestHeader) -> bool {
++fn strip_h1_hop_headers(header: &mut ResponseHeader) {
++    // remove h1 hop headers that cannot be present in H2
++    // https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
++    header.remove_header(&header::TRANSFER_ENCODING);
++    header.remove_header(&header::CONNECTION);
++    header.remove_header(&header::UPGRADE);
++    header.remove_header(&HeaderName::from_static("keep-alive"));
++    header.remove_header(&HeaderName::from_static("proxy-connection"));
++}
++
+@@ -501,0 +515 @@ impl HttpSession {
++            ignore_info_resp: false,
+@@ -606,0 +621,16 @@ impl HttpSession {
++    /// Sets whether informational responses (1xx) are ignored when writing downstream.
++    ///
++    /// `101 Switching Protocols` is always ignored on HTTP/2 (RFC 9113 §8.1 / §8.6).
++    /// `100 Continue` is still sent if the request carried `Expect: 100-continue`.
++    pub fn set_ignore_info_resp(&mut self, ignore: bool) {
++        self.ignore_info_resp = ignore;
++    }
++
++    fn is_expect_continue_req(&self) -> bool {
++        // https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1
++        self.request_header
++            .headers
++            .get(header::EXPECT)
++            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
++    }
++
+@@ -629,7 +658,0 @@ impl HttpSession {
+-        if header.status.is_informational() {
+-            // ignore informational response 1xx header because send_response() can only be called once
+-            // https://github.com/hyperium/h2/issues/167
+-            debug!("ignoring informational headers");
+-            return Ok(());
+-        }
+-
+@@ -640,0 +664,20 @@ impl HttpSession {
++        if header.status.is_informational() {
++            if header.status == StatusCode::SWITCHING_PROTOCOLS {
++                // RFC 9113 §8.1 / §8.6 forbids 101 Switching Protocols in HTTP/2.
++                debug!("ignoring 101 Switching Protocols on h2");
++                return Ok(());
++            }
++            if self.ignore_info_resp
++                && !(header.status == StatusCode::CONTINUE && self.is_expect_continue_req())
++            {
++                debug!("ignoring informational headers: {}", header.status);
++                return Ok(());
++            }
++            strip_h1_hop_headers(&mut header);
++            let resp = Response::from_parts(header.as_owned_parts(), ());
++            return self.send_response.send_informational(resp).or_err(
++                ErrorType::WriteError,
++                "while writing h2 informational response to downstream",
++            );
++        }
++
+@@ -644,7 +687 @@ impl HttpSession {
+-        // remove other h1 hop headers that cannot be present in H2
+-        // https://httpwg.org/specs/rfc7540.html#n-connection-specific-header-fields
+-        header.remove_header(&header::TRANSFER_ENCODING);
+-        header.remove_header(&header::CONNECTION);
+-        header.remove_header(&header::UPGRADE);
+-        header.remove_header(&HeaderName::from_static("keep-alive"));
+-        header.remove_header(&HeaderName::from_static("proxy-connection"));
++        strip_h1_hop_headers(&mut header);

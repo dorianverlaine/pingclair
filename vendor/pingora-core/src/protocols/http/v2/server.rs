@@ -291,6 +291,9 @@ pub struct HttpSession {
     pub write_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
+    // Whether to ignore informational (1xx) responses other than 100 Continue
+    // when the request carried `Expect: 100-continue`.
+    ignore_info_resp: bool,
 }
 
 /// The outcome of accepting the next event on an HTTP/2 downstream connection.
@@ -362,6 +365,16 @@ fn invalid_request_authority(request: &RequestHeader) -> bool {
             true
         }
     }
+}
+
+fn strip_h1_hop_headers(header: &mut ResponseHeader) {
+    // remove h1 hop headers that cannot be present in H2
+    // https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
+    header.remove_header(&header::TRANSFER_ENCODING);
+    header.remove_header(&header::CONNECTION);
+    header.remove_header(&header::UPGRADE);
+    header.remove_header(&HeaderName::from_static("keep-alive"));
+    header.remove_header(&HeaderName::from_static("proxy-connection"));
 }
 
 fn account_malformed_stream(malformed_streams: &mut usize) -> Result<()> {
@@ -499,6 +512,7 @@ impl HttpSession {
             digest,
             write_timeout: None,
             total_drain_timeout: None,
+            ignore_info_resp: false,
         })))
     }
 
@@ -604,6 +618,22 @@ impl HttpSession {
         self.total_drain_timeout = timeout;
     }
 
+    /// Sets whether informational responses (1xx) are ignored when writing downstream.
+    ///
+    /// `101 Switching Protocols` is always ignored on HTTP/2 (RFC 9113 §8.1 / §8.6).
+    /// `100 Continue` is still sent if the request carried `Expect: 100-continue`.
+    pub fn set_ignore_info_resp(&mut self, ignore: bool) {
+        self.ignore_info_resp = ignore;
+    }
+
+    fn is_expect_continue_req(&self) -> bool {
+        // https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1
+        self.request_header
+            .headers
+            .get(header::EXPECT)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+    }
+
     /// Get the total drain timeout.
     pub fn get_total_drain_timeout(&self) -> Option<Duration> {
         self.total_drain_timeout
@@ -626,28 +656,35 @@ impl HttpSession {
             return Ok(());
         }
 
-        if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
-            debug!("ignoring informational headers");
-            return Ok(());
-        }
-
         if self.response_written.as_ref().is_some() {
             warn!("Response header is already sent, cannot send again");
             return Ok(());
         }
 
+        if header.status.is_informational() {
+            if header.status == StatusCode::SWITCHING_PROTOCOLS {
+                // RFC 9113 §8.1 / §8.6 forbids 101 Switching Protocols in HTTP/2.
+                debug!("ignoring 101 Switching Protocols on h2");
+                return Ok(());
+            }
+            if self.ignore_info_resp
+                && !(header.status == StatusCode::CONTINUE && self.is_expect_continue_req())
+            {
+                debug!("ignoring informational headers: {}", header.status);
+                return Ok(());
+            }
+            strip_h1_hop_headers(&mut header);
+            let resp = Response::from_parts(header.as_owned_parts(), ());
+            return self.send_response.send_informational(resp).or_err(
+                ErrorType::WriteError,
+                "while writing h2 informational response to downstream",
+            );
+        }
+
         /* update headers */
         header.insert_header(header::DATE, get_cached_date())?;
 
-        // remove other h1 hop headers that cannot be present in H2
-        // https://httpwg.org/specs/rfc7540.html#n-connection-specific-header-fields
-        header.remove_header(&header::TRANSFER_ENCODING);
-        header.remove_header(&header::CONNECTION);
-        header.remove_header(&header::UPGRADE);
-        header.remove_header(&HeaderName::from_static("keep-alive"));
-        header.remove_header(&HeaderName::from_static("proxy-connection"));
+        strip_h1_hop_headers(&mut header);
 
         let resp = Response::from_parts(header.as_owned_parts(), ());
 

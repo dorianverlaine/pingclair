@@ -10148,21 +10148,18 @@ async fn test_early_hints_reach_the_client_before_the_final_response() {
     upstream_task.await.unwrap();
 }
 
-/// 💡 The same `103` must reach an HTTP/2 client before the final response.
+/// 💡 The same `103` hints must reach an HTTP/2 client before the final response.
 ///
-/// `pingora-core 0.9.0`'s H2 downstream writer drops every informational
-/// response: `write_response_header` returns early with the comment that
-/// `send_response()` can only be called once, which predates `h2`'s
-/// `SendResponse::send_informational` — present in the `h2 0.4.19` this tree
-/// resolves. Ignored until the dependency forwards it; the H1 half passes
-/// above, and HTTP/3 skips interim responses by design (#116, #207).
+/// Backed by `vendor/pingora-core/207-h2-informational-response.patch` until a
+/// published `pingora-core` release includes upstream `cloudflare/pingora#1170`
+/// (`cloudflare/pingora#1265`).
 #[tokio::test]
-#[ignore = "pingora-core 0.9.0's H2 server ignores 1xx; h2 0.4.19 has send_informational"]
 async fn test_early_hints_reach_an_h2_client_before_the_final_response() {
     use tokio::io::AsyncWriteExt;
 
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream.local_addr().unwrap();
+    let (hints_written_tx, hints_written_rx) = tokio::sync::oneshot::channel();
     let upstream_task = tokio::spawn(async move {
         let (mut stream, _) = upstream.accept().await.unwrap();
         let _ = read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(2)).await;
@@ -10172,6 +10169,14 @@ async fn test_early_hints_reach_an_h2_client_before_the_final_response() {
             )
             .await
             .unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload; as=script\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        hints_written_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
@@ -10195,24 +10200,45 @@ async fn test_early_hints_reach_an_h2_client_before_the_final_response() {
         .unwrap();
     let (mut response, _) = client.send_request(request, true).unwrap();
 
-    // 💡 `h2` delivers interim responses beside the final one; asking for one
-    // is the only way a test can see whether this hop sent it.
-    let interim = tokio::time::timeout(
+    // 💡 `h2` delivers interim responses beside the final one; asking for them
+    // before the origin writes the `200` proves each hint arrived early.
+    hints_written_rx.await.unwrap();
+    for expected_link in [
+        "</style.css>; rel=preload; as=style",
+        "</app.js>; rel=preload; as=script",
+    ] {
+        let interim = tokio::time::timeout(
+            Duration::from_millis(500),
+            std::future::poll_fn(|cx| response.poll_informational(cx)),
+        )
+        .await
+        .expect("an informational response must arrive before the final one")
+        .expect("the informational stream ended without a response")
+        .expect("the informational response must be well formed");
+        assert_eq!(interim.status(), http::StatusCode::EARLY_HINTS);
+        assert_eq!(
+            interim.headers().get(http::header::LINK).unwrap(),
+            expected_link
+        );
+    }
+
+    let extra = tokio::time::timeout(
         Duration::from_secs(2),
         std::future::poll_fn(|cx| response.poll_informational(cx)),
     )
     .await
-    .expect("an informational response must arrive before the final one")
-    .expect("the informational stream ended without a response");
-    let interim = interim.expect("the informational response must be well formed");
-    assert_eq!(interim.status(), http::StatusCode::EARLY_HINTS);
-    assert_eq!(
-        interim.headers().get(http::header::LINK).unwrap(),
-        "</style.css>; rel=preload; as=style"
-    );
+    .expect("the informational stream must close before the final response");
+    assert!(extra.is_none(), "unexpected extra informational response");
 
-    let response = response.await.unwrap();
+    let mut response = response.await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
+    let body = response
+        .body_mut()
+        .data()
+        .await
+        .expect("expected final response body")
+        .expect("final response body failed");
+    assert_eq!(&body[..], b"ok");
     connection_task.abort();
     let _ = connection_task.await;
     upstream_task.await.unwrap();
