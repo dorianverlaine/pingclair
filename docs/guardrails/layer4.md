@@ -86,9 +86,18 @@ are consumed before TLS ClientHello preread and excluded from `bytes_received`
 and `l4_bytes_total`. Outbound `proxy_protocol v1|v2` is supported on static
 `proxy { upstream <addr> }`, `proxy <addr> { proxy_protocol v1|v2 }`, and
 `proxy { dynamic a { … } }` routes; proxy-generated PROXY headers are excluded
-from `l4_bytes_total` and `upstream_bytes_sent`. TLS termination, wildcard
-SNI, and weighted balancing remain outside this subset. UDP relay is described
-below.
+from `l4_bytes_total` and `upstream_bytes_sent`. Opt-in Linux transparent
+source-IP binding (`proxy_bind transparent` inside `proxy { … }`, JSON
+`transparent: true`) binds the effective client IP via `IP_TRANSPARENT` /
+`IPV6_TRANSPARENT` (with `IP_BIND_ADDRESS_NO_PORT` on IPv4), refuses UDP
+listeners and cross-family binds, fails closed on non-Linux platforms in
+common validation, and probes kernel privilege (`CAP_NET_ADMIN` /
+`CAP_NET_RAW`) during preparation before publishing a listener or reload.
+Operators must configure Linux policy routing (`ip rule` / `ip route local`)
+so return traffic from the upstream traverses the proxy host. When inbound
+`proxy_protocol` is enabled, transparent binding uses the trusted
+PROXY-asserted client IP. TLS termination, wildcard SNI, and weighted
+balancing remain outside this subset. UDP relay is described below.
 
 ## 🌐 Explicit dynamic DNS sources
 

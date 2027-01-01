@@ -34,6 +34,7 @@ async fn process_quota_is_shared_and_released_across_listeners() {
                 matches: vec![],
                 upstream: origin.local_addr().unwrap().to_string(),
                 proxy_protocol: None,
+                transparent: false,
             });
             generation.insert(
                 address.clone(),
@@ -116,6 +117,7 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
             proxy_protocol: None,
+            transparent: false,
         });
         let mut generation = super::super::Generation::new();
         generation.insert(
@@ -217,6 +219,7 @@ async fn dynamic_cloudflare_trust_updates_listener_admission_without_restart() {
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
             proxy_protocol: None,
+            transparent: false,
         });
         let snapshot = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let mut dns = runtime.2.prepare(vec![]);

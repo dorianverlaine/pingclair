@@ -9,7 +9,7 @@ use crate::observation::{Counted, Observation, Outcome, Phase};
 use crate::upstream::Upstream;
 use crate::{Classification, ClientHello, RelayOptions, classify, relay};
 use pingclair_core::config::{
-    IpRanges, Layer4Dynamic, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
+    IpRanges, Layer4Dynamic, Layer4IpVersions, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
 };
 use pingclair_runtime::access_log::AccessLogger;
 use pingclair_runtime::trusted_proxy::{TrustedProxySnapshot, snapshot_contains};
@@ -51,6 +51,7 @@ struct Route {
     matches: Vec<Matcher>,
     upstream: Destination,
     proxy_protocol: Option<ProxyProtocolVersion>,
+    transparent: bool,
 }
 
 enum Destination {
@@ -63,12 +64,13 @@ impl Destination {
         &self,
         budget: Duration,
         attempts: Option<&IntCounter>,
+        transparent_source: Option<IpAddr>,
     ) -> io::Result<tokio::net::TcpStream> {
         let dial = |address| {
             if let Some(attempts) = attempts {
                 attempts.inc();
             }
-            tokio::net::TcpStream::connect(address)
+            crate::dial::dial_tcp(address, transparent_source)
         };
         match self {
             Self::Static(upstream) => upstream.connect_with(budget, dial).await,
@@ -223,6 +225,8 @@ impl PreparedListener {
         };
         let mut routes = Vec::with_capacity(config.routes.len());
         let mut needs_tls = false;
+        let mut transparent_needs_v4 = false;
+        let mut transparent_needs_v6 = false;
         let listener = pingclair_core::config::normalize_listen_addr(&config.listen);
         for (index, route) in config.routes.iter().enumerate() {
             let upstream = match (&route.dynamic, route.upstream.is_empty()) {
@@ -245,6 +249,26 @@ impl PreparedListener {
                     ));
                 }
             };
+            if route.transparent {
+                match &upstream {
+                    Destination::Static(pool) => {
+                        for address in pool.addresses() {
+                            match address.ip().to_canonical() {
+                                IpAddr::V4(_) => transparent_needs_v4 = true,
+                                IpAddr::V6(_) => transparent_needs_v6 = true,
+                            }
+                        }
+                    }
+                    Destination::Dynamic(source) => match source.versions() {
+                        Layer4IpVersions::Ipv4 => transparent_needs_v4 = true,
+                        Layer4IpVersions::Ipv6 => transparent_needs_v6 = true,
+                        Layer4IpVersions::Ip => {
+                            transparent_needs_v4 = true;
+                            transparent_needs_v6 = true;
+                        }
+                    },
+                }
+            }
             let mut matches = Vec::with_capacity(route.matches.len());
             for matcher in &route.matches {
                 needs_tls |= matcher.tls.is_some();
@@ -257,7 +281,12 @@ impl PreparedListener {
                 matches,
                 upstream,
                 proxy_protocol: route.proxy_protocol,
+                transparent: route.transparent,
             });
+        }
+        // 🛡️ Probe required kernel capabilities before publishing a listener or reload.
+        if transparent_needs_v4 || transparent_needs_v6 {
+            crate::dial::probe_transparent_support(transparent_needs_v4, transparent_needs_v6)?;
         }
         let logger = match previous.filter(|previous| previous.log_config == config.log) {
             Some(previous) => previous.policy.logger.clone(),
@@ -476,9 +505,10 @@ impl PreparedListener {
             .checked_add(self.connect_timeout)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "L4 timeout overflow"))?;
         let attempts = observation.metrics.map(|metrics| metrics.attempts(index));
+        let transparent_source = route.transparent.then_some(effective_peer.ip());
         let mut upstream = route
             .upstream
-            .connect(self.connect_timeout, attempts)
+            .connect(self.connect_timeout, attempts, transparent_source)
             .await?;
         observation.upstream_addr = Some(upstream.peer_addr()?);
         upstream.set_nodelay(true)?;
