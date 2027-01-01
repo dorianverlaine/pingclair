@@ -21,13 +21,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 
-struct Matcher {
-    tls: Option<Layer4TlsMatcher>,
-    peers: IpRanges,
+pub(crate) struct Matcher {
+    pub(crate) tls: Option<Layer4TlsMatcher>,
+    pub(crate) peers: IpRanges,
 }
 
 impl Matcher {
-    fn matches(&self, hello: Option<&ClientHello<'_>>, peer: IpAddr) -> bool {
+    pub(crate) fn matches(&self, hello: Option<&ClientHello<'_>>, peer: IpAddr) -> bool {
         if !self.peers.as_strings().is_empty() && !contains_peer(&self.peers, peer) {
             return false;
         }

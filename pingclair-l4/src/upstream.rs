@@ -51,6 +51,11 @@ impl Upstream {
         })
     }
 
+    /// 📍 The compiled address pool, for load-time self-loop checks.
+    pub(crate) fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
     /// 🔌 Returns at TCP establishment; relay errors never re-enter address selection.
     pub(crate) async fn connect_with<F, Fut, T>(&self, budget: Duration, dial: F) -> io::Result<T>
     where

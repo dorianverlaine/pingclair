@@ -33,6 +33,32 @@ pub(crate) fn register(
         });
         tracing::info!(listener = %address, "🔌 Reserved L4 TCP listener");
     }
+    // 🛡️ UDP sources are unauthenticated, so UDP sessions draw on their own process-wide
+    // budget; a flood of spoofed sources cannot exhaust TCP admission.
+    let udp_budget = Arc::new(Semaphore::new(4096));
+    for (address, prepared) in runtime.3.load().iter() {
+        let socket_addr: std::net::SocketAddr = address.parse()?;
+        let socket = match inherited.take_udp(socket_addr)? {
+            Some(socket) => socket,
+            None => {
+                let socket = std::net::UdpSocket::bind(socket_addr)?;
+                socket.set_nonblocking(true)?;
+                socket
+            }
+        };
+        server.add_service(UdpListener {
+            name: format!("L4 udp/{address}"),
+            address: address.clone(),
+            runtime: Arc::clone(runtime),
+            budget: Arc::clone(&udp_budget),
+            socket: Some(socket),
+        });
+        tracing::info!(
+            listener = %address,
+            max_sessions = prepared.max_sessions(),
+            "📨 Reserved L4 UDP listener"
+        );
+    }
     Ok(())
 }
 
@@ -141,3 +167,57 @@ impl Service for Listener {
 #[cfg(test)]
 #[path = "listener_tests.rs"]
 mod tests;
+
+/// 📨 One bound UDP socket relayed by `pingclair_l4::serve_udp`.
+struct UdpListener {
+    name: String,
+    address: String,
+    runtime: Arc<Runtime>,
+    budget: Arc<Semaphore>,
+    socket: Option<std::net::UdpSocket>,
+}
+
+#[async_trait::async_trait]
+impl Service for UdpListener {
+    async fn start_service(
+        &mut self,
+        _fds: Option<ListenFds>,
+        mut shutdown: ShutdownWatch,
+        _listeners_per_fd: usize,
+    ) {
+        let Some(socket) = self.socket.take() else {
+            return;
+        };
+        let socket = tokio::net::UdpSocket::from_std(socket)
+            .expect("reserved L4 UDP socket must attach to the service runtime");
+        let runtime = Arc::clone(&self.runtime);
+        let address = self.address.clone();
+        // 🛑 Sessions are dropped rather than drained: idle datagram state is not worth waiting for.
+        let stop = async move {
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    () = pingclair_proxy::drain::stopping() => return,
+                    changed = shutdown.changed() => if changed.is_err() { return },
+                }
+            }
+        };
+        pingclair_l4::serve_udp(
+            socket,
+            move || runtime.3.load().get(&address).cloned(),
+            Arc::clone(&self.budget),
+            stop,
+        )
+        .await;
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        Some(vec![self.address.clone()])
+    }
+}

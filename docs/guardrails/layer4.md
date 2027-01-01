@@ -330,3 +330,34 @@ Address policy and deadlines apply before publication and every dial attempt.
 Transient failures cannot extend the hard deadline; authoritative negatives and
 invalid updates revoke the whole pool. Relay retains session logging and metrics
 policy, but releases routing generations, pools and address snapshots after dial.
+
+## 📨 UDP relay (#417)
+
+A `udp/` listener (`Layer4Server.network = udp`) is served by `pingclair-l4/src/udp.rs`, not by the TCP
+session path; the two share only `Matcher`, `Upstream`, `Metrics`, `Observation` and the process-wide
+session semaphore in `Runtime`.
+
+- **Bounded by construction.** `max_connections` caps the per-listener session table, a UDP-only 4096
+  semaphore (created in `register`, separate from the TCP one) caps the process, each session owns one `proxy_buffer_size` buffer, and no datagram is queued:
+  steady-state sends use a single `poll_send` and drop on `Pending`. A fresh socket has no cached write
+  readiness, so `try_send` *and* a single poll both drop a session's first datagram; that one is sent with
+  an awaited `send` inside the session task (`Session::send_first`).
+- **Table entries leave through a drop guard** (`Registered`), so an aborted or panicking session task
+  cannot strand a slot.
+- **Routes are read only at admission.** Established sessions keep the policy (metrics, logger, idle, limit)
+  and their upstream socket; a reload affects new sessions. Listener address and limits are restart-only.
+- **Spoofed sources can fill the table.** A source address is only a key. The cap bounds the damage; it does
+  not make a full table distinguishable from an attack. Use `remote_ip` routes to limit who is admitted.
+- **Fail closed.** `validate_udp_options` and the adapter refuse every TCP-only option by name, and an
+  upstream that resolves to the listener's own address is refused in `PreparedUdp::prepare`.
+- UDP sockets only conflict with other UDP sockets; the H3 QUIC port is not checked at validation time.
+- **Reflection and spoofing.** Replies go to the unauthenticated source address, so a UDP relay in front of
+  an amplifying upstream (DNS) can reflect. Use `remote_ip` routes. The Pingclairfile defaults a UDP
+  `proxy_timeout` to 30s so spoofed sources hold slots briefly; JSON cannot distinguish an unset value and
+  keeps the 600s struct default. Each session costs one descriptor and one `proxy_buffer_size` buffer;
+  `fd_budget` does not count them.
+- **Size and block policy run per datagram**; oversized client datagrams and oversized (truncated) upstream
+  replies are dropped, never forwarded cut short.
+- **Shutdown does not drain UDP sessions**; they are aborted and logged as `cancelled`.
+- **Self-loop detection is per listener**: a loop through two UDP listeners or a later DNS change is bounded
+  only by the session caps.

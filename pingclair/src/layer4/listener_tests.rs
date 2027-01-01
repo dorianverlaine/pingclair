@@ -17,6 +17,7 @@ async fn process_quota_is_shared_and_released_across_listeners() {
             arc_swap::ArcSwap::default(),
             Arc::new(Semaphore::new(1)),
             pingclair_l4::DnsRuntime::default(),
+            arc_swap::ArcSwap::default(),
         ));
         let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
         let (stop, watch) = tokio::sync::watch::channel(false);
@@ -52,6 +53,7 @@ async fn process_quota_is_shared_and_released_across_listeners() {
             }));
         }
         runtime.publish(super::super::PreparedGeneration {
+            udp: Default::default(),
             listeners: generation,
             dns: runtime.2.prepare(vec![]),
         });
@@ -94,6 +96,7 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             arc_swap::ArcSwap::default(),
             Arc::new(Semaphore::new(1)),
             pingclair_l4::DnsRuntime::default(),
+            arc_swap::ArcSwap::default(),
         ));
         let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
         let (stop, watch) = tokio::sync::watch::channel(false);
@@ -120,6 +123,7 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             Arc::new(PreparedListener::prepare(&config, &[]).unwrap()),
         );
         runtime.publish(super::super::PreparedGeneration {
+            udp: Default::default(),
             listeners: generation,
             dns: runtime.2.prepare(vec![]),
         });
@@ -157,6 +161,7 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             Arc::new(PreparedListener::prepare(&config, &[]).unwrap()),
         );
         runtime.publish(super::super::PreparedGeneration {
+            udp: Default::default(),
             listeners: next,
             dns: runtime.2.prepare(vec![]),
         });
@@ -189,6 +194,7 @@ async fn dynamic_cloudflare_trust_updates_listener_admission_without_restart() {
             arc_swap::ArcSwap::default(),
             Arc::new(Semaphore::new(1)),
             pingclair_l4::DnsRuntime::default(),
+            arc_swap::ArcSwap::default(),
         ));
         let origin = AsyncListener::bind("127.0.0.1:0").await.unwrap();
         let (stop, watch) = tokio::sync::watch::channel(false);
@@ -229,6 +235,7 @@ async fn dynamic_cloudflare_trust_updates_listener_admission_without_restart() {
             ),
         );
         runtime.publish(super::super::PreparedGeneration {
+            udp: Default::default(),
             listeners: generation,
             dns,
         });

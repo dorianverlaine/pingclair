@@ -380,7 +380,12 @@ pub(crate) fn run_server_with_adapter(
     crate::fd_budget::warn_if_over_limit(crate::fd_budget::DescriptorReservation {
         pool_size: server.configuration.upstream_keepalive_pool_size,
         worker_threads: server.configuration.threads,
-        tcp_listeners: port_proxies.read().len() + config.layer4.len(),
+        tcp_listeners: port_proxies.read().len()
+            + config
+                .layer4
+                .iter()
+                .filter(|listener| listener.network == pingclair_core::config::Layer4Network::Tcp)
+                .count(),
         h3_ports: https_ports.len(),
         admin_listener: config.admin.as_ref().is_some_and(|admin| admin.enabled),
     });

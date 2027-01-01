@@ -5,7 +5,8 @@
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    PingclairConfig, covering_wildcard, normalize_domain_host, normalize_listen_addr,
+    Layer4Network, Layer4Server, PingclairConfig, covering_wildcard, normalize_domain_host,
+    normalize_listen_addr,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -41,7 +42,12 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         http.push(address.to_string());
     }
     let mut listeners = Vec::new();
+    let mut udp_listeners: Vec<String> = Vec::new();
     for server in &config.layer4 {
+        let udp = server.network == Layer4Network::Udp;
+        if udp {
+            validate_udp_options(server)?;
+        }
         if server.max_connections == 0 || server.max_connections > 4096 {
             return Err(invalid("layer4 max_connections must be between 1 and 4096"));
         }
@@ -123,7 +129,13 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         if address.port() == 0 {
             return Err(invalid("layer4 listener port must be nonzero"));
         }
-        for other in listeners.iter().chain(http.iter()) {
+        // 📡 UDP and TCP sockets do not conflict; UDP only collides with UDP.
+        let (peers, kind): (Vec<&String>, &str) = if udp {
+            (udp_listeners.iter().collect(), "UDP")
+        } else {
+            (listeners.iter().chain(http.iter()).collect(), "TCP")
+        };
+        for other in peers {
             let same = *other == address.to_string();
             let covered =
                 address.ip().is_unspecified() && covering_wildcard(other, &[address]).is_some();
@@ -134,11 +146,15 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                 .is_some_and(|other| covering_wildcard(&address.to_string(), &[other]).is_some());
             if same || covered || covering {
                 return Err(invalid(format!(
-                    "layer4 listener {address} overlaps TCP listener {other}"
+                    "layer4 listener {address} overlaps {kind} listener {other}"
                 )));
             }
         }
-        listeners.push(address.to_string());
+        if udp {
+            udp_listeners.push(address.to_string());
+        } else {
+            listeners.push(address.to_string());
+        }
         if server.preread_buffer_size == 0 || server.proxy_buffer_size == 0 {
             return Err(invalid("layer4 buffer sizes must be nonzero"));
         }
@@ -170,12 +186,22 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                             && port.parse::<u16>().is_ok_and(|p| p != 0)
                     })
                 });
+            if udp && (route.dynamic.is_some() || route.proxy_protocol.is_some()) {
+                return Err(invalid(
+                    "layer4 dynamic upstreams and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
+                ));
+            }
             if route.dynamic.is_none() && !valid {
                 return Err(invalid(format!(
                     "layer4 proxy requires one static host:port, got {upstream}"
                 )));
             }
             for matcher in &route.matches {
+                if udp && matcher.tls.is_some() {
+                    return Err(invalid(
+                        "layer4 tls matchers are TCP-only and are refused on UDP listeners",
+                    ));
+                }
                 if matcher.tls.is_none() && matcher.remote_ip.is_empty() {
                     return Err(invalid("layer4 matcher set must not be empty"));
                 }
@@ -203,6 +229,49 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
     }
     Ok(())
 }
+
+/// 🚫 Refuses every TCP-only option on a UDP listener by name (#417).
+///
+/// JSON has no notion of "explicitly set", so an option is refused when it
+/// differs from the declaration default, which is the only way it can matter.
+fn validate_udp_options(server: &Layer4Server) -> CompileResult<()> {
+    let defaults = Layer4Server::new(String::new());
+    let refused = [
+        ("proxy_protocol", server.proxy_protocol.is_some()),
+        (
+            "preread_timeout",
+            server.preread_timeout_ms != defaults.preread_timeout_ms,
+        ),
+        (
+            "preread_buffer_size",
+            server.preread_buffer_size != defaults.preread_buffer_size,
+        ),
+        (
+            "proxy_connect_timeout",
+            server.proxy_connect_timeout_ms != defaults.proxy_connect_timeout_ms,
+        ),
+        ("proxy_half_close", server.proxy_half_close),
+    ];
+    if let Some((name, _)) = refused.iter().find(|(_, set)| *set) {
+        return Err(invalid(format!(
+            "layer4 {name} is TCP-only and is refused on UDP listeners"
+        )));
+    }
+    if server.proxy_timeout_ms == 0 {
+        return Err(invalid(
+            "layer4 proxy_timeout on a UDP listener is the session idle timeout and must be positive",
+        ));
+    }
+    if server.proxy_buffer_size > MAX_UDP_DATAGRAM {
+        return Err(invalid(format!(
+            "layer4 proxy_buffer_size on a UDP listener is the datagram size limit and cannot exceed {MAX_UDP_DATAGRAM} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// 📨 Largest UDP payload over IPv4 (65535 - 8 UDP - 20 IP headers).
+const MAX_UDP_DATAGRAM: usize = 65_507;
 
 #[cfg(test)]
 #[path = "layer4_tests.rs"]

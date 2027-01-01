@@ -27,18 +27,18 @@ static COLLECTORS: LazyLock<Collectors> = LazyLock::new(|| {
     let collectors = Collectors {
         rejected: counters(
             "l4_admission_rejections_total",
-            "TCP connections refused before session allocation.",
+            "Stream or datagram sessions refused before session allocation.",
             &["listener"],
         ),
         completed: counters(
             "l4_connections_total",
-            "Completed TCP sessions by configured route and outcome.",
+            "Completed stream or datagram sessions by configured route and outcome.",
             &["listener", "route", "outcome"],
         ),
         active: IntGaugeVec::new(
             Opts::new(
                 "l4_active_connections",
-                "Accepted TCP sessions still in progress.",
+                "Accepted stream or datagram sessions still in progress.",
             ),
             &["listener"],
         )
@@ -50,7 +50,7 @@ static COLLECTORS: LazyLock<Collectors> = LazyLock::new(|| {
         ),
         connect: counters(
             "l4_upstream_connect_failures_total",
-            "TCP sessions ending in an upstream connection failure.",
+            "Sessions ending in an upstream connection failure.",
             &["listener", "reason"],
         ),
         attempts: counters(
@@ -66,7 +66,7 @@ static COLLECTORS: LazyLock<Collectors> = LazyLock::new(|| {
         duration: HistogramVec::new(
             HistogramOpts::new(
                 "l4_connection_duration_seconds",
-                "TCP session lifetime, including preread and connection time.",
+                "Session lifetime, including preread and connection time.",
             )
             .buckets(vec![0.01, 0.1, 1.0, 10.0, 60.0, 300.0, 3600.0]),
             &["listener"],

@@ -3,7 +3,7 @@
 
 use super::*;
 use pingclair_core::config::{
-    Layer4Matcher, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
+    Layer4Matcher, Layer4Network, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
     PRIVATE_RANGES, ProxyProtocolVersion,
 };
 
@@ -39,6 +39,7 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
     let config = crate::adapt(SOURCE).unwrap();
     let expected = Layer4Server {
         listen: ":9443".into(),
+        network: Layer4Network::Tcp,
         proxy_protocol: None,
         log: None,
         max_connections: 17,
@@ -872,5 +873,173 @@ fn layer4_cloudflare_trusted_proxies_compiles_and_preserves_json_compat() {
             .unwrap_err()
             .to_string()
             .contains("at least one trusted_proxies")
+    );
+}
+
+fn adapt_error(source: &str) -> String {
+    crate::adapt(source).unwrap_err().to_string()
+}
+
+#[test]
+fn udp_listener_adapts_caddy_l4_prefixes() {
+    let config = crate::adapt(
+        r#"{
+    layer4 {
+        udp/:5353 {
+            max_connections 64
+            proxy_timeout 30s
+            proxy_buffer_size 2k
+            @lan remote_ip 10.0.0.0/8
+            route @lan {
+                proxy udp/10.0.0.53:53
+            }
+            route {
+                proxy udp/dns.example:53
+            }
+        }
+        tcp/:9443 {
+            route {
+                proxy tcp/127.0.0.1:8443
+            }
+        }
+    }
+}"#,
+    )
+    .unwrap();
+    let udp = &config.layer4[0];
+    assert_eq!(udp.network, Layer4Network::Udp);
+    assert_eq!(udp.listen, ":5353");
+    assert_eq!(udp.routes[0].upstream, "10.0.0.53:53");
+    assert_eq!(udp.routes[1].upstream, "dns.example:53");
+    assert_eq!((udp.max_connections, udp.proxy_timeout_ms), (64, 30_000));
+    let tcp = &config.layer4[1];
+    assert_eq!(tcp.network, Layer4Network::Tcp);
+    assert_eq!(
+        (tcp.listen.as_str(), tcp.routes[0].upstream.as_str()),
+        (":9443", "127.0.0.1:8443")
+    );
+    // 📨 The default transport stays out of serialized JSON; UDP round-trips.
+    let json = serde_json::to_value(&config).unwrap();
+    assert!(json["layer4"][1].get("network").is_none());
+    assert_eq!(json["layer4"][0]["network"], "udp");
+    let decoded: PingclairConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.layer4, config.layer4);
+}
+
+#[test]
+fn udp_listener_refuses_tcp_only_options_by_name_in_the_dsl() {
+    for (option, name) in [
+        ("preread_timeout 5s", "preread_timeout"),
+        ("preread_buffer_size 4k", "preread_buffer_size"),
+        ("proxy_connect_timeout 5s", "proxy_connect_timeout"),
+        ("proxy_half_close on", "proxy_half_close"),
+        ("proxy_protocol", "proxy_protocol"),
+        ("trusted_proxies 10.0.0.0/8", "trusted_proxies"),
+    ] {
+        let source = format!(
+            "{{\n layer4 {{\n udp/:5353 {{\n {option}\n route {{\n proxy udp/127.0.0.1:53\n }}\n }}\n }}\n}}"
+        );
+        let error = adapt_error(&source);
+        assert!(
+            error.contains(name) && error.contains("TCP-only"),
+            "{option}: {error}"
+        );
+    }
+    let tls = "{\n layer4 {\n udp/:5353 {\n @t tls sni example.test\n route @t {\n proxy udp/127.0.0.1:53\n }\n }\n }\n}";
+    assert!(adapt_error(tls).contains("tls matcher"));
+    let outbound = "{\n layer4 {\n udp/:5353 {\n route {\n proxy udp/127.0.0.1:53 {\n proxy_protocol v2\n }\n }\n }\n }\n}";
+    assert!(adapt_error(outbound).contains("TCP-only"));
+}
+
+#[test]
+fn upstream_scheme_must_match_the_listener_transport() {
+    let bare = "{\n layer4 {\n udp/:5353 {\n route {\n proxy 127.0.0.1:53\n }\n }\n }\n}";
+    assert!(adapt_error(bare).contains("udp/host:port"));
+    let crossed = "{\n layer4 {\n :9443 {\n route {\n proxy udp/127.0.0.1:53\n }\n }\n }\n}";
+    assert!(adapt_error(crossed).contains("requires a udp/ listener"));
+}
+
+#[test]
+fn udp_listener_json_is_validated_fail_closed() {
+    let base = serde_json::json!({
+        "layer4": [{
+            "listen": ":5353",
+            "network": "udp",
+            "routes": [{ "upstream": "127.0.0.1:53" }]
+        }]
+    });
+    let parsed: PingclairConfig = serde_json::from_value(base.clone()).unwrap();
+    crate::compiler::validate_config(&parsed).unwrap();
+    for (field, value, name) in [
+        (
+            "proxy_half_close",
+            serde_json::json!(true),
+            "proxy_half_close",
+        ),
+        (
+            "preread_timeout_ms",
+            serde_json::json!(1),
+            "preread_timeout",
+        ),
+        (
+            "preread_buffer_size",
+            serde_json::json!(1),
+            "preread_buffer_size",
+        ),
+        (
+            "proxy_connect_timeout_ms",
+            serde_json::json!(1),
+            "proxy_connect_timeout",
+        ),
+        ("proxy_timeout_ms", serde_json::json!(0), "idle timeout"),
+        (
+            "proxy_buffer_size",
+            serde_json::json!(70_000),
+            "datagram size limit",
+        ),
+        (
+            "proxy_protocol",
+            serde_json::json!({ "trusted_proxies": ["10.0.0.0/8"] }),
+            "proxy_protocol",
+        ),
+    ] {
+        let mut changed = base.clone();
+        changed["layer4"][0][field] = value;
+        let parsed: PingclairConfig = serde_json::from_value(changed).unwrap();
+        let error = crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(name), "{field}: {error}");
+    }
+    let mut tls = base.clone();
+    tls["layer4"][0]["routes"][0]["matches"] =
+        serde_json::json!([{ "tls": { "sni": ["a.test"] } }]);
+    let parsed: PingclairConfig = serde_json::from_value(tls).unwrap();
+    assert!(
+        crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string()
+            .contains("TCP-only")
+    );
+
+    // 📡 UDP and TCP may share a port; two UDP listeners may not.
+    let mut shared = base.clone();
+    shared["layer4"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "listen": ":5353", "routes": [{ "upstream": "127.0.0.1:9" }]
+        }));
+    let parsed: PingclairConfig = serde_json::from_value(shared).unwrap();
+    crate::compiler::validate_config(&parsed).unwrap();
+    let mut twice = base;
+    let duplicate = twice["layer4"][0].clone();
+    twice["layer4"].as_array_mut().unwrap().push(duplicate);
+    let parsed: PingclairConfig = serde_json::from_value(twice).unwrap();
+    assert!(
+        crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps UDP")
     );
 }

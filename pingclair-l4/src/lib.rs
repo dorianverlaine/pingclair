@@ -15,5 +15,7 @@ pub use dns::{DnsPreparation, DnsRuntime};
 mod metrics;
 mod observation;
 mod session;
+mod udp;
 mod upstream;
 pub use session::PreparedListener;
+pub use udp::{PreparedUdp, serve_udp};

@@ -34,16 +34,39 @@ impl Layer4ProxyProtocol {
     pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 }
 
-/// 🔌 One plain TCP listener; TLS belongs to the selected upstream.
+/// 🔌 Transport a Layer 4 listener binds (#417).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Layer4Network {
+    /// 🌊 Stream relay with preread, the default.
+    #[default]
+    #[serde(rename = "tcp")]
+    Tcp,
+    /// 📨 Datagram relay with a bounded per-client session table.
+    #[serde(rename = "udp")]
+    Udp,
+}
+
+impl Layer4Network {
+    /// 🏷️ True for the default transport, so it is omitted from serialized JSON.
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp)
+    }
+}
+
+/// 🔌 One plain TCP or UDP listener; TLS belongs to the selected upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer4Server {
     /// 📍 An IP socket address, with `:port` denoting a wildcard.
     pub listen: String,
+    /// 📡 Transport; `udp` relays datagrams and refuses TCP-only options (#417).
+    #[serde(default, skip_serializing_if = "Layer4Network::is_tcp")]
+    pub network: Layer4Network,
     /// 🪪 Optional inbound HAProxy PROXY protocol v1/v2 policy (#416).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<Layer4ProxyProtocol>,
     /// 🚦 Maximum admitted sessions, including preread and upstream connection time.
+    /// On UDP listeners this caps live client sessions.
     #[serde(default = "max_connections")]
     pub max_connections: usize,
     /// ⏱️ One deadline for classification, in milliseconds.
@@ -56,12 +79,13 @@ pub struct Layer4Server {
     #[serde(default = "connect_timeout")]
     pub proxy_connect_timeout_ms: u64,
     /// ⏱️ Maximum inactivity between I/O operations, in milliseconds.
+    /// On UDP listeners this is the idle timeout of one client session.
     #[serde(default = "proxy_timeout")]
     pub proxy_timeout_ms: u64,
     /// 🌊 Whether EOF shuts down only the corresponding write direction.
     #[serde(default)]
     pub proxy_half_close: bool,
-    /// 📦 Relay buffer capacity for each direction.
+    /// 📦 Relay buffer capacity for each direction; the maximum datagram size on UDP.
     #[serde(default = "buffer_size")]
     pub proxy_buffer_size: usize,
     /// 📝 An opt-in connection access log using the shared runtime writer.
@@ -139,6 +163,7 @@ impl Layer4Server {
     pub fn new(listen: String) -> Self {
         Self {
             listen,
+            network: Layer4Network::Tcp,
             proxy_protocol: None,
             max_connections: max_connections(),
             preread_timeout_ms: preread_timeout(),
