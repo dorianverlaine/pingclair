@@ -6,7 +6,7 @@
 use super::{AdapterError, args::expect_one_argument};
 use crate::caddyfile::parser::caddy_ast::Directive;
 use pingclair_core::config::{
-    Layer4Matcher, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
+    Layer4Matcher, Layer4Network, Layer4ProxyProtocol, Layer4Route, Layer4Server, Layer4TlsMatcher,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -60,7 +60,19 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 ));
             }
         }
-        let mut server = Layer4Server::new(listener.name.clone());
+        // 📡 caddy-l4 spells the transport as an address prefix: `udp/:5353`, `tcp/:9443`.
+        let (network, listen) = split_network(&listener.name);
+        let udp = network == Layer4Network::Udp;
+        let mut server = Layer4Server::new(listen.to_string());
+        server.network = network;
+        if udp {
+            // ⏱️ Datagram sources are unauthenticated; 600s of TCP idle time would let spoofed
+            // sources hold session slots for ten minutes.
+            server.proxy_timeout_ms = pingclair_core::config::UDP_DEFAULT_PROXY_TIMEOUT_MS;
+        }
+        if udp && has_proxy_protocol {
+            return Err(tcp_only(listener, "proxy_protocol"));
+        }
         let mut matchers = HashMap::new();
         // 🔎 Resolve definitions first so routes may reference a later matcher.
         for item in children(listener)? {
@@ -81,6 +93,9 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 if set == Layer4Matcher::default() {
                     return Err(invalid(item, "empty matcher set"));
                 }
+                if udp && set.tls.is_some() {
+                    return Err(tcp_only(item, "tls matcher"));
+                }
                 matchers.insert(item.name.clone(), set);
             }
         }
@@ -97,6 +112,9 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                             .cloned()
                             .ok_or_else(|| invalid(item, &format!("undefined matcher {name}")))?,
                     );
+                }
+                if udp && sets.iter().any(|set| set.tls.is_some()) {
+                    return Err(tcp_only(item, "tls matcher"));
                 }
                 let handlers = children(item)?;
                 if handlers
@@ -116,6 +134,13 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                     return Err(unsupported(proxy));
                 }
                 let (upstream, dynamic, proxy_protocol) = dynamic::source(proxy)?;
+                let upstream = route_upstream(proxy, network, upstream, dynamic.is_some())?;
+                if udp && (dynamic.is_some() || proxy_protocol.is_some()) {
+                    return Err(tcp_only(
+                        proxy,
+                        "dynamic upstreams and outbound proxy_protocol",
+                    ));
+                }
                 server.routes.push(Layer4Route {
                     dynamic,
                     matches: sets,
@@ -126,6 +151,19 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
             }
             if !options.insert(item.name.as_str()) {
                 return Err(invalid(item, "duplicate option"));
+            }
+            if udp
+                && matches!(
+                    item.name.as_str(),
+                    "proxy_protocol"
+                        | "trusted_proxies"
+                        | "preread_timeout"
+                        | "preread_buffer_size"
+                        | "proxy_connect_timeout"
+                        | "proxy_half_close"
+                )
+            {
+                return Err(tcp_only(item, &item.name));
             }
             if item.name == "proxy_protocol" {
                 if !item.args.is_empty() {
@@ -266,6 +304,52 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
         return Err(invalid(d, "expected at least one listener"));
     }
     Ok(servers)
+}
+
+/// 📡 Splits a caddy-l4 network prefix (`udp/`, `tcp/`) from a listener address.
+fn split_network(name: &str) -> (Layer4Network, &str) {
+    if let Some(rest) = name.strip_prefix("udp/") {
+        (Layer4Network::Udp, rest)
+    } else if let Some(rest) = name.strip_prefix("tcp/") {
+        (Layer4Network::Tcp, rest)
+    } else {
+        (Layer4Network::Tcp, name)
+    }
+}
+
+/// 🚫 Names a TCP-only option refused on a UDP listener.
+fn tcp_only(d: &Directive, what: &str) -> AdapterError {
+    invalid(
+        d,
+        &format!("{what} is TCP-only and is refused on a udp/ listener"),
+    )
+}
+
+/// 🧭 Applies the caddy-l4 upstream scheme: a UDP listener needs `udp/host:port`.
+fn route_upstream(
+    proxy: &Directive,
+    network: Layer4Network,
+    upstream: String,
+    dynamic: bool,
+) -> Result<String> {
+    if dynamic {
+        return Ok(upstream);
+    }
+    match (network, upstream.strip_prefix("udp/")) {
+        (Layer4Network::Udp, Some(rest)) => Ok(rest.to_string()),
+        (Layer4Network::Udp, None) => Err(invalid(
+            proxy,
+            "a udp/ listener requires a udp/host:port upstream",
+        )),
+        (Layer4Network::Tcp, Some(_)) => Err(invalid(
+            proxy,
+            "a udp/ upstream requires a udp/ listener; a TCP listener relays streams",
+        )),
+        (Layer4Network::Tcp, None) => Ok(upstream
+            .strip_prefix("tcp/")
+            .unwrap_or(&upstream)
+            .to_string()),
+    }
 }
 
 fn expand_ip_arguments(d: &Directive, args: &[String]) -> Result<Vec<String>> {

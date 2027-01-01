@@ -243,11 +243,11 @@ impl Drop for InFlight {
 /// covers every other ending too, so a connection the client closed first
 /// is never waited for.
 #[derive(Debug)]
-pub(crate) struct OpenConnection(());
+pub struct OpenConnection(());
 
 impl OpenConnection {
-    /// 🔌 Counts one connection as open.
-    pub(crate) fn enter() -> Self {
+    /// 🔌 Counts one connection or teardown task as open until `Drop`.
+    pub fn enter() -> Self {
         OPEN.enter();
         Self(())
     }

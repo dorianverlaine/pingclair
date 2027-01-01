@@ -9,6 +9,10 @@ use prometheus::IntCounter;
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 use std::{net::SocketAddr, time::Duration};
@@ -103,7 +107,16 @@ pub(crate) struct IoStats {
     pub written: u64,
 }
 
+/// 📊 Shared atomic byte counters updated outside the session task so
+/// cancelled sessions still record final totals in `Observation::drop`.
+#[derive(Default)]
+pub(crate) struct LiveCounts {
+    pub downstream_read: AtomicU64,
+    pub upstream_written: AtomicU64,
+}
+
 pub(crate) struct Observation<'a> {
+    pub protocol: &'static str,
     pub log: Option<(&'a AccessLogger, &'a str, SocketAddr)>,
     pub upstream_addr: Option<SocketAddr>,
     pub connect_time: Option<Duration>,
@@ -114,6 +127,7 @@ pub(crate) struct Observation<'a> {
     pub outcome: Option<Outcome>,
     pub downstream: IoStats,
     pub upstream: IoStats,
+    pub live_counts: Option<Arc<LiveCounts>>,
 }
 
 impl<'a> Observation<'a> {
@@ -124,6 +138,7 @@ impl<'a> Observation<'a> {
             metrics.active.inc();
         }
         Self {
+            protocol: "TCP",
             log: None,
             upstream_addr: None,
             connect_time: None,
@@ -134,6 +149,7 @@ impl<'a> Observation<'a> {
             outcome: None,
             downstream: IoStats::default(),
             upstream: IoStats::default(),
+            live_counts: None,
         }
     }
     pub fn finish(&mut self, result: &io::Result<()>) {
@@ -166,19 +182,27 @@ impl Drop for Observation<'_> {
         };
         let outcome = self.outcome.unwrap_or(Outcome::Cancelled);
         if let Some((logger, listener, remote)) = self.log {
+            let (bytes_received, upstream_bytes_sent) = match &self.live_counts {
+                Some(counts) => (
+                    counts.downstream_read.load(Ordering::Relaxed),
+                    counts.upstream_written.load(Ordering::Relaxed),
+                ),
+                None => (self.downstream.read, self.upstream.written),
+            };
             logger.log_stream(&StreamEntry {
                 started_unix: unix_started_at(started.into_std()),
+                protocol: self.protocol,
                 listener,
                 remote,
                 route: self.route,
                 outcome: outcome.name(),
                 status: outcome.status(),
-                bytes_received: self.downstream.read,
+                bytes_received,
                 bytes_sent: self.downstream.written,
                 session_time: started.elapsed(),
                 upstream: self.upstream_addr,
                 upstream_bytes_received: self.upstream.read,
-                upstream_bytes_sent: self.upstream.written,
+                upstream_bytes_sent,
                 upstream_connect_time: self.connect_time,
             });
         }

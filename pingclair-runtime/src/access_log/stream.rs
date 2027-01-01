@@ -6,11 +6,12 @@
 use super::{AccessLogger, LogFormat, write_json_display};
 use std::{fmt, fmt::Write, net::SocketAddr, time::Duration};
 
-/// 🧾 One completed TCP session; byte counts describe successful socket I/O.
+/// 🧾 One completed TCP or UDP session; byte counts describe successful socket I/O.
 ///
 /// 🔐 This record deliberately contains no payload, SNI, or negotiated TLS fields.
 pub struct StreamEntry<'a> {
     pub started_unix: f64,
+    pub protocol: &'a str,
     pub listener: &'a str,
     pub remote: SocketAddr,
     pub route: Option<usize>,
@@ -72,7 +73,7 @@ impl AccessLogger {
             }
         };
         field("ts", format_args!("{}", entry.started_unix), false);
-        field("protocol", format_args!("TCP"), true);
+        field("protocol", format_args!("{}", entry.protocol), true);
         field("listener", format_args!("{}", entry.listener), true);
         field(
             "remote_addr",
@@ -146,6 +147,7 @@ mod tests {
     fn entry() -> StreamEntry<'static> {
         StreamEntry {
             started_unix: 123.5,
+            protocol: "TCP",
             listener: "[::]:9443",
             remote: "[::ffff:127.0.0.1]:1234".parse().unwrap(),
             route: Some(0),
@@ -173,6 +175,11 @@ mod tests {
             "bytes_received": 13, "bytes_sent": 7, "session_time": 1.2, "upstream_addr": "127.0.0.1:8443",
             "upstream_bytes_received": 7, "upstream_bytes_sent": 13, "upstream_connect_time": 0.005})
         );
+        let mut udp = entry();
+        udp.protocol = "UDP";
+        let udp_record: serde_json::Value =
+            serde_json::from_str(&logger.format_stream(&udp)).unwrap();
+        assert_eq!(udp_record["protocol"], "UDP");
     }
 
     #[test]

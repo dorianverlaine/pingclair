@@ -28,6 +28,10 @@ pub(crate) struct DescriptorReservation {
     pub(crate) tcp_listeners: usize,
     /// 🚀 HTTP/3 ports, each with its own connector and UDP socket.
     pub(crate) h3_ports: usize,
+    /// 📨 UDP listeners, each with a receive socket and a cloned reply handle.
+    pub(crate) udp_listeners: usize,
+    /// 📨 Relay sessions UDP listeners may hold at once, one upstream socket each.
+    pub(crate) udp_sessions: usize,
     /// 🔧 Whether the admin API holds a listening socket.
     pub(crate) admin_listener: bool,
 }
@@ -41,10 +45,14 @@ impl DescriptorReservation {
             .saturating_add(self.pool_size.saturating_mul(self.h3_ports))
     }
 
-    /// 🧮 The descriptors held however little traffic arrives: the listening
-    /// sockets, plus the three standard streams.
+    /// 🧮 The descriptors held by listening sockets, standard streams, UDP
+    /// reply socket clones, and the configured UDP session ceiling.
     pub(crate) fn fixed_descriptors(&self) -> usize {
-        3 + self.tcp_listeners + self.h3_ports + usize::from(self.admin_listener)
+        3 + self.tcp_listeners
+            + self.h3_ports
+            + self.udp_listeners.saturating_mul(2)
+            + self.udp_sessions
+            + usize::from(self.admin_listener)
     }
 
     /// 🧮 Everything above, before a single client connection is counted.
@@ -93,6 +101,14 @@ pub(crate) fn warn_if_over_limit(reservation: DescriptorReservation) {
     if (reserved as u64) <= limit {
         return;
     }
+    let hint = if reservation.udp_sessions > 0 {
+        "⚠️ Upstream keepalive pools and UDP Layer 4 sessions can hold more file descriptors than \
+         RLIMIT_NOFILE allows; raise the limit (ulimit -n / LimitNOFILE), lower \
+         `upstream_keepalive_pool_size`, or lower Layer 4 UDP `max_connections`"
+    } else {
+        "⚠️ Upstream keepalive pools can hold more file descriptors than RLIMIT_NOFILE allows; \
+         raise the limit (ulimit -n / LimitNOFILE) or lower `upstream_keepalive_pool_size`"
+    };
     tracing::warn!(
         reserved,
         limit,
@@ -101,8 +117,9 @@ pub(crate) fn warn_if_over_limit(reservation: DescriptorReservation) {
         worker_threads = reservation.worker_threads,
         tcp_listeners = reservation.tcp_listeners,
         h3_ports = reservation.h3_ports,
-        "⚠️ Upstream keepalive pools can hold more file descriptors than RLIMIT_NOFILE allows; \
-         raise the limit (ulimit -n / LimitNOFILE) or lower `upstream_keepalive_pool_size`"
+        udp_listeners = reservation.udp_listeners,
+        udp_sessions = reservation.udp_sessions,
+        "{hint}"
     );
 }
 
@@ -118,6 +135,8 @@ mod tests {
             worker_threads: 4,
             tcp_listeners: 2,
             h3_ports: 1,
+            udp_listeners: 0,
+            udp_sessions: 0,
             admin_listener: true,
         };
         assert_eq!(
@@ -138,8 +157,24 @@ mod tests {
             worker_threads: 0,
             tcp_listeners: 1,
             h3_ports: 0,
+            udp_listeners: 0,
+            udp_sessions: 0,
             admin_listener: false,
         };
         assert_eq!(reservation.total(), 100 + 4);
+    }
+
+    #[test]
+    fn udp_sessions_and_sockets_count_as_fixed_descriptors() {
+        let reservation = DescriptorReservation {
+            pool_size: 0,
+            worker_threads: 1,
+            tcp_listeners: 0,
+            h3_ports: 0,
+            udp_listeners: 2,
+            udp_sessions: 100,
+            admin_listener: false,
+        };
+        assert_eq!(reservation.fixed_descriptors(), 3 + 2 * 2 + 100);
     }
 }

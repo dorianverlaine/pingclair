@@ -4,6 +4,9 @@
 #[path = "integration/layer4.rs"]
 mod layer4;
 
+#[path = "integration/layer4_udp.rs"]
+mod layer4_udp;
+
 #[path = "integration/canonical_redirect.rs"]
 mod canonical_redirect;
 

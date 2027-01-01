@@ -34,16 +34,39 @@ impl Layer4ProxyProtocol {
     pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 }
 
-/// 🔌 One plain TCP listener; TLS belongs to the selected upstream.
+/// 🔌 Transport a Layer 4 listener binds (#417).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Layer4Network {
+    /// 🌊 Stream relay with preread, the default.
+    #[default]
+    #[serde(rename = "tcp")]
+    Tcp,
+    /// 📨 Datagram relay with a bounded per-client session table.
+    #[serde(rename = "udp")]
+    Udp,
+}
+
+impl Layer4Network {
+    /// 🏷️ True for the default transport, so it is omitted from serialized JSON.
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp)
+    }
+}
+
+/// 🔌 One plain TCP or UDP listener; TLS belongs to the selected upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Layer4ServerWire")]
 pub struct Layer4Server {
     /// 📍 An IP socket address, with `:port` denoting a wildcard.
     pub listen: String,
+    /// 📡 Transport; `udp` relays datagrams and refuses TCP-only options (#417).
+    #[serde(default, skip_serializing_if = "Layer4Network::is_tcp")]
+    pub network: Layer4Network,
     /// 🪪 Optional inbound HAProxy PROXY protocol v1/v2 policy (#416).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<Layer4ProxyProtocol>,
     /// 🚦 Maximum admitted sessions, including preread and upstream connection time.
+    /// On UDP listeners this caps live client sessions.
     #[serde(default = "max_connections")]
     pub max_connections: usize,
     /// ⏱️ One deadline for classification, in milliseconds.
@@ -56,12 +79,13 @@ pub struct Layer4Server {
     #[serde(default = "connect_timeout")]
     pub proxy_connect_timeout_ms: u64,
     /// ⏱️ Maximum inactivity between I/O operations, in milliseconds.
+    /// On UDP listeners this is the idle timeout of one client session.
     #[serde(default = "proxy_timeout")]
     pub proxy_timeout_ms: u64,
     /// 🌊 Whether EOF shuts down only the corresponding write direction.
     #[serde(default)]
     pub proxy_half_close: bool,
-    /// 📦 Relay buffer capacity for each direction.
+    /// 📦 Relay buffer capacity for each direction; the maximum datagram size on UDP.
     #[serde(default = "buffer_size")]
     pub proxy_buffer_size: usize,
     /// 📝 An opt-in connection access log using the shared runtime writer.
@@ -69,6 +93,205 @@ pub struct Layer4Server {
     pub log: Option<super::LogConfig>,
     /// 🧭 Routes retain declaration order; the first match wins.
     pub routes: Vec<Layer4Route>,
+}
+
+/// 📨 Idle timeout a UDP listener gets when none is written: datagram sources are
+/// unauthenticated, so the 600s stream default would let spoofed sources hold slots.
+pub const UDP_DEFAULT_PROXY_TIMEOUT_MS: u64 = 30_000;
+
+/// 🪞 Deserialization shape of [`Layer4Server`].
+///
+/// `proxy_timeout_ms` is optional here so an unset value can take a default that
+/// depends on `network`, which a field-level serde default cannot see.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layer4ServerWire {
+    listen: String,
+    #[serde(default)]
+    network: Layer4Network,
+    #[serde(default)]
+    proxy_protocol: Option<Layer4ProxyProtocol>,
+    #[serde(default = "max_connections")]
+    max_connections: usize,
+    #[serde(default = "preread_timeout")]
+    preread_timeout_ms: u64,
+    #[serde(default = "buffer_size")]
+    preread_buffer_size: usize,
+    #[serde(default = "connect_timeout")]
+    proxy_connect_timeout_ms: u64,
+    #[serde(default)]
+    proxy_timeout_ms: Option<u64>,
+    #[serde(default)]
+    proxy_half_close: bool,
+    #[serde(default = "buffer_size")]
+    proxy_buffer_size: usize,
+    #[serde(default)]
+    log: Option<super::LogConfig>,
+    routes: Vec<Layer4Route>,
+}
+
+impl From<Layer4ServerWire> for Layer4Server {
+    fn from(wire: Layer4ServerWire) -> Self {
+        let default_timeout = match wire.network {
+            Layer4Network::Tcp => proxy_timeout(),
+            Layer4Network::Udp => UDP_DEFAULT_PROXY_TIMEOUT_MS,
+        };
+        Self {
+            listen: wire.listen,
+            network: wire.network,
+            proxy_protocol: wire.proxy_protocol,
+            max_connections: wire.max_connections,
+            preread_timeout_ms: wire.preread_timeout_ms,
+            preread_buffer_size: wire.preread_buffer_size,
+            proxy_connect_timeout_ms: wire.proxy_connect_timeout_ms,
+            proxy_timeout_ms: wire.proxy_timeout_ms.unwrap_or(default_timeout),
+            proxy_half_close: wire.proxy_half_close,
+            proxy_buffer_size: wire.proxy_buffer_size,
+            log: wire.log,
+            routes: wire.routes,
+        }
+    }
+}
+
+/// 🔌 Returns whether two socket addresses conflict on the same transport.
+///
+/// Canonicalizes IPv4-mapped IPv6 addresses (`[::ffff:127.0.0.1]` == `127.0.0.1`)
+/// and accounts for dual-stack `[::]` and IPv4-only `0.0.0.0` wildcards.
+pub fn socket_addresses_overlap(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
+    let a = std::net::SocketAddr::new(a.ip().to_canonical(), a.port());
+    let b = std::net::SocketAddr::new(b.ip().to_canonical(), b.port());
+    if a == b {
+        return true;
+    }
+    (a.ip().is_unspecified() && super::covering_wildcard(&b.to_string(), &[a]).is_some())
+        || (b.ip().is_unspecified() && super::covering_wildcard(&a.to_string(), &[b]).is_some())
+}
+
+/// 📡 Returns whether a datagram sent to `target` can land on `listener`.
+///
+/// Matches dual-stack semantics: `[::]` receives IPv4 and IPv6 traffic, while
+/// `0.0.0.0` receives IPv4 only.
+pub fn udp_address_owns(listener: std::net::SocketAddr, target: std::net::SocketAddr) -> bool {
+    if listener.port() != target.port() {
+        return false;
+    }
+    let l = listener.ip().to_canonical();
+    let t = target.ip().to_canonical();
+    if l == t {
+        return true;
+    }
+    match (
+        l.is_unspecified(),
+        l.is_ipv6(),
+        t.is_unspecified(),
+        t.is_ipv6(),
+    ) {
+        (true, true, _, _) | (_, _, true, true) => true,
+        (true, false, _, _) => t.is_ipv4(),
+        (_, _, true, false) => l.is_ipv4(),
+        _ => false,
+    }
+}
+
+/// 🚀 Computes the UDP socket addresses that HTTP/3 binds for `config`.
+///
+/// Applies `bind_listeners` and `SharedPortFold` first so `proxy_protocol_listen`
+/// and `listener_options` match the runtime's exact listener addresses.
+pub fn h3_udp_addresses(config: &super::PingclairConfig) -> Vec<String> {
+    let bound = super::bind_listeners(config);
+    let effective = match super::SharedPortFold::plan(&bound, &[]) {
+        Ok(fold) if !fold.folded().is_empty() => {
+            let mut owned = bound.into_owned();
+            fold.apply(&mut owned);
+            std::borrow::Cow::Owned(owned)
+        }
+        _ => bound,
+    };
+    let (http_port, https_port) = (effective.global.http_port, effective.global.https_port);
+    let mut proxy_protocol_addresses: std::collections::HashSet<String> = effective
+        .servers
+        .iter()
+        .flat_map(|server| {
+            server
+                .proxy_protocol_listen
+                .iter()
+                .map(|declared| super::normalize_listen_addr(declared))
+        })
+        .collect();
+    for (address, options) in &effective.global.listener_options {
+        let normalized = super::normalize_listen_addr(address);
+        match options.proxy_protocol {
+            Some(true) => {
+                proxy_protocol_addresses.insert(normalized);
+            }
+            Some(false) => {
+                proxy_protocol_addresses.remove(&normalized);
+            }
+            None => {}
+        }
+    }
+    let mut addresses = Vec::new();
+    for server in &effective.servers {
+        for address in server.listen_addresses(http_port, https_port) {
+            if !server.requires_tls_on(&address, http_port, https_port) {
+                continue;
+            }
+            let explicit =
+                super::listener_options_for(&effective.global.listener_options, &address)
+                    .and_then(|o| o.http3);
+            if !proxy_protocol_addresses.contains(&address)
+                && explicit.unwrap_or(effective.global.http3)
+            {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
+/// 🔁 Finds a UDP relay loop among listeners.
+///
+/// Each entry is a listener address and the literal addresses its routes dial. A
+/// datagram sent to an address another listener owns is relayed again, so a cycle
+/// creates sessions without end until a cap stops it. Returns one listener on a cycle.
+pub fn udp_relay_cycle(
+    listeners: &[(std::net::SocketAddr, Vec<std::net::SocketAddr>)],
+) -> Option<std::net::SocketAddr> {
+    let edges: Vec<Vec<usize>> = listeners
+        .iter()
+        .map(|(_, targets)| {
+            (0..listeners.len())
+                .filter(|&other| {
+                    targets
+                        .iter()
+                        .any(|&t| udp_address_owns(listeners[other].0, t))
+                })
+                .collect()
+        })
+        .collect();
+    // 🧭 Depth-first search with three colors; listener counts are tiny and load-time only.
+    let mut state = vec![0u8; listeners.len()];
+    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> Option<usize> {
+        state[node] = 1;
+        for &next in &edges[node] {
+            if state[next] == 1 {
+                return Some(next);
+            }
+            if state[next] == 0
+                && let Some(found) = visit(next, edges, state)
+            {
+                return Some(found);
+            }
+        }
+        state[node] = 2;
+        None
+    }
+    (0..listeners.len()).find_map(|start| {
+        (state[start] == 0)
+            .then(|| visit(start, &edges, &mut state))
+            .flatten()
+            .map(|node| listeners[node].0)
+    })
 }
 
 /// 🧭 A route selects one upstream without interpreting HTTP.
@@ -139,6 +362,7 @@ impl Layer4Server {
     pub fn new(listen: String) -> Self {
         Self {
             listen,
+            network: Layer4Network::Tcp,
             proxy_protocol: None,
             max_connections: max_connections(),
             preread_timeout_ms: preread_timeout(),
