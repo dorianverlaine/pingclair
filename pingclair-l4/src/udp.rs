@@ -87,8 +87,15 @@ impl PreparedUdp {
             .map_err(|_| invalid("L4 UDP listener requires an IP address and port"))?;
         let mut routes = Vec::with_capacity(config.routes.len());
         for route in &config.routes {
-            if route.dynamic.is_some() || route.proxy_protocol.is_some() {
-                return Err(invalid("dynamic upstreams and proxy_protocol are TCP-only"));
+            if route.dynamic.is_some()
+                || route.proxy_protocol.is_some()
+                || route.transparent
+                || !route.upstreams.is_empty()
+                || !route.lb_policy.is_default()
+            {
+                return Err(invalid(
+                    "dynamic upstreams, upstream pools, lb_policy, transparent, and proxy_protocol are TCP-only",
+                ));
             }
             let upstream = Upstream::prepare(&route.upstream)?;
             // 🔁 A datagram relayed to its own listener would be relayed again, creating

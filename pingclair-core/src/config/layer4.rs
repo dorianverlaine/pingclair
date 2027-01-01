@@ -294,7 +294,49 @@ pub fn udp_relay_cycle(
     })
 }
 
-/// 🧭 A route selects one upstream without interpreting HTTP.
+/// ⚖️ Load-balancing selection policy for a Layer 4 upstream pool (#419).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer4LbPolicy {
+    /// 🔁 Weighted round-robin rotation across healthy members with capacity.
+    #[default]
+    RoundRobin,
+    /// 📉 Weighted least active connections compared without floating point.
+    LeastConn,
+    /// #️⃣ Keyed SipHash on canonicalized client IP across eligible members.
+    IpHash,
+    /// 🎲 Weighted pseudo-random selection across eligible members.
+    Random,
+}
+
+impl Layer4LbPolicy {
+    /// 🏷️ True for the default policy, so it is omitted from serialized JSON.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::RoundRobin)
+    }
+}
+
+/// ⚖️ Upper bound on a single upstream member's relative weight.
+pub const MAX_LAYER4_UPSTREAM_WEIGHT: u32 = 10_000;
+
+/// 🚦 Upper bound on a single upstream member's concurrent connection cap.
+pub const MAX_LAYER4_UPSTREAM_CONNECTIONS: usize = 4_096;
+
+/// 🎯 One static upstream target inside a Layer 4 pool (#419).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer4UpstreamTarget {
+    /// 📍 Static host and port; resolution belongs to provisioning.
+    pub address: String,
+    /// ⚖️ Relative selection weight (`1..=10_000`, default `1`).
+    #[serde(default = "default_upstream_weight")]
+    pub weight: u32,
+    /// 🚦 Optional concurrent connection cap for this member (`1..=4096`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+}
+
+/// 🧭 A route selects one upstream or pool without interpreting HTTP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layer4Route {
@@ -304,7 +346,13 @@ pub struct Layer4Route {
     /// 📍 One static host and port; resolution belongs to provisioning.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream: String,
-    /// 🌐 An opt-in DNS source, mutually exclusive with a static upstream.
+    /// 🎯 Multi-upstream pool targets (#419), mutually exclusive with `upstream` and `dynamic`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<Layer4UpstreamTarget>,
+    /// ⚖️ Selection policy for `upstreams` (default `round_robin`).
+    #[serde(default, skip_serializing_if = "Layer4LbPolicy::is_default")]
+    pub lb_policy: Layer4LbPolicy,
+    /// 🌐 An opt-in DNS source, mutually exclusive with static upstreams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<super::Layer4Dynamic>,
     /// 🪪 Optional outbound HAProxy PROXY protocol header version (#345).
@@ -342,6 +390,10 @@ pub struct Layer4TlsMatcher {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn default_upstream_weight() -> u32 {
+    1
 }
 
 fn max_connections() -> usize {

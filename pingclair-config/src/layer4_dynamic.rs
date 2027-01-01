@@ -30,11 +30,15 @@ pub(crate) fn validate_pools(config: &PingclairConfig) -> CompileResult<()> {
 }
 
 pub(crate) fn validate_source(route: &Layer4Route) -> CompileResult<()> {
-    match (&route.dynamic, route.upstream.is_empty()) {
-        (Some(Layer4Dynamic::A(dns)), true) => validate_dns(dns),
-        (None, false) => Ok(()),
-        (Some(_), false) | (None, true) => Err(invalid(
-            "layer4 proxy requires exactly one static upstream or dynamic source",
+    match (
+        &route.dynamic,
+        route.upstream.is_empty(),
+        route.upstreams.is_empty(),
+    ) {
+        (Some(Layer4Dynamic::A(dns)), true, true) => validate_dns(dns),
+        (None, false, true) | (None, true, false) => Ok(()),
+        _ => Err(invalid(
+            "layer4 proxy requires exactly one static upstream, upstream pool, or dynamic source",
         )),
     }
 }

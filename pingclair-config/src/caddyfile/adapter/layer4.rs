@@ -133,22 +133,40 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 if proxy.name != "proxy" {
                     return Err(unsupported(proxy));
                 }
-                let source = dynamic::source(proxy)?;
-                let upstream =
-                    route_upstream(proxy, network, source.upstream, source.dynamic.is_some())?;
-                if udp && (source.dynamic.is_some() || source.proxy_protocol.is_some()) {
+                let mut source = dynamic::source(proxy)?;
+                if udp
+                    && (source.dynamic.is_some()
+                        || source.proxy_protocol.is_some()
+                        || !source.upstreams.is_empty()
+                        || !source.lb_policy.is_default())
+                {
                     return Err(tcp_only(
                         proxy,
-                        "dynamic upstreams and outbound proxy_protocol",
+                        "dynamic upstreams, upstream pools, lb_policy, and outbound proxy_protocol",
                     ));
                 }
                 if udp && source.transparent {
                     return Err(tcp_only(proxy, "proxy_bind transparent"));
                 }
+                if source.upstreams.is_empty() {
+                    source.upstream =
+                        route_upstream(proxy, network, source.upstream, source.dynamic.is_some())?;
+                } else {
+                    for target in &mut source.upstreams {
+                        target.address = route_upstream(
+                            proxy,
+                            network,
+                            std::mem::take(&mut target.address),
+                            false,
+                        )?;
+                    }
+                }
                 server.routes.push(Layer4Route {
                     dynamic: source.dynamic,
                     matches: sets,
-                    upstream,
+                    upstream: source.upstream,
+                    upstreams: source.upstreams,
+                    lb_policy: source.lb_policy,
                     proxy_protocol: source.proxy_protocol,
                     transparent: source.transparent,
                 });

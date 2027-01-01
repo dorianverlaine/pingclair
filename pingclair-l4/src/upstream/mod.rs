@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Dorian Verlaine
 
-//! 🔁 Bounded address selection and connection-only fallback.
+//! 🔁 Bounded address selection, weighted upstream pools, and connection-only fallback.
 
+use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-#[path = "upstream/alerts.rs"]
 mod alerts;
+mod pool;
+
+#[allow(unused_imports, reason = "PoolMember exposed for health checks (#420)")]
+pub(crate) use pool::{MemberGuard, PoolMember, UpstreamPool};
 
 pub(crate) struct Upstream {
     addresses: Box<[SocketAddr]>,
@@ -23,7 +27,9 @@ impl Upstream {
         Self::from_addresses(address.to_socket_addrs()?)
     }
 
-    fn from_addresses(addresses: impl IntoIterator<Item = SocketAddr>) -> io::Result<Self> {
+    pub(crate) fn from_addresses(
+        addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> io::Result<Self> {
         let mut unique = Vec::new();
         for address in addresses {
             if unique.contains(&address) {
@@ -51,7 +57,7 @@ impl Upstream {
         })
     }
 
-    /// 📍 The compiled address pool, for load-time self-loop checks.
+    /// 📍 The compiled address pool, for load-time self-loop checks and health probes.
     pub(crate) fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
     }
@@ -64,6 +70,22 @@ impl Upstream {
     {
         connect_with(&self.addresses, &self.cursor, budget, || true, dial).await
     }
+}
+
+/// 🛡️ Returns whether a failed connect attempt may safely try another peer before any bytes flow.
+///
+/// Local resource exhaustion (`EMFILE`, `ENOMEM`, `AddrNotAvailable`) and unclassified errors
+/// return `false` so a single broken host never amplifies into extra outbound sockets.
+pub(super) fn is_retryable_connect_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
 }
 
 /// 🔁 Both sources share connection-only fallback and the same total deadline.
@@ -108,15 +130,7 @@ where
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => {
                 // 🛡️ Unknown or local resource errors must not amplify into more socket attempts.
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                ) {
+                if !is_retryable_connect_error(&error) {
                     alerts::warn_if_local(&error);
                     return Err(error);
                 }
@@ -129,5 +143,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "upstream_tests.rs"]
+#[path = "../upstream_tests.rs"]
 mod tests;

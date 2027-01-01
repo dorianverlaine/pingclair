@@ -225,6 +225,8 @@ mod tests {
             dynamic: None,
             matches: vec![],
             upstream: upstream.into(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
             proxy_protocol: None,
             transparent: false,
         });
@@ -272,6 +274,8 @@ mod tests {
                 dynamic: None,
                 matches: vec![],
                 upstream: upstream.into(),
+                upstreams: vec![],
+                lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                 proxy_protocol: None,
                 transparent: false,
             });
@@ -295,6 +299,8 @@ mod tests {
                 dynamic: None,
                 matches: vec![],
                 upstream: "127.0.0.1:8053".into(),
+                upstreams: vec![],
+                lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                 proxy_protocol: None,
                 transparent: false,
             });
@@ -308,6 +314,8 @@ mod tests {
                     dynamic: None,
                     matches: vec![],
                     upstream: "127.0.0.1:9053".into(),
+                    upstreams: vec![],
+                    lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                     proxy_protocol: None,
                     transparent: false,
                 });

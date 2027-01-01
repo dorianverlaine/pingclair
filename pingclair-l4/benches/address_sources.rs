@@ -29,7 +29,7 @@ mod observation;
 #[path = "../src/session.rs"]
 mod session;
 pub use session::PreparedListener;
-#[path = "../src/upstream.rs"]
+#[path = "../src/upstream/mod.rs"]
 mod upstream;
 
 #[global_allocator]

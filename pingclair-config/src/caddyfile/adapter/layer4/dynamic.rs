@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Dorian Verlaine
 
-//! 🌐 Layer 4 `proxy` block adapter supporting static `upstream`, `dynamic a`,
-//! and outbound `proxy_protocol` (#345).
+//! 🌐 Layer 4 `proxy` block adapter supporting static `upstream` pools, `lb_policy`,
+//! `dynamic a`, outbound `proxy_protocol` (#345), `proxy_bind transparent` (#418),
+//! and weighted upstream pools (#419).
 
 use super::{Result, children, duration, expect_one_argument, invalid};
 use crate::caddyfile::parser::caddy_ast::Directive;
-use pingclair_core::config::{Layer4Dns, Layer4Dynamic, Layer4IpVersions, ProxyProtocolVersion};
+use pingclair_core::config::{
+    Layer4Dns, Layer4Dynamic, Layer4IpVersions, Layer4LbPolicy, Layer4UpstreamTarget,
+    MAX_LAYER4_UPSTREAM_CONNECTIONS, MAX_LAYER4_UPSTREAM_WEIGHT, ProxyProtocolVersion,
+};
 
-/// 🧭 Parsed fields from a Layer 4 `proxy` directive.
+/// 🧭 Normalized output of adapting one Layer 4 `proxy` directive.
 pub(super) struct ProxySource {
     pub(super) upstream: String,
+    pub(super) upstreams: Vec<Layer4UpstreamTarget>,
+    pub(super) lb_policy: Layer4LbPolicy,
     pub(super) dynamic: Option<Layer4Dynamic>,
     pub(super) proxy_protocol: Option<ProxyProtocolVersion>,
     pub(super) transparent: bool,
@@ -20,17 +26,21 @@ pub(super) fn source(proxy: &Directive) -> Result<ProxySource> {
     if proxy.block.is_none() {
         return Ok(ProxySource {
             upstream: expect_one_argument(proxy)?.into(),
+            upstreams: Vec::new(),
+            lb_policy: Layer4LbPolicy::RoundRobin,
             dynamic: None,
             proxy_protocol: None,
             transparent: false,
         });
     }
 
-    let mut static_upstream = if proxy.args.is_empty() {
+    let positional_upstream = if proxy.args.is_empty() {
         None
     } else {
         Some(expect_one_argument(proxy)?.to_string())
     };
+    let mut pool_targets: Vec<(Layer4UpstreamTarget, bool)> = Vec::new();
+    let mut lb_policy: Option<Layer4LbPolicy> = None;
     let mut dynamic = None;
     let mut proxy_protocol = None;
     let mut transparent = false;
@@ -38,25 +48,52 @@ pub(super) fn source(proxy: &Directive) -> Result<ProxySource> {
     for option in children(proxy)? {
         match option.name.as_str() {
             "upstream" => {
-                if option.block.is_some() {
-                    return Err(invalid(option, "upstream option does not accept a block"));
-                }
-                if static_upstream.is_some() || dynamic.is_some() {
+                if positional_upstream.is_some() || dynamic.is_some() {
                     return Err(invalid(
                         option,
-                        "proxy requires exactly one static upstream or dynamic source",
+                        "proxy requires static upstream entries or one dynamic source, not both",
                     ));
                 }
-                static_upstream = Some(expect_one_argument(option)?.to_string());
+                pool_targets.push(parse_upstream_target(option)?);
+            }
+            "lb_policy" => {
+                if option.block.is_some() {
+                    return Err(invalid(option, "lb_policy does not accept a block"));
+                }
+                if lb_policy.is_some() {
+                    return Err(invalid(option, "duplicate lb_policy setting"));
+                }
+                if positional_upstream.is_some() || dynamic.is_some() {
+                    return Err(invalid(
+                        option,
+                        "lb_policy is supported only with upstream pool entries",
+                    ));
+                }
+                lb_policy = Some(match expect_one_argument(option)? {
+                    "round_robin" => Layer4LbPolicy::RoundRobin,
+                    "least_conn" => Layer4LbPolicy::LeastConn,
+                    "ip_hash" => Layer4LbPolicy::IpHash,
+                    "random" => Layer4LbPolicy::Random,
+                    _ => {
+                        return Err(invalid(
+                            option,
+                            "lb_policy requires round_robin, least_conn, ip_hash or random",
+                        ));
+                    }
+                });
             }
             "dynamic" => {
                 if option.args.as_slice() != ["a"] {
                     return Err(invalid(option, "TCP proxy supports dynamic a only"));
                 }
-                if static_upstream.is_some() || dynamic.is_some() {
+                if positional_upstream.is_some()
+                    || !pool_targets.is_empty()
+                    || dynamic.is_some()
+                    || lb_policy.is_some()
+                {
                     return Err(invalid(
                         option,
-                        "proxy requires exactly one static upstream or dynamic source",
+                        "proxy requires exactly one static upstream, upstream pool, or dynamic source",
                     ));
                 }
                 dynamic = Some(parse_dynamic_a(option)?);
@@ -94,24 +131,141 @@ pub(super) fn source(proxy: &Directive) -> Result<ProxySource> {
         }
     }
 
-    match (static_upstream, dynamic) {
-        (Some(upstream), None) => Ok(ProxySource {
+    if let Some(upstream) = positional_upstream {
+        return Ok(ProxySource {
             upstream,
+            upstreams: Vec::new(),
+            lb_policy: Layer4LbPolicy::RoundRobin,
             dynamic: None,
             proxy_protocol,
             transparent,
-        }),
-        (None, Some(dyn_src)) => Ok(ProxySource {
+        });
+    }
+    if let Some(dyn_src) = dynamic {
+        return Ok(ProxySource {
             upstream: String::new(),
+            upstreams: Vec::new(),
+            lb_policy: Layer4LbPolicy::RoundRobin,
             dynamic: Some(dyn_src),
             proxy_protocol,
             transparent,
-        }),
-        _ => Err(invalid(
+        });
+    }
+    if pool_targets.is_empty() {
+        return Err(invalid(
             proxy,
             "proxy requires an upstream or dynamic a source",
-        )),
+        ));
     }
+    // 🔁 Keep single bare `upstream <addr>` in the legacy scalar field so existing
+    // configs and serialized JSON remain unchanged when no pool knobs are used.
+    if pool_targets.len() == 1 && !pool_targets[0].1 && lb_policy.is_none() {
+        let (target, _) = pool_targets.pop().expect("len checked above");
+        return Ok(ProxySource {
+            upstream: target.address,
+            upstreams: Vec::new(),
+            lb_policy: Layer4LbPolicy::RoundRobin,
+            dynamic: None,
+            proxy_protocol,
+            transparent,
+        });
+    }
+    Ok(ProxySource {
+        upstream: String::new(),
+        upstreams: pool_targets.into_iter().map(|(target, _)| target).collect(),
+        lb_policy: lb_policy.unwrap_or_default(),
+        dynamic: None,
+        proxy_protocol,
+        transparent,
+    })
+}
+
+/// 🎯 Parses `upstream <addr> [weight <n>] [max_connections <n>]` or its block form.
+fn parse_upstream_target(option: &Directive) -> Result<(Layer4UpstreamTarget, bool)> {
+    let Some((address, inline)) = option.args.split_first() else {
+        return Err(invalid(option, "upstream requires an address"));
+    };
+    if option.block.is_some() && !inline.is_empty() {
+        return Err(invalid(
+            option,
+            "use either inline upstream options or a block, not both",
+        ));
+    }
+    let mut target = Layer4UpstreamTarget {
+        address: address.clone(),
+        weight: 1,
+        max_connections: None,
+    };
+    let mut seen_weight = false;
+    let mut seen_max_connections = false;
+    let mut apply_option = |d: &Directive, name: &str, value: &str| -> Result<()> {
+        match name {
+            "weight" => {
+                if seen_weight {
+                    return Err(invalid(d, "duplicate upstream weight"));
+                }
+                seen_weight = true;
+                let weight: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|w| (1..=MAX_LAYER4_UPSTREAM_WEIGHT).contains(w))
+                    .ok_or_else(|| {
+                        invalid(
+                            d,
+                            &format!(
+                                "upstream weight must be between 1 and {MAX_LAYER4_UPSTREAM_WEIGHT}"
+                            ),
+                        )
+                    })?;
+                target.weight = weight;
+                Ok(())
+            }
+            "max_connections" => {
+                if seen_max_connections {
+                    return Err(invalid(d, "duplicate upstream max_connections"));
+                }
+                seen_max_connections = true;
+                let cap: usize = value
+                    .parse()
+                    .ok()
+                    .filter(|c| (1..=MAX_LAYER4_UPSTREAM_CONNECTIONS).contains(c))
+                    .ok_or_else(|| {
+                        invalid(
+                            d,
+                            &format!(
+                                "upstream max_connections must be between 1 and {MAX_LAYER4_UPSTREAM_CONNECTIONS}"
+                            ),
+                        )
+                    })?;
+                target.max_connections = Some(cap);
+                Ok(())
+            }
+            _ => Err(invalid(
+                d,
+                "unknown upstream option; expected weight or max_connections",
+            )),
+        }
+    };
+
+    if let Some(block) = &option.block {
+        for sub in &block.directives {
+            if sub.block.is_some() {
+                return Err(invalid(sub, "upstream option does not accept a block"));
+            }
+            let value = expect_one_argument(sub)?;
+            apply_option(sub, &sub.name, value)?;
+        }
+    } else {
+        let mut iter = inline.iter();
+        while let Some(name) = iter.next() {
+            let value = iter.next().ok_or_else(|| {
+                invalid(option, &format!("upstream option `{name}` expects a value"))
+            })?;
+            apply_option(option, name, value)?;
+        }
+    }
+
+    Ok((target, seen_weight || seen_max_connections))
 }
 
 fn parse_dynamic_a(source: &Directive) -> Result<Layer4Dynamic> {
