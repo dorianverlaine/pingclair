@@ -387,6 +387,18 @@ pub(crate) fn run_server_with_adapter(
                 .filter(|listener| listener.network == pingclair_core::config::Layer4Network::Tcp)
                 .count(),
         h3_ports: https_ports.len(),
+        udp_listeners: config
+            .layer4
+            .iter()
+            .filter(|listener| listener.network == pingclair_core::config::Layer4Network::Udp)
+            .count(),
+        udp_sessions: config
+            .layer4
+            .iter()
+            .filter(|listener| listener.network == pingclair_core::config::Layer4Network::Udp)
+            .map(|listener| listener.max_connections)
+            .sum::<usize>()
+            .min(crate::layer4::MAX_UDP_SESSIONS),
         admin_listener: config.admin.as_ref().is_some_and(|admin| admin.enabled),
     });
 

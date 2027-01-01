@@ -350,14 +350,17 @@ session semaphore in `Runtime`.
   not make a full table distinguishable from an attack. Use `remote_ip` routes to limit who is admitted.
 - **Fail closed.** `validate_udp_options` and the adapter refuse every TCP-only option by name, and an
   upstream that resolves to the listener's own address is refused in `PreparedUdp::prepare`.
-- UDP sockets only conflict with other UDP sockets; the H3 QUIC port is not checked at validation time.
+- UDP sockets conflict only with other UDP sockets and with the QUIC sockets HTTP/3 binds;
+  `h3_udp_addresses` mirrors the runtime's HTTP/3 selection (global `http3`, per-listener option, PROXY protocol).
 - **Reflection and spoofing.** Replies go to the unauthenticated source address, so a UDP relay in front of
-  an amplifying upstream (DNS) can reflect. Use `remote_ip` routes. The Pingclairfile defaults a UDP
-  `proxy_timeout` to 30s so spoofed sources hold slots briefly; JSON cannot distinguish an unset value and
-  keeps the 600s struct default. Each session costs one descriptor and one `proxy_buffer_size` buffer;
-  `fd_budget` does not count them.
+  an amplifying upstream (DNS) can reflect. Use `remote_ip` routes. A UDP
+  `proxy_timeout` defaults to 30s in both the Pingclairfile and JSON (`Layer4ServerWire` resolves the
+  default from `network`), so spoofed sources hold slots briefly. Each session costs one descriptor and one
+  `proxy_buffer_size` buffer; `fd_budget` counts the UDP sockets and the `max_connections` ceiling.
 - **Size and block policy run per datagram**; oversized client datagrams and oversized (truncated) upstream
   replies are dropped, never forwarded cut short.
 - **Shutdown does not drain UDP sessions**; they are aborted and logged as `cancelled`.
-- **Self-loop detection is per listener**: a loop through two UDP listeners or a later DNS change is bounded
-  only by the session caps.
+- **Loops are refused**: a listener dialing itself, or a cycle through several UDP listeners, fails
+  validation (literal addresses, `validate_udp_loops`) and preparation (resolved addresses,
+  `udp_relay_cycle`). Because UDP upstreams are static and resolved only at load or reload, an external hop
+  forwarding back to a listener is what remains bounded only by the session caps.

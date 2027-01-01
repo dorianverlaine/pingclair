@@ -68,7 +68,7 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
         if udp {
             // ⏱️ Datagram sources are unauthenticated; 600s of TCP idle time would let spoofed
             // sources hold session slots for ten minutes.
-            server.proxy_timeout_ms = 30_000;
+            server.proxy_timeout_ms = pingclair_core::config::UDP_DEFAULT_PROXY_TIMEOUT_MS;
         }
         if udp && has_proxy_protocol {
             return Err(tcp_only(listener, "proxy_protocol"));

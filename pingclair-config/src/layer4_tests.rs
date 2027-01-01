@@ -1043,3 +1043,97 @@ fn udp_listener_json_is_validated_fail_closed() {
             .contains("overlaps UDP")
     );
 }
+
+#[test]
+fn json_udp_listener_defaults_its_idle_timeout_and_keeps_explicit_values() {
+    let parse = |extra: serde_json::Value| -> Layer4Server {
+        let mut listener = serde_json::json!({
+            "listen": ":5353", "network": "udp", "routes": [{ "upstream": "127.0.0.1:53" }]
+        });
+        listener
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(listener).unwrap()
+    };
+    assert_eq!(parse(serde_json::json!({})).proxy_timeout_ms, 30_000);
+    assert_eq!(
+        parse(serde_json::json!({ "proxy_timeout_ms": 600_000 })).proxy_timeout_ms,
+        600_000
+    );
+    let tcp: Layer4Server =
+        serde_json::from_value(serde_json::json!({ "listen": ":1", "routes": [] })).unwrap();
+    assert_eq!(tcp.proxy_timeout_ms, 600_000);
+    // 🧾 A serialized UDP listener always carries its timeout, so it round-trips unchanged.
+    let udp = parse(serde_json::json!({}));
+    let again: Layer4Server = serde_json::from_value(serde_json::to_value(&udp).unwrap()).unwrap();
+    assert_eq!(again, udp);
+}
+
+#[test]
+fn udp_loops_between_listeners_and_http3_sockets_are_refused() {
+    let listener = |listen: &str, upstream: &str| serde_json::json!({ "listen": listen, "network": "udp", "routes": [{ "upstream": upstream }] });
+    let check = |layer4: serde_json::Value| {
+        let parsed: PingclairConfig =
+            serde_json::from_value(serde_json::json!({ "layer4": layer4 })).unwrap();
+        crate::compiler::validate_config(&parsed).map_err(|e| e.to_string())
+    };
+    check(serde_json::json!([listener(
+        "127.0.0.1:5001",
+        "127.0.0.1:5002"
+    )]))
+    .unwrap();
+    let error = check(serde_json::json!([
+        listener("127.0.0.1:5001", "127.0.0.1:5002"),
+        listener("127.0.0.1:5002", "127.0.0.1:5001"),
+    ]))
+    .unwrap_err();
+    assert!(error.contains("relay loop"), "{error}");
+
+    let h3 = |http3: serde_json::Value| {
+        let parsed: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "global": { "http3": http3, "https_port": 8443 },
+            "servers": [{ "name": "example.test", "listen": ["127.0.0.1:8443"], "routes": [] }],
+            "layer4": [listener("127.0.0.1:8443", "127.0.0.1:9")],
+        }))
+        .unwrap();
+        crate::compiler::validate_config(&parsed).map_err(|e| e.to_string())
+    };
+    // 🚀 With HTTP/3 on, the QUIC socket owns UDP 8443; with it off the port is free.
+    let error = h3(serde_json::json!(true)).unwrap_err();
+    assert!(error.contains("overlaps"), "{error}");
+    h3(serde_json::json!(false)).unwrap();
+
+    // 🚀 Wildcard HTTP/3 covers specific UDP addresses, unless disabled per listener or by PROXY protocol.
+    let wildcard: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "global": { "http3": true, "https_port": 8443 },
+        "servers": [{ "name": "example.test", "tls": {}, "routes": [] }],
+        "layer4": [listener("127.0.0.1:8443", "127.0.0.1:9")],
+    }))
+    .unwrap();
+    assert!(
+        crate::compiler::validate_config(&wildcard)
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps")
+    );
+    let mut per_listener_off = wildcard.clone();
+    per_listener_off.global.listener_options.insert(
+        ":8443".into(),
+        pingclair_core::config::ListenerOptions {
+            http3: Some(false),
+            ..Default::default()
+        },
+    );
+    crate::compiler::validate_config(&per_listener_off).unwrap();
+    let mut pp_disables_h3 = wildcard;
+    pp_disables_h3.global.listener_options.insert(
+        ":8443".into(),
+        pingclair_core::config::ListenerOptions {
+            proxy_protocol: Some(true),
+            http3: Some(true),
+            ..Default::default()
+        },
+    );
+    crate::compiler::validate_config(&pp_disables_h3).unwrap();
+}

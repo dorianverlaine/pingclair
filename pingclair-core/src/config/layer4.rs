@@ -55,7 +55,7 @@ impl Layer4Network {
 
 /// 🔌 One plain TCP or UDP listener; TLS belongs to the selected upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Layer4ServerWire")]
 pub struct Layer4Server {
     /// 📍 An IP socket address, with `:port` denoting a wildcard.
     pub listen: String,
@@ -93,6 +93,111 @@ pub struct Layer4Server {
     pub log: Option<super::LogConfig>,
     /// 🧭 Routes retain declaration order; the first match wins.
     pub routes: Vec<Layer4Route>,
+}
+
+/// 📨 Idle timeout a UDP listener gets when none is written: datagram sources are
+/// unauthenticated, so the 600s stream default would let spoofed sources hold slots.
+pub const UDP_DEFAULT_PROXY_TIMEOUT_MS: u64 = 30_000;
+
+/// 🪞 Deserialization shape of [`Layer4Server`].
+///
+/// `proxy_timeout_ms` is optional here so an unset value can take a default that
+/// depends on `network`, which a field-level serde default cannot see.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layer4ServerWire {
+    listen: String,
+    #[serde(default)]
+    network: Layer4Network,
+    #[serde(default)]
+    proxy_protocol: Option<Layer4ProxyProtocol>,
+    #[serde(default = "max_connections")]
+    max_connections: usize,
+    #[serde(default = "preread_timeout")]
+    preread_timeout_ms: u64,
+    #[serde(default = "buffer_size")]
+    preread_buffer_size: usize,
+    #[serde(default = "connect_timeout")]
+    proxy_connect_timeout_ms: u64,
+    #[serde(default)]
+    proxy_timeout_ms: Option<u64>,
+    #[serde(default)]
+    proxy_half_close: bool,
+    #[serde(default = "buffer_size")]
+    proxy_buffer_size: usize,
+    #[serde(default)]
+    log: Option<super::LogConfig>,
+    routes: Vec<Layer4Route>,
+}
+
+impl From<Layer4ServerWire> for Layer4Server {
+    fn from(wire: Layer4ServerWire) -> Self {
+        let default_timeout = match wire.network {
+            Layer4Network::Tcp => proxy_timeout(),
+            Layer4Network::Udp => UDP_DEFAULT_PROXY_TIMEOUT_MS,
+        };
+        Self {
+            listen: wire.listen,
+            network: wire.network,
+            proxy_protocol: wire.proxy_protocol,
+            max_connections: wire.max_connections,
+            preread_timeout_ms: wire.preread_timeout_ms,
+            preread_buffer_size: wire.preread_buffer_size,
+            proxy_connect_timeout_ms: wire.proxy_connect_timeout_ms,
+            proxy_timeout_ms: wire.proxy_timeout_ms.unwrap_or(default_timeout),
+            proxy_half_close: wire.proxy_half_close,
+            proxy_buffer_size: wire.proxy_buffer_size,
+            log: wire.log,
+            routes: wire.routes,
+        }
+    }
+}
+
+/// 🔁 Finds a UDP relay loop among listeners.
+///
+/// Each entry is a listener address and the literal addresses its routes dial. A
+/// datagram sent to an address another listener owns is relayed again, so a cycle
+/// creates sessions without end until a cap stops it. Returns one listener on a cycle.
+pub fn udp_relay_cycle(
+    listeners: &[(std::net::SocketAddr, Vec<std::net::SocketAddr>)],
+) -> Option<std::net::SocketAddr> {
+    let owns = |listener: std::net::SocketAddr, target: std::net::SocketAddr| {
+        listener.port() == target.port()
+            && (listener.ip().is_unspecified()
+                || target.ip().is_unspecified()
+                || listener.ip().to_canonical() == target.ip().to_canonical())
+    };
+    let edges: Vec<Vec<usize>> = listeners
+        .iter()
+        .map(|(_, targets)| {
+            (0..listeners.len())
+                .filter(|&other| targets.iter().any(|&t| owns(listeners[other].0, t)))
+                .collect()
+        })
+        .collect();
+    // 🧭 Depth-first search with three colors; listener counts are tiny and load-time only.
+    let mut state = vec![0u8; listeners.len()];
+    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> Option<usize> {
+        state[node] = 1;
+        for &next in &edges[node] {
+            if state[next] == 1 {
+                return Some(next);
+            }
+            if state[next] == 0
+                && let Some(found) = visit(next, edges, state)
+            {
+                return Some(found);
+            }
+        }
+        state[node] = 2;
+        None
+    }
+    (0..listeners.len()).find_map(|start| {
+        (state[start] == 0)
+            .then(|| visit(start, &edges, &mut state))
+            .flatten()
+            .map(|node| listeners[node].0)
+    })
 }
 
 /// 🧭 A route selects one upstream without interpreting HTTP.

@@ -136,6 +136,14 @@ impl PreparedUdp {
         })
     }
 
+    /// 📍 Every resolved address this listener's routes dial, for cross-listener loop checks.
+    pub fn upstream_addresses(&self) -> Vec<SocketAddr> {
+        self.routes
+            .iter()
+            .flat_map(|route| route.upstream.addresses().iter().copied())
+            .collect()
+    }
+
     /// 🚦 Live client sessions admitted by this listener.
     pub fn max_sessions(&self) -> usize {
         self.max_sessions

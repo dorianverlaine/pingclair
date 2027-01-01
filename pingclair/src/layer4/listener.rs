@@ -35,7 +35,7 @@ pub(crate) fn register(
     }
     // 🛡️ UDP sources are unauthenticated, so UDP sessions draw on their own process-wide
     // budget; a flood of spoofed sources cannot exhaust TCP admission.
-    let udp_budget = Arc::new(Semaphore::new(4096));
+    let udp_budget = Arc::new(Semaphore::new(super::MAX_UDP_SESSIONS));
     for (address, prepared) in runtime.3.load().iter() {
         let socket_addr: std::net::SocketAddr = address.parse()?;
         let socket = match inherited.take_udp(socket_addr)? {

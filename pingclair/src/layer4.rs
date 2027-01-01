@@ -22,6 +22,10 @@ pub(crate) type Generation = HashMap<String, Arc<PreparedListener>>;
 
 pub(crate) type UdpGeneration = HashMap<String, Arc<PreparedUdp>>;
 
+/// 🚦 Process-wide ceiling on live UDP relay sessions across all UDP listeners.
+/// Kept separate from TCP so unauthenticated datagram sources cannot starve TCP admission.
+pub(crate) const MAX_UDP_SESSIONS: usize = 4096;
+
 pub(crate) struct PreparedGeneration {
     listeners: Generation,
     udp: UdpGeneration,
@@ -153,6 +157,18 @@ pub(crate) fn prepare(
         })?;
         next.insert(address, Arc::new(prepared));
     }
+    // 🔁 Resolved upstreams can close a loop that literal validation cannot see.
+    let udp_edges: Vec<(SocketAddr, Vec<SocketAddr>)> = next_udp
+        .iter()
+        .filter_map(|(address, prepared)| {
+            Some((address.parse().ok()?, prepared.upstream_addresses()))
+        })
+        .collect();
+    if let Some(address) = pingclair_core::config::udp_relay_cycle(&udp_edges) {
+        return Err(ConfigApplyError::invalid(format!(
+            "L4 UDP listener {address} is part of a relay loop between UDP listeners"
+        )));
+    }
     Ok(PreparedGeneration {
         listeners: next,
         udp: next_udp,
@@ -239,5 +255,32 @@ mod tests {
         pp.trusted_proxies.push("127.0.0.1/32".into());
         let err = ensure_hot_compatible(&current, &static_trust).unwrap_err();
         assert_eq!(err.kind, ConfigApplyErrorKind::RestartRequired);
+    }
+
+    #[test]
+    fn prepare_refuses_multi_listener_udp_cycle() {
+        let mut config = PingclairConfig::default();
+        for (listen, upstream) in [
+            ("127.0.0.1:19501", "127.0.0.1:19502"),
+            ("127.0.0.1:19502", "127.0.0.1:19501"),
+        ] {
+            let mut server = Layer4Server::new(listen.into());
+            server.network = Layer4Network::Udp;
+            server.proxy_timeout_ms = pingclair_core::config::UDP_DEFAULT_PROXY_TIMEOUT_MS;
+            server.routes.push(Layer4Route {
+                dynamic: None,
+                matches: vec![],
+                upstream: upstream.into(),
+                proxy_protocol: None,
+            });
+            config.layer4.push(server);
+        }
+        let runtime = Runtime::default();
+        let manager = pingclair_proxy::TrustedProxyManager::default();
+        let err = match prepare(&config, &runtime, &manager, std::iter::empty()) {
+            Ok(_) => panic!("UDP relay cycle must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("relay loop"), "{}", err.message);
     }
 }

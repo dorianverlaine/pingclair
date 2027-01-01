@@ -41,6 +41,8 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
     {
         http.push(address.to_string());
     }
+    // 🚀 QUIC sockets HTTP/3 binds on UDP; a `udp/` listener may not take the same address.
+    let h3 = h3_udp_addresses(config);
     let mut listeners = Vec::new();
     let mut udp_listeners: Vec<String> = Vec::new();
     for server in &config.layer4 {
@@ -131,7 +133,10 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         }
         // 📡 UDP and TCP sockets do not conflict; UDP only collides with UDP.
         let (peers, kind): (Vec<&String>, &str) = if udp {
-            (udp_listeners.iter().collect(), "UDP")
+            (
+                udp_listeners.iter().chain(h3.iter()).collect(),
+                "UDP or HTTP/3",
+            )
         } else {
             (listeners.iter().chain(http.iter()).collect(), "TCP")
         };
@@ -227,7 +232,81 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
             }
         }
     }
+    validate_udp_loops(config)?;
     Ok(())
+}
+
+/// 🚀 UDP addresses that HTTP/3 binds, following the runtime's selection rules.
+fn h3_udp_addresses(config: &PingclairConfig) -> Vec<String> {
+    let (http_port, https_port) = (config.global.http_port, config.global.https_port);
+    let mut proxy_protocol_addresses: std::collections::HashSet<String> = config
+        .servers
+        .iter()
+        .flat_map(|server| {
+            server
+                .proxy_protocol_listen
+                .iter()
+                .map(|declared| normalize_listen_addr(declared))
+        })
+        .collect();
+    for (address, options) in &config.global.listener_options {
+        let normalized = normalize_listen_addr(address);
+        match options.proxy_protocol {
+            Some(true) => {
+                proxy_protocol_addresses.insert(normalized);
+            }
+            Some(false) => {
+                proxy_protocol_addresses.remove(&normalized);
+            }
+            None => {}
+        }
+    }
+    let mut addresses = Vec::new();
+    for server in &config.servers {
+        let mut server = server.clone();
+        server.inherit_default_bind(&config.global.default_bind);
+        server.apply_bind();
+        for address in server.listen_addresses(http_port, https_port) {
+            if !server.requires_tls_on(&address, http_port, https_port) {
+                continue;
+            }
+            let explicit = pingclair_core::config::listener_options_for(
+                &config.global.listener_options,
+                &address,
+            )
+            .and_then(|o| o.http3);
+            if !proxy_protocol_addresses.contains(&address)
+                && explicit.unwrap_or(config.global.http3)
+            {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
+/// 🔁 Refuses literal upstreams that route one UDP listener into another in a cycle.
+fn validate_udp_loops(config: &PingclairConfig) -> CompileResult<()> {
+    let listeners: Vec<(SocketAddr, Vec<SocketAddr>)> = config
+        .layer4
+        .iter()
+        .filter(|server| server.network == Layer4Network::Udp)
+        .filter_map(|server| {
+            let listen = normalize_listen_addr(&server.listen).parse().ok()?;
+            let targets = server
+                .routes
+                .iter()
+                .filter_map(|route| route.upstream.parse().ok())
+                .collect();
+            Some((listen, targets))
+        })
+        .collect();
+    match pingclair_core::config::udp_relay_cycle(&listeners) {
+        Some(address) => Err(invalid(format!(
+            "layer4 UDP listener {address} is part of a relay loop between UDP listeners"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// 🚫 Refuses every TCP-only option on a UDP listener by name (#417).
