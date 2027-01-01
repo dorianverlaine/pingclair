@@ -1,6 +1,6 @@
 # 🪝 Pingora core minimal patches
 
-This directory contains the published **pingora-core 0.9.1** crate with two
+This directory contains the published **pingora-core 0.9.1** crate with three
 narrow runtime patches:
 
 1. **`274-upgrade-half-close.patch`** (`src/protocols/http/v1/client.rs`):
@@ -21,16 +21,30 @@ narrow runtime patches:
    pool or multiplexing concurrent H2 requests across distinct clients. Used for
    outbound HAProxy PROXY protocol HTTP transports (#346), where every upstream
    socket is bound to a single downstream connection's client address.
+3. **`207-h2-informational-response.patch`** (`src/protocols/http/server.rs`,
+   `src/protocols/http/v2/server.rs`):
+   Forwards HTTP/2 informational (`1xx`) responses in
+   `HttpSession::write_response_header` via `SendResponse::send_informational`,
+   matching HTTP/1.1 `ignore_info_resp` semantics (default `false`, preserving
+   `100 Continue` when the request carries `Expect: 100-continue`), ignoring
+   `101 Switching Protocols` (RFC 9113 §8.1 / §8.6), ignoring late `1xx` after
+   final headers, and stripping HTTP/1.1 connection-specific headers
+   (RFC 9113 §8.2.2). Submitted upstream as
+   `https://github.com/cloudflare/pingora/pull/1265` for
+   `https://github.com/cloudflare/pingora/issues/1170`.
 
 `UPSTREAM.json` records the registry archive checksum and upstream base.
-Apply both patches in order from the extracted crate root with:
+Apply all three patches in order from the extracted crate root with:
 
 ```bash
 git apply --unidiff-zero 274-upgrade-half-close.patch
 git apply --unidiff-zero 346-peer-disable-reuse.patch
+git apply --unidiff-zero 207-h2-informational-response.patch
 ```
 
 The real-binary regressions are `pingclair/tests/integration/websocket_upgrade.rs`
-(#274) and `pingclair/tests/integration/http_proxy_protocol.rs` (#346).
+(#274), `pingclair/tests/integration/http_proxy_protocol.rs` (#346), and
+`test_early_hints_reach_an_h2_client_before_the_final_response` in
+`pingclair/tests/integration.rs` (#207).
 Remove this directory and its workspace exclusion, `[patch.crates-io]` entry,
-and audit provenance when a published Pingora release contains both fixes.
+and audit provenance when a published Pingora release contains all three fixes.
