@@ -381,4 +381,21 @@ mod tests {
         };
         assert!(err.message.contains("overlaps"), "{}", err.message);
     }
+
+    #[test]
+    fn ensure_hot_compatible_requires_restart_on_rate_or_source_cap_changes() {
+        let base = config_with_cf(60_000, 5_000, "127.0.0.1:8443");
+        for mutate in [
+            (|c: &mut Layer4Server| c.proxy_upload_rate = Some(1024)) as fn(&mut Layer4Server),
+            |c: &mut Layer4Server| c.proxy_download_rate = Some(2048),
+            |c: &mut Layer4Server| c.max_connections_per_ip = Some(4),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed.layer4[0]);
+            assert_eq!(
+                ensure_hot_compatible(&base, &changed).unwrap_err().kind,
+                ConfigApplyErrorKind::RestartRequired
+            );
+        }
+    }
 }

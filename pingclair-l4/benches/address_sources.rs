@@ -14,9 +14,14 @@
 #[path = "../src/hello.rs"]
 mod hello;
 pub use hello::{Classification, ClientHello, classify};
+#[path = "../src/pacer.rs"]
+mod pacer;
 #[path = "../src/relay.rs"]
 mod relay;
 pub use relay::{RelayOptions, relay};
+#[path = "../src/source_cap.rs"]
+mod source_cap;
+pub use source_cap::{SourceCapGuard, SourceCapResult};
 #[path = "../src/dns/mod.rs"]
 mod dns;
 pub use dns::{DnsPreparation, DnsRuntime};

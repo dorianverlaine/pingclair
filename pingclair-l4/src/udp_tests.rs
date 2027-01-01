@@ -176,3 +176,57 @@ async fn blocked_ips_and_remote_ip_filter_new_and_existing_udp_sessions() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("refused.jsonl");
+    let base = udp_config(
+        "127.0.0.1:5353".parse().unwrap(),
+        "127.0.0.1:5354".parse().unwrap(),
+        64,
+        &log_path,
+    );
+    let cases: Vec<(&str, Box<dyn Fn(&mut Layer4Server)>)> = vec![
+        (
+            "proxy_upload_rate",
+            Box::new(|c| c.proxy_upload_rate = Some(1024)),
+        ),
+        (
+            "proxy_download_rate",
+            Box::new(|c| c.proxy_download_rate = Some(1024)),
+        ),
+        (
+            "max_connections_per_ip",
+            Box::new(|c| c.max_connections_per_ip = Some(2)),
+        ),
+        ("proxy_half_close", Box::new(|c| c.proxy_half_close = true)),
+        ("transparent", Box::new(|c| c.routes[0].transparent = true)),
+        (
+            "upstreams",
+            Box::new(|c| {
+                c.routes[0]
+                    .upstreams
+                    .push(pingclair_core::config::Layer4UpstreamTarget {
+                        address: "127.0.0.1:5355".into(),
+                        weight: 1,
+                        max_connections: None,
+                    });
+            }),
+        ),
+        (
+            "lb_policy",
+            Box::new(|c| c.routes[0].lb_policy = pingclair_core::config::Layer4LbPolicy::LeastConn),
+        ),
+    ];
+    for (name, mutate) in cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
+        let err = match PreparedUdp::prepare(&cfg, &[], None) {
+            Ok(_) => panic!("PreparedUdp::prepare must refuse TCP-only option {name}"),
+            Err(error) => error,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}: {err}");
+        assert!(err.to_string().contains("TCP-only"), "{name}: {err}");
+    }
+}

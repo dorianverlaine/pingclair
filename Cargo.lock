@@ -2854,6 +2854,7 @@ dependencies = [
  "hickory-resolver",
  "ipnet",
  "libc",
+ "parking_lot",
  "pingclair-core",
  "pingclair-runtime",
  "prometheus",

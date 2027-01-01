@@ -727,3 +727,166 @@ fn prepare_probes_transparent_support_and_fails_closed_when_unavailable() {
         }
     }
 }
+
+#[tokio::test]
+async fn per_source_cap_canonicalizes_mapped_ipv6_and_releases_on_cancel_and_reload() {
+    timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Layer4Server::new("127.0.0.1:9443".into());
+        cfg.max_connections = 4;
+        cfg.max_connections_per_ip = Some(2);
+        cfg.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: origin.local_addr().unwrap().to_string(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
+            proxy_protocol: None,
+            transparent: false,
+        });
+        let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
+
+        // Hold two concurrent sessions: one IPv4, one IPv4-mapped IPv6.
+        let (c1, s1) = duplex(32);
+        let (mut c2, s2) = duplex(32);
+        let p1 = Arc::clone(&prepared);
+        let t1 = tokio::spawn(async move { p1.serve(s1, "127.0.0.1:1001".parse().unwrap()).await });
+        let (b1, _) = origin.accept().await.unwrap();
+        let p2 = Arc::clone(&prepared);
+        let t2 = tokio::spawn(async move {
+            p2.serve(s2, "[::ffff:127.0.0.1]:1002".parse().unwrap())
+                .await
+        });
+        let (mut b2, _) = origin.accept().await.unwrap();
+
+        // Reloading routes preserves the live SourceCapTable counts.
+        let reloaded =
+            Arc::new(PreparedListener::prepare_with_previous(&cfg, &[], Some(&prepared)).unwrap());
+        let (_c3, s3) = duplex(32);
+        let rejected = Arc::clone(&reloaded)
+            .serve(s3, "127.0.0.1:1003".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.kind(), io::ErrorKind::ConnectionRefused);
+
+        // Distinct IP is unaffected.
+        let (mut c_other, s_other) = duplex(32);
+        let p_other = Arc::clone(&reloaded);
+        let t_other = tokio::spawn(async move {
+            p_other
+                .serve(s_other, "198.51.100.7:1004".parse().unwrap())
+                .await
+        });
+        let (mut b_other, _) = origin.accept().await.unwrap();
+        c_other.write_all(b"ok").await.unwrap();
+        c_other.shutdown().await.unwrap();
+        let mut buf = [0u8; 2];
+        b_other.read_exact(&mut buf).await.unwrap();
+        b_other.shutdown().await.unwrap();
+        drop((c_other, b_other));
+        t_other.await.unwrap().unwrap();
+
+        // Aborting one active session releases its slot immediately.
+        t1.abort();
+        let _ = t1.await;
+        drop((c1, b1));
+
+        let (mut c4, s4) = duplex(32);
+        let p4 = Arc::clone(&reloaded);
+        let t4 = tokio::spawn(async move {
+            p4.serve(s4, "[::ffff:127.0.0.1]:1005".parse().unwrap())
+                .await
+        });
+        let (mut b4, _) = origin.accept().await.unwrap();
+        c4.write_all(b"re").await.unwrap();
+        c4.shutdown().await.unwrap();
+        b4.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"re");
+        b4.shutdown().await.unwrap();
+        c2.shutdown().await.unwrap();
+        b2.shutdown().await.unwrap();
+        drop((c2, b2, c4, b4));
+        let _ = t2.await;
+        let _ = t4.await;
+        assert_eq!(
+            prepared.source_cap.as_ref().unwrap().tracked_ips(),
+            0,
+            "all source-cap entries must be pruned after sessions finish"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn inbound_proxy_protocol_keys_per_source_cap_on_trusted_client_ip() {
+    use pingclair_core::config::Layer4ProxyProtocol;
+
+    timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Layer4Server::new("127.0.0.1:9444".into());
+        cfg.max_connections = 4;
+        cfg.max_connections_per_ip = Some(1);
+        cfg.proxy_protocol = Some(Layer4ProxyProtocol {
+            trusted_proxies: vec!["127.0.0.1/32".into()],
+            trusted_proxy_sources: vec![],
+            timeout_ms: 5_000,
+        });
+        cfg.routes.push(Layer4Route {
+            dynamic: None,
+            matches: vec![],
+            upstream: origin.local_addr().unwrap().to_string(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
+            proxy_protocol: None,
+            transparent: false,
+        });
+        let prepared = Arc::new(PreparedListener::prepare(&cfg, &[]).unwrap());
+        let proxy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        // Two distinct PROXY-asserted clients through the same proxy IP both succeed.
+        let (mut c1, s1) = duplex(128);
+        c1.write_all(b"PROXY TCP4 203.0.113.10 198.51.100.1 1001 443\r\na")
+            .await
+            .unwrap();
+        let p1 = Arc::clone(&prepared);
+        let t1 = tokio::spawn(async move { p1.serve(s1, proxy_peer).await });
+        let (mut b1, _) = origin.accept().await.unwrap();
+        let mut one = [0u8; 1];
+        b1.read_exact(&mut one).await.unwrap();
+
+        let (mut c2, s2) = duplex(128);
+        c2.write_all(b"PROXY TCP4 203.0.113.11 198.51.100.1 1002 443\r\nb")
+            .await
+            .unwrap();
+        let p2 = Arc::clone(&prepared);
+        let t2 = tokio::spawn(async move { p2.serve(s2, proxy_peer).await });
+        let (mut b2, _) = origin.accept().await.unwrap();
+        b2.read_exact(&mut one).await.unwrap();
+
+        // Second concurrent session claiming 203.0.113.10 via IPv4-mapped IPv6 is rejected.
+        let (mut c_dup, s_dup) = duplex(128);
+        c_dup
+            .write_all(b"PROXY TCP6 ::ffff:203.0.113.10 ::ffff:198.51.100.1 1003 443\r\nc")
+            .await
+            .unwrap();
+        let err = Arc::clone(&prepared)
+            .serve(s_dup, proxy_peer)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        c1.shutdown().await.unwrap();
+        b1.shutdown().await.unwrap();
+        c2.shutdown().await.unwrap();
+        b2.shutdown().await.unwrap();
+        drop((c1, b1, c2, b2, c_dup));
+        let _ = t1.await;
+        let _ = t2.await;
+        assert_eq!(prepared.source_cap.as_ref().unwrap().tracked_ips(), 0);
+    })
+    .await
+    .unwrap();
+}

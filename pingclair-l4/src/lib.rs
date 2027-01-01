@@ -6,8 +6,12 @@
 mod hello;
 pub use hello::{Classification, ClientHello, classify};
 
+mod pacer;
 mod relay;
 pub use relay::{RelayOptions, relay};
+
+mod source_cap;
+pub use source_cap::{SourceCapGuard, SourceCapResult};
 
 mod dns;
 pub use dns::{DnsPreparation, DnsRuntime};

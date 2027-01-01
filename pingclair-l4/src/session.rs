@@ -7,6 +7,7 @@ use crate::dns::{DnsPreparation, Source};
 use crate::health::HealthPreparation;
 use crate::metrics::Metrics;
 use crate::observation::{Counted, Observation, Outcome, Phase};
+use crate::source_cap::{SourceCapGuard, SourceCapResult, SourceCapTable};
 use crate::upstream::{MemberGuard, Upstream, UpstreamPool};
 use crate::{Classification, ClientHello, RelayOptions, classify, relay};
 use pingclair_core::config::{
@@ -110,6 +111,7 @@ struct InboundProxyProtocol {
 pub struct PreparedListener {
     policy: Arc<SessionPolicy>,
     max_connections: usize,
+    source_cap: Option<Arc<SourceCapTable>>,
     log_config: Option<pingclair_core::config::LogConfig>,
     routes: Vec<Route>,
     blocked: IpRanges,
@@ -194,6 +196,20 @@ impl PreparedListener {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid L4 connection limit",
+            ));
+        }
+        if let Some(per_ip) = config.max_connections_per_ip
+            && (per_ip == 0 || per_ip > 4096 || per_ip > config.max_connections)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid L4 per-IP connection limit",
+            ));
+        }
+        if config.proxy_upload_rate == Some(0) || config.proxy_download_rate == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero L4 byte-rate limit",
             ));
         }
         if config.preread_buffer_size == 0 || config.proxy_buffer_size == 0 {
@@ -388,6 +404,14 @@ impl PreparedListener {
                 .filter(|logger| logger.admits_source("layer4.log.access"))
                 .map(Arc::new),
         };
+        // ♻️ Keep live per-source-IP counts across route-only reloads.
+        let source_cap = config.max_connections_per_ip.and_then(|limit| {
+            previous
+                .and_then(|prev| prev.source_cap.as_ref())
+                .filter(|table| table.limit() == limit)
+                .cloned()
+                .or_else(|| SourceCapTable::new(limit))
+        });
         Ok(Self {
             policy: Arc::new(SessionPolicy {
                 metrics: Metrics::prepare(&listener, routes.len()),
@@ -397,9 +421,12 @@ impl PreparedListener {
                     buffer_size: config.proxy_buffer_size,
                     idle_timeout: Duration::from_millis(config.proxy_timeout_ms),
                     half_close: config.proxy_half_close,
+                    upload_rate: config.proxy_upload_rate,
+                    download_rate: config.proxy_download_rate,
                 },
             }),
             max_connections: config.max_connections,
+            source_cap,
             log_config: config.log.clone(),
             routes,
             inbound_proxy_protocol,
@@ -427,6 +454,22 @@ impl PreparedListener {
         })
     }
 
+    /// 🪪 Reports whether this listener parses an inbound HAProxy PROXY protocol header.
+    pub fn has_inbound_proxy_protocol(&self) -> bool {
+        self.inbound_proxy_protocol.is_some()
+    }
+
+    /// 🚦 Attempts to reserve a per-source-IP slot for the canonicalized `ip`.
+    pub fn try_acquire_source_cap(&self, ip: IpAddr) -> SourceCapResult {
+        match &self.source_cap {
+            None => SourceCapResult::Disabled,
+            Some(table) => match table.try_acquire(ip) {
+                Some(guard) => SourceCapResult::Acquired(guard),
+                None => SourceCapResult::Exceeded,
+            },
+        }
+    }
+
     /// 📊 Counts pre-session refusals without allocating an access-log entry.
     pub fn record_admission_rejection(&self) {
         if pingclair_runtime::metrics::enabled() {
@@ -450,6 +493,17 @@ impl PreparedListener {
         peer: SocketAddr,
         local: Option<SocketAddr>,
     ) -> io::Result<()> {
+        self.serve_admitted(stream, peer, local, None).await
+    }
+
+    /// 🌊 Serves a stream whose non-PROXY per-source-IP cap guard may already be held.
+    pub async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        stream: S,
+        peer: SocketAddr,
+        local: Option<SocketAddr>,
+        source_guard: Option<SourceCapGuard>,
+    ) -> io::Result<()> {
         let policy = Arc::clone(&self.policy);
         let mut observation = Observation::new(&policy.metrics, policy.logger.is_some());
         let canonical_peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
@@ -459,10 +513,10 @@ impl PreparedListener {
             .map(|logger| (logger.as_ref(), policy.listener.as_str(), canonical_peer));
         // ⚡ Specialize byte accounting away when access logging is disabled.
         let result = if policy.logger.is_some() {
-            self.serve_inner::<_, true>(stream, peer, local, &mut observation)
+            self.serve_inner::<_, true>(stream, peer, local, source_guard, &mut observation)
                 .await
         } else {
-            self.serve_inner::<_, false>(stream, peer, local, &mut observation)
+            self.serve_inner::<_, false>(stream, peer, local, source_guard, &mut observation)
                 .await
         };
         observation.finish(&result);
@@ -474,6 +528,7 @@ impl PreparedListener {
         mut stream: S,
         peer: SocketAddr,
         local: Option<SocketAddr>,
+        mut _source_guard: Option<SourceCapGuard>,
         observation: &mut Observation<'_>,
     ) -> io::Result<()> {
         if !self.trusts_transport_peer(peer.ip()) {
@@ -517,6 +572,21 @@ impl PreparedListener {
             }
             if contains_peer(&self.blocked, effective_peer.ip()) {
                 return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        // 🚦 Acquire per-source-IP cap on the trusted PROXY-asserted IP (or direct peer when
+        // not already reserved by the accept loop). The guard outlives `drop(self)` below.
+        if _source_guard.is_none() {
+            match self.try_acquire_source_cap(effective_peer.ip()) {
+                SourceCapResult::Disabled => {}
+                SourceCapResult::Acquired(guard) => _source_guard = Some(guard),
+                SourceCapResult::Exceeded => {
+                    observation.outcome = Some(Outcome::ConnectionLimit);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "L4 per-source-IP connection limit exceeded",
+                    ));
+                }
             }
         }
         let peer_ip = effective_peer.ip();

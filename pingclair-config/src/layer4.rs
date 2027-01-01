@@ -56,6 +56,24 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
         if server.max_connections == 0 || server.max_connections > 4096 {
             return Err(invalid("layer4 max_connections must be between 1 and 4096"));
         }
+        if let Some(per_ip) = server.max_connections_per_ip {
+            if per_ip == 0 || per_ip > 4096 {
+                return Err(invalid(
+                    "layer4 max_connections_per_ip must be between 1 and 4096",
+                ));
+            }
+            if per_ip > server.max_connections {
+                return Err(invalid(
+                    "layer4 max_connections_per_ip cannot exceed max_connections",
+                ));
+            }
+        }
+        if server.proxy_upload_rate == Some(0) {
+            return Err(invalid("layer4 proxy_upload_rate must be positive"));
+        }
+        if server.proxy_download_rate == Some(0) {
+            return Err(invalid("layer4 proxy_download_rate must be positive"));
+        }
         // 🛡️ Layer 4 never inherits HTTP `global.trusted_proxies` so edge CDN
         // trust cannot silently authorize raw TCP PROXY header spoofing.
         if let Some(pp) = &server.proxy_protocol {
@@ -321,6 +339,12 @@ fn validate_udp_options(server: &Layer4Server) -> CompileResult<()> {
             server.proxy_connect_timeout_ms != defaults.proxy_connect_timeout_ms,
         ),
         ("proxy_half_close", server.proxy_half_close),
+        ("proxy_upload_rate", server.proxy_upload_rate.is_some()),
+        ("proxy_download_rate", server.proxy_download_rate.is_some()),
+        (
+            "max_connections_per_ip",
+            server.max_connections_per_ip.is_some(),
+        ),
     ];
     if let Some((name, _)) = refused.iter().find(|(_, set)| *set) {
         return Err(invalid(format!(

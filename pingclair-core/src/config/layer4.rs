@@ -88,6 +88,15 @@ pub struct Layer4Server {
     /// 📦 Relay buffer capacity for each direction; the maximum datagram size on UDP.
     #[serde(default = "buffer_size")]
     pub proxy_buffer_size: usize,
+    /// 🐢 Optional client-to-upstream byte-rate limit in bytes per second (TCP only, #421).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_upload_rate: Option<u64>,
+    /// 🐢 Optional upstream-to-client byte-rate limit in bytes per second (TCP only, #421).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_download_rate: Option<u64>,
+    /// 🚦 Optional concurrent session cap per canonical client IP (TCP only, #421).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections_per_ip: Option<usize>,
     /// 📝 An opt-in connection access log using the shared runtime writer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<super::LogConfig>,
@@ -126,6 +135,12 @@ struct Layer4ServerWire {
     #[serde(default = "buffer_size")]
     proxy_buffer_size: usize,
     #[serde(default)]
+    proxy_upload_rate: Option<u64>,
+    #[serde(default)]
+    proxy_download_rate: Option<u64>,
+    #[serde(default)]
+    max_connections_per_ip: Option<usize>,
+    #[serde(default)]
     log: Option<super::LogConfig>,
     routes: Vec<Layer4Route>,
 }
@@ -147,6 +162,9 @@ impl From<Layer4ServerWire> for Layer4Server {
             proxy_timeout_ms: wire.proxy_timeout_ms.unwrap_or(default_timeout),
             proxy_half_close: wire.proxy_half_close,
             proxy_buffer_size: wire.proxy_buffer_size,
+            proxy_upload_rate: wire.proxy_upload_rate,
+            proxy_download_rate: wire.proxy_download_rate,
+            max_connections_per_ip: wire.max_connections_per_ip,
             log: wire.log,
             routes: wire.routes,
         }
@@ -540,6 +558,9 @@ impl Layer4Server {
             proxy_timeout_ms: proxy_timeout(),
             proxy_half_close: false,
             proxy_buffer_size: buffer_size(),
+            proxy_upload_rate: None,
+            proxy_download_rate: None,
+            max_connections_per_ip: None,
             routes: Vec::new(),
             log: None,
         }

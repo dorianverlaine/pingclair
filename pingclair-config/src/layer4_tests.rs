@@ -49,6 +49,9 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
         proxy_timeout_ms: 600_000,
         proxy_half_close: true,
         proxy_buffer_size: 32_768,
+        proxy_upload_rate: None,
+        proxy_download_rate: None,
+        max_connections_per_ip: None,
         routes: vec![
             Layer4Route {
                 dynamic: None,
@@ -1742,4 +1745,208 @@ fn layer4_health_check_adapts_round_trips_and_fails_closed() {
             .to_string()
             .contains("TCP-only")
     );
+}
+
+#[test]
+fn layer4_rate_limits_and_per_ip_caps_parse_round_trip_and_fail_closed() {
+    let dsl = r#"{
+        layer4 {
+            :9443 {
+                max_connections 10
+                max_connections_per_ip 3
+                proxy_upload_rate 100k
+                proxy_download_rate 2M
+                route {
+                    proxy 127.0.0.1:8443
+                }
+            }
+            :9444 {
+                proxy_upload_rate 512
+                proxy_download_rate 1g
+                route {
+                    proxy 127.0.0.1:8444
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(dsl).expect("valid rate limits compile");
+    assert_eq!(config.layer4[0].max_connections_per_ip, Some(3));
+    assert_eq!(config.layer4[0].proxy_upload_rate, Some(100 * 1024));
+    assert_eq!(config.layer4[0].proxy_download_rate, Some(2 * 1024 * 1024));
+    assert_eq!(config.layer4[1].proxy_upload_rate, Some(512));
+    assert_eq!(
+        config.layer4[1].proxy_download_rate,
+        Some(1024 * 1024 * 1024)
+    );
+    assert_eq!(config.layer4[1].max_connections_per_ip, None);
+
+    let json = serde_json::to_value(&config).unwrap();
+    assert!(json["layer4"][1].get("max_connections_per_ip").is_none());
+    let round_trip: PingclairConfig = serde_json::from_value(json.clone()).unwrap();
+    crate::compiler::validate_config(&round_trip).unwrap();
+    assert_eq!(round_trip.layer4, config.layer4);
+
+    // 🚫 Legacy JSON without new fields stays backward-compatible and omits them on serialize.
+    let legacy: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "layer4": [{
+            "listen": ":9445",
+            "routes": [{ "upstream": "127.0.0.1:8445" }]
+        }]
+    }))
+    .unwrap();
+    crate::compiler::validate_config(&legacy).unwrap();
+    let legacy_out = serde_json::to_value(&legacy).unwrap();
+    for field in [
+        "proxy_upload_rate",
+        "proxy_download_rate",
+        "max_connections_per_ip",
+    ] {
+        assert!(legacy_out["layer4"][0].get(field).is_none(), "{field}");
+    }
+
+    // 🚫 DSL rejects zero, invalid units, floats, negative, overflow, and per-IP > max_connections.
+    for (target, line, expected) in [
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 0",
+            "positive byte rate",
+        ),
+        (
+            "proxy_download_rate 2M",
+            "proxy_download_rate 0k",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 1.5k",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 10kb",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 10t",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate -10",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 99999999999g",
+            "positive byte rate",
+        ),
+        (
+            "proxy_upload_rate 100k",
+            "proxy_upload_rate 10k\nproxy_upload_rate 20k",
+            "duplicate option",
+        ),
+        (
+            "max_connections_per_ip 3",
+            "max_connections_per_ip 0",
+            "positive per-IP",
+        ),
+        (
+            "max_connections_per_ip 3",
+            "max_connections_per_ip +2",
+            "positive per-IP",
+        ),
+        (
+            "max_connections_per_ip 3",
+            "max_connections_per_ip 11",
+            "cannot exceed max_connections",
+        ),
+        (
+            "max_connections_per_ip 3",
+            "max_connections_per_ip 4097",
+            "between 1 and 4096",
+        ),
+    ] {
+        let bad = dsl.replace(target, line);
+        let err = crate::compile(&bad)
+            .expect_err(&format!("expected failure for `{line}`"))
+            .to_string();
+        assert!(err.contains(expected), "{line}: {err}");
+    }
+
+    // 🚫 JSON Admin API validation refuses zero/out-of-range limits.
+    for (pointer, value, expected) in [
+        (
+            "/layer4/0/proxy_upload_rate",
+            serde_json::json!(0),
+            "must be positive",
+        ),
+        (
+            "/layer4/0/proxy_download_rate",
+            serde_json::json!(0),
+            "must be positive",
+        ),
+        (
+            "/layer4/0/max_connections_per_ip",
+            serde_json::json!(0),
+            "between 1 and 4096",
+        ),
+        (
+            "/layer4/0/max_connections_per_ip",
+            serde_json::json!(4097),
+            "between 1 and 4096",
+        ),
+        (
+            "/layer4/0/max_connections_per_ip",
+            serde_json::json!(11),
+            "cannot exceed max_connections",
+        ),
+    ] {
+        let mut bad = json.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        let parsed: PingclairConfig = serde_json::from_value(bad).unwrap();
+        let err = crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{pointer}: {err}");
+    }
+
+    // 🚫 UDP listeners refuse all three TCP-only knobs in both DSL and JSON.
+    for (field, dsl_line, value) in [
+        (
+            "proxy_upload_rate",
+            "proxy_upload_rate 10k",
+            serde_json::json!(1024),
+        ),
+        (
+            "proxy_download_rate",
+            "proxy_download_rate 10k",
+            serde_json::json!(1024),
+        ),
+        (
+            "max_connections_per_ip",
+            "max_connections_per_ip 2",
+            serde_json::json!(2),
+        ),
+    ] {
+        let udp_dsl = format!(
+            "{{\n layer4 {{\n udp/:5353 {{\n {dsl_line}\n route {{\n proxy udp/127.0.0.1:53\n }}\n }}\n }}\n}}"
+        );
+        let err = crate::compile(&udp_dsl).unwrap_err().to_string();
+        assert!(err.contains("TCP-only"), "{field}: {err}");
+
+        let mut udp_json = serde_json::json!({
+            "layer4": [{
+                "listen": ":5353",
+                "network": "udp",
+                "routes": [{ "upstream": "127.0.0.1:53" }]
+            }]
+        });
+        udp_json["layer4"][0][field] = value;
+        let parsed: PingclairConfig = serde_json::from_value(udp_json).unwrap();
+        let err = crate::compiler::validate_config(&parsed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TCP-only"), "{field}: {err}");
+    }
 }

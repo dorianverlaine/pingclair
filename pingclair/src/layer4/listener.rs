@@ -136,6 +136,21 @@ impl Service for Listener {
                 prepared.record_admission_rejection();
                 continue;
             };
+            // 🚦 Enforce per-source-IP cap before spawning when the client IP is already known.
+            // Listeners with inbound `proxy_protocol` acquire on the trusted PROXY-asserted IP
+            // inside `serve_admitted` after header parsing.
+            let source_guard = if prepared.has_inbound_proxy_protocol() {
+                None
+            } else {
+                match prepared.try_acquire_source_cap(peer.ip()) {
+                    pingclair_l4::SourceCapResult::Disabled => None,
+                    pingclair_l4::SourceCapResult::Acquired(guard) => Some(guard),
+                    pingclair_l4::SourceCapResult::Exceeded => {
+                        prepared.record_admission_rejection();
+                        continue;
+                    }
+                }
+            };
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::debug!(%error, "🔌 Cannot configure L4 socket");
                 continue;
@@ -146,7 +161,7 @@ impl Service for Listener {
             pingora_runtime::current_handle().spawn(async move {
                 let _guards = (local, global, in_flight);
                 if let Err(error) = prepared
-                    .serve_with_local_addr(stream, peer, local_addr)
+                    .serve_admitted(stream, peer, local_addr, source_guard)
                     .await
                 {
                     tracing::debug!(%error, "🔌 L4 connection ended");

@@ -69,6 +69,34 @@ impl PreparedUdp {
         if config.network != Layer4Network::Udp {
             return Err(invalid("not a UDP listener"));
         }
+        let defaults = Layer4Server::new(String::new());
+        if let Some((name, _)) = [
+            ("proxy_protocol", config.proxy_protocol.is_some()),
+            (
+                "preread_timeout",
+                config.preread_timeout_ms != defaults.preread_timeout_ms,
+            ),
+            (
+                "preread_buffer_size",
+                config.preread_buffer_size != defaults.preread_buffer_size,
+            ),
+            (
+                "proxy_connect_timeout",
+                config.proxy_connect_timeout_ms != defaults.proxy_connect_timeout_ms,
+            ),
+            ("proxy_half_close", config.proxy_half_close),
+            ("proxy_upload_rate", config.proxy_upload_rate.is_some()),
+            ("proxy_download_rate", config.proxy_download_rate.is_some()),
+            (
+                "max_connections_per_ip",
+                config.max_connections_per_ip.is_some(),
+            ),
+        ]
+        .iter()
+        .find(|(_, set)| *set)
+        {
+            return Err(invalid(&format!("{name} is TCP-only")));
+        }
         if config.max_connections == 0 || config.max_connections > 4096 {
             return Err(invalid("invalid L4 session limit"));
         }
@@ -92,9 +120,10 @@ impl PreparedUdp {
                 || route.transparent
                 || !route.upstreams.is_empty()
                 || !route.lb_policy.is_default()
+                || route.health_check.is_some()
             {
                 return Err(invalid(
-                    "dynamic upstreams, upstream pools, lb_policy, transparent, and proxy_protocol are TCP-only",
+                    "dynamic upstreams, upstream pools, lb_policy, health_check, transparent, and proxy_protocol are TCP-only",
                 ));
             }
             let upstream = Upstream::prepare(&route.upstream)?;
