@@ -401,6 +401,7 @@ fn merge_globals(
         renewal_window_ratio,
         default_bind,
         acme_ca,
+        acme_eab,
         acme_ca_root,
         preferred_chains,
         geoip2,
@@ -461,6 +462,10 @@ fn merge_globals(
     if acme_ca.is_some() {
         claims.claim("acme_ca", path)?;
         into.acme_ca = acme_ca;
+    }
+    if acme_eab.is_some() {
+        claims.claim("acme_eab", path)?;
+        into.acme_eab = acme_eab;
     }
     if acme_ca_root.is_some() {
         claims.claim("acme_ca_root", path)?;

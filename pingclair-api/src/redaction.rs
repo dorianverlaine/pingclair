@@ -278,6 +278,20 @@ fn restore_each_secret(node: &mut Value, running: &Value) {
                     }
                     continue;
                 }
+                if key == "acme_eab" || key == "eab" {
+                    let running_eab = running.get(key);
+                    let same_key_id = value.get("key_id").is_some()
+                        && value.get("key_id") == running_eab.and_then(|e| e.get("key_id"));
+                    let redacted_key_id =
+                        value.get("key_id").and_then(Value::as_str) == Some(SecretString::REDACTED);
+                    // 🔐 Only restore EAB secrets when keeping the same `key_id`
+                    // or round-tripping an unmodified masked read; explicitly
+                    // switching `key_id` must never transplant the old `mac_key`.
+                    if redacted_key_id || same_key_id {
+                        restore_each_secret(value, running_eab.unwrap_or(&Value::Null));
+                    }
+                    continue;
+                }
                 if key == "signers" {
                     // 🔐 Only restore a signer's secret placeholder from the
                     // same slot when `(alg, kid)` still identify that signer,
@@ -501,8 +515,16 @@ mod tests {
         });
         config.global.dns = Some(provider());
         config.global.acme_dns = Some(Some(provider()));
+        config.global.acme_eab = Some(pingclair_core::config::AcmeEabConfig {
+            key_id: "global-kid".into(),
+            mac_key: SENTINEL.into(),
+        });
         let mut server: ServerConfig =
             serde_json::from_value(serde_json::json!({ "tls": {} })).unwrap();
+        server.tls.as_mut().unwrap().eab = Some(pingclair_core::config::AcmeEabConfig {
+            key_id: "site-kid".into(),
+            mac_key: SENTINEL.into(),
+        });
         server.tls.as_mut().unwrap().dns_challenge = Some(DnsChallengeConfig {
             provider: Some(provider()),
             ..DnsChallengeConfig::default()
@@ -542,8 +564,8 @@ mod tests {
         let document = serde_json::to_value(&config).unwrap();
         assert_eq!(
             document.to_string().matches(SENTINEL).count(),
-            17,
-            "the S3 fixture really carries every secret"
+            19,
+            "the fixture really carries every secret"
         );
         let masked = redacted(&document);
         assert!(

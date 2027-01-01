@@ -106,6 +106,18 @@ fn convert_preferred_chains(
     }
 }
 
+/// 🔑 Converts the core configuration's `AcmeEabConfig` into validated TLS EAB
+/// credentials without echoing `mac_key` in errors.
+fn convert_acme_eab(
+    eab: &pingclair_core::config::AcmeEabConfig,
+) -> anyhow::Result<pingclair_tls::acme::AcmeEabCredentials> {
+    let decoded = eab
+        .decode_mac_key()
+        .map_err(|reason| anyhow::anyhow!("ACME EAB `mac_key` {reason}"))?;
+    pingclair_tls::acme::AcmeEabCredentials::new(&eab.key_id, decoded)
+        .map_err(|error| anyhow::anyhow!("invalid ACME EAB configuration: {error}"))
+}
+
 /// 🏛️ Collects per-site ACME issuer configurations resolved against the global
 /// defaults.
 ///
@@ -114,7 +126,9 @@ fn convert_preferred_chains(
 /// (`*.example.test`) cannot shadow that site at runtime.
 fn site_acme_issuers(
     config: &pingclair_core::config::PingclairConfig,
-) -> std::collections::HashMap<String, pingclair_tls::auto_https::SiteAcmeIssuerConfig> {
+) -> anyhow::Result<
+    std::collections::HashMap<String, pingclair_tls::auto_https::SiteAcmeIssuerConfig>,
+> {
     let ignore_loaded =
         config.global.auto_https == pingclair_core::config::AutoHttpsMode::IgnoreLoadedCerts;
     let default_directory = config
@@ -139,6 +153,7 @@ fn site_acme_issuers(
             continue;
         }
         let has_override = tls.ca.is_some()
+            || tls.eab.is_some()
             || !tls.ca_roots.is_empty()
             || tls.acme_email.is_some()
             || tls.preferred_chains.is_some();
@@ -147,11 +162,23 @@ fn site_acme_issuers(
             .acme_email
             .clone()
             .or_else(|| config.global.email.clone());
-        // 🔐 Only inherit `global.acme_ca_root` when the site stays on the
-        // global ACME directory; switching `tls.ca` to another CA without
-        // `ca_root` must use default WebPKI roots rather than the global private root.
+        // 🔐 Only inherit `global.acme_ca_root` and `global.acme_eab` when the
+        // site stays on the global ACME directory; switching `tls.ca` to
+        // another CA without `ca_root`/`eab` uses WebPKI roots and no EAB.
         let overrides_global_ca =
             tls.ca.is_some() && tls.ca.as_deref() != config.global.acme_ca.as_deref();
+        let eab = if let Some(site_eab) = &tls.eab {
+            Some(convert_acme_eab(site_eab)?)
+        } else if overrides_global_ca {
+            None
+        } else {
+            config
+                .global
+                .acme_eab
+                .as_ref()
+                .map(convert_acme_eab)
+                .transpose()?
+        };
         let ca_roots = if !tls.ca_roots.is_empty() {
             tls.ca_roots.iter().map(std::path::PathBuf::from).collect()
         } else if overrides_global_ca {
@@ -172,6 +199,7 @@ fn site_acme_issuers(
         let site_config = pingclair_tls::auto_https::SiteAcmeIssuerConfig {
             directory_url,
             email,
+            eab,
             ca_roots,
             preferred_chains,
         };
@@ -187,7 +215,7 @@ fn site_acme_issuers(
             }
         }
     }
-    issuers
+    Ok(issuers)
 }
 
 /// 💾 Verifies `dir` is writable using an unpredictable, exclusively created
@@ -506,6 +534,10 @@ pub(super) fn prepare(
         auto_https_config.acme_ca = Some(ca.clone());
         tracing::info!(directory = %ca, "🏛️ Custom ACME directory configured");
     }
+    if let Some(eab) = &config.global.acme_eab {
+        auto_https_config.eab = Some(convert_acme_eab(eab)?);
+        tracing::info!("🔑 ACME External Account Binding configured");
+    }
     if let Some(root) = &config.global.acme_ca_root {
         auto_https_config.ca_roots = vec![std::path::PathBuf::from(root)];
         tracing::info!(root = %root, "🔐 Custom ACME CA trust root configured");
@@ -514,7 +546,7 @@ pub(super) fn prepare(
         auto_https_config.preferred_chains = Some(convert_preferred_chains(preference));
         tracing::info!(preference = ?preference, "🔗 ACME preferred certificate chain configured");
     }
-    auto_https_config.site_issuers = site_acme_issuers(config);
+    auto_https_config.site_issuers = site_acme_issuers(config)?;
     if config.global.auto_https == pingclair_core::config::AutoHttpsMode::Off {
         auto_https_config.enabled = false;
     }
@@ -1057,7 +1089,7 @@ baz.example.test {
 }
 "#;
         let config = pingclair_config::compile(source).expect("compiles");
-        let issuers = site_acme_issuers(&config);
+        let issuers = site_acme_issuers(&config).expect("site issuers");
 
         assert_eq!(
             issuers
@@ -1086,6 +1118,61 @@ baz.example.test {
         assert!(
             !issuers.contains_key("*.other.test"),
             "wildcard site without an override should not emit an override entry"
+        );
+    }
+
+    #[test]
+    fn site_acme_issuers_do_not_inherit_global_eab_when_overriding_ca() {
+        let source = r#"
+{
+    acme_ca https://global-ca.example.test/directory
+    acme_eab {
+        key_id global-kid
+        mac_key dGVzdC1nbG9iYWwtbWFjLWtleQ
+    }
+}
+inherit.example.test {
+    respond "inherit"
+}
+override-ca.example.test {
+    tls {
+        ca https://other-ca.example.test/directory
+    }
+    respond "override-ca"
+}
+override-both.example.test {
+    tls {
+        ca https://other-ca.example.test/directory
+        eab site-kid dGVzdC1zaXRlLW1hYy1rZXk
+    }
+    respond "override-both"
+}
+"#;
+        let config = pingclair_config::compile(source).expect("compiles");
+        let issuers = site_acme_issuers(&config).expect("site issuers");
+
+        assert_eq!(
+            issuers
+                .get("inherit.example.test")
+                .and_then(|s| s.eab.as_ref())
+                .map(|eab| eab.key_id.as_str()),
+            Some("global-kid"),
+            "site staying on global CA must inherit global.acme_eab"
+        );
+        assert!(
+            issuers
+                .get("override-ca.example.test")
+                .and_then(|s| s.eab.as_ref())
+                .is_none(),
+            "site overriding tls.ca must not inherit global.acme_eab"
+        );
+        assert_eq!(
+            issuers
+                .get("override-both.example.test")
+                .and_then(|s| s.eab.as_ref())
+                .map(|eab| eab.key_id.as_str()),
+            Some("site-kid"),
+            "site setting its own tls.eab on an overridden CA must keep it"
         );
     }
 

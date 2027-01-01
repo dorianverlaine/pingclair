@@ -68,6 +68,7 @@ struct StartupTlsPolicy {
     manual_key: Option<String>,
     acme_email: Option<String>,
     acme_ca: Option<String>,
+    acme_eab: Option<pingclair_core::config::AcmeEabConfig>,
     acme_ca_roots: Vec<String>,
     preferred_chains: Option<pingclair_core::config::PreferredChains>,
     http3: bool,
@@ -146,6 +147,7 @@ impl PreparedListenerPolicy {
                     manual_key: tls.and_then(|tls| tls.key.clone()),
                     acme_email: tls.and_then(|tls| tls.acme_email.clone()),
                     acme_ca: tls.and_then(|tls| tls.ca.clone()),
+                    acme_eab: tls.and_then(|tls| tls.eab.clone()),
                     acme_ca_roots: tls.map(|tls| tls.ca_roots.clone()).unwrap_or_default(),
                     preferred_chains: tls.and_then(|tls| tls.preferred_chains.clone()),
                     http3: tls.is_some_and(|tls| tls.http3),
@@ -424,7 +426,7 @@ impl RuntimeListeners {
                     && next_tls != current_tls
                 {
                     return Err(ConfigApplyError::restart_required(format!(
-                        "site {name} changes TLS automation, ACME issuer options (`ca`, `ca_roots`, \
+                        "site {name} changes TLS automation, ACME issuer options (`ca`, `eab`, `ca_roots`, \
                          `preferred_chains`), manual certificate source, or HTTP/3 policy"
                     )));
                 }
@@ -723,6 +725,44 @@ mod tests {
         assert_eq!(
             matching_listener_ip_cert("0.0.0.0:8443", ["127.0.0.1"]),
             None
+        );
+    }
+
+    #[test]
+    fn startup_tls_policy_tracks_eab_for_restart_required_detection() {
+        let make_policy = |eab: Option<pingclair_core::config::AcmeEabConfig>| {
+            let server = pingclair_core::config::ServerConfig {
+                name: Some("eab.sandbox.test".to_string()),
+                tls: Some(pingclair_core::config::TlsConfig {
+                    auto: true,
+                    eab,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            super::PreparedListenerPolicy::prepare("127.0.0.1:443", vec![server], 80, 443)
+                .expect("prepare listener policy")
+        };
+
+        let none = make_policy(None);
+        let a = make_policy(Some(pingclair_core::config::AcmeEabConfig {
+            key_id: "kid-a".to_string(),
+            mac_key: "YWJj".into(),
+        }));
+        let b = make_policy(Some(pingclair_core::config::AcmeEabConfig {
+            key_id: "kid-b".to_string(),
+            mac_key: "YWJj".into(),
+        }));
+
+        assert_ne!(
+            none.startup_tls.get("eab.sandbox.test"),
+            a.startup_tls.get("eab.sandbox.test"),
+            "enabling EAB must change startup TLS fingerprint"
+        );
+        assert_ne!(
+            a.startup_tls.get("eab.sandbox.test"),
+            b.startup_tls.get("eab.sandbox.test"),
+            "changing EAB key_id must change startup TLS fingerprint"
         );
     }
 }

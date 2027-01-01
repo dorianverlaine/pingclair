@@ -3989,6 +3989,200 @@ mod fail_closed_tests {
     }
 
     #[test]
+    fn acme_eab_and_issuer_acme_compile_identically_and_fail_closed() {
+        // Global `acme_eab` + flat `tls { eab }` + `tls { issuer acme { ... } }`.
+        let global_cfg = crate::compile(
+            r#"
+{
+    acme_ca https://acme.example.test/directory
+    acme_eab {
+        key_id global-kid
+        mac_key dGVzdC1tYWMta2V5LWZvci1leGFtcGxl
+    }
+}
+example.com {
+    respond "ok"
+}
+"#,
+        )
+        .expect("global acme_eab must compile");
+        let global_eab = global_cfg
+            .global
+            .acme_eab
+            .as_ref()
+            .expect("global acme_eab present");
+        assert_eq!(global_eab.key_id, "global-kid");
+        assert_eq!(
+            global_eab.mac_key.expose(),
+            "dGVzdC1tYWMta2V5LWZvci1leGFtcGxl"
+        );
+        assert!(!format!("{global_eab:?}").contains("dGVzdC1tYWMta2V5LWZvci1leGFtcGxl"));
+
+        let flat_cfg = crate::compile(
+            r#"
+example.com {
+    tls {
+        ca https://acme.example.test/directory
+        ca_root /etc/pingclair/root.pem
+        email ops@example.test
+        eab site-kid dGVzdC1zaXRlLW1hYy1rZXk
+        preferred_chains smallest
+    }
+    respond "ok"
+}
+"#,
+        )
+        .expect("flat tls eab must compile");
+        let issuer_cfg = crate::compile(
+            r#"
+example.com {
+    tls {
+        issuer acme {
+            dir https://acme.example.test/directory
+            trusted_roots /etc/pingclair/root.pem
+            email ops@example.test
+            eab site-kid dGVzdC1zaXRlLW1hYy1rZXk
+            preferred_chains smallest
+        }
+    }
+    respond "ok"
+}
+"#,
+        )
+        .expect("tls issuer acme must compile");
+
+        let flat_tls = flat_cfg.servers[0].tls.as_ref().expect("flat tls");
+        let issuer_tls = issuer_cfg.servers[0].tls.as_ref().expect("issuer tls");
+        assert_eq!(
+            serde_json::to_value(flat_tls).unwrap(),
+            serde_json::to_value(issuer_tls).unwrap(),
+            "flat tls options and `tls {{ issuer acme {{ ... }} }}` must compile identically"
+        );
+        assert!(
+            flat_tls.auto,
+            "tls eab implies automatic certificate management"
+        );
+
+        // Bare `tls { eab }` also implies `auto = true`, and `issuer acme` aliases (`ca`, `ca_root`) work.
+        let alias_cfg = crate::compile(
+            r#"
+example.com {
+    tls {
+        issuer acme {
+            ca https://acme.example.test/directory
+            ca_root /etc/pingclair/root.pem
+            eab alias-kid YWJjZA==
+        }
+    }
+    respond "ok"
+}
+"#,
+        )
+        .expect("issuer acme aliases and padded base64url must compile");
+        let alias_tls = alias_cfg.servers[0].tls.as_ref().expect("alias tls");
+        assert!(alias_tls.auto);
+        assert_eq!(
+            alias_tls.ca.as_deref(),
+            Some("https://acme.example.test/directory")
+        );
+        assert_eq!(alias_tls.ca_roots, vec!["/etc/pingclair/root.pem"]);
+        assert_eq!(alias_tls.eab.as_ref().unwrap().key_id, "alias-kid");
+
+        // Refusals: unknown issuer, unknown subdirective, duplicate/conflicting fields, internal, malformed global block.
+        for (input, expected) in [
+            (
+                "example.com {\n tls {\n issuer zerossl\n }\n respond \"x\"\n}",
+                "zerossl",
+            ),
+            (
+                "example.com {\n tls {\n issuer\n }\n respond \"x\"\n}",
+                "issuer",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme extra\n }\n respond \"x\"\n}",
+                "issuer acme",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n unknown_opt 1\n }\n }\n respond \"x\"\n}",
+                "unknown_opt",
+            ),
+            (
+                "example.com {\n tls {\n eab k1 YWJj\n issuer acme {\n eab k2 ZGVm\n }\n }\n respond \"x\"\n}",
+                "eab",
+            ),
+            (
+                "example.com {\n tls {\n ca https://a.test/dir\n issuer acme {\n dir https://b.test/dir\n }\n }\n respond \"x\"\n}",
+                "ca",
+            ),
+            (
+                "example.com {\n tls {\n ca_root /a.pem\n issuer acme {\n trusted_roots /b.pem\n }\n }\n respond \"x\"\n}",
+                "ca_root",
+            ),
+            (
+                "example.com {\n tls {\n email a@test\n issuer acme {\n email b@test\n }\n }\n respond \"x\"\n}",
+                "email",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme\n issuer acme\n }\n respond \"x\"\n}",
+                "issuer",
+            ),
+            (
+                "example.com {\n tls internal {\n eab k1 YWJj\n }\n respond \"x\"\n}",
+                "internal",
+            ),
+            (
+                "example.com {\n tls internal {\n issuer acme\n }\n respond \"x\"\n}",
+                "internal",
+            ),
+            (
+                "{\n acme_eab {\n key_id only-id\n }\n}\nexample.com {\n respond \"x\"\n}",
+                "mac_key",
+            ),
+            (
+                "{\n acme_eab {\n mac_key YWJj\n }\n}\nexample.com {\n respond \"x\"\n}",
+                "key_id",
+            ),
+            (
+                "{\n acme_eab {\n key_id k\n mac_key YWJj\n }\n acme_eab {\n key_id k2\n mac_key ZGVm\n }\n}\nexample.com {\n respond \"x\"\n}",
+                "acme_eab",
+            ),
+            (
+                "{\n acme_eab k YWJj\n}\nexample.com {\n respond \"x\"\n}",
+                "acme_eab",
+            ),
+            (
+                "example.com {\n tls {\n eab k1 secret+with/std\n }\n respond \"x\"\n}",
+                "base64url",
+            ),
+        ] {
+            let err = compile_err(input);
+            assert!(
+                err.contains(expected),
+                "expected `{expected}` in error for:\n{input}\ngot: {err}"
+            );
+            assert!(
+                !err.contains("secret+with/std"),
+                "error must never echo mac_key: {err}"
+            );
+        }
+
+        // Multi-file conflicting `acme_eab` must fail closed.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pingclair");
+        let b = dir.path().join("b.pingclair");
+        std::fs::write(&a, "{\n acme_eab {\n key_id a\n mac_key YWJj\n }\n}\n").unwrap();
+        std::fs::write(
+            &b,
+            "{\n acme_eab {\n key_id b\n mac_key ZGVm\n }\n}\nexample.com {\n respond \"ok\"\n}\n",
+        )
+        .unwrap();
+        let eab_conflict = crate::compile_multiple_files(&[&a, &b])
+            .expect_err("conflicting multi-file acme_eab must fail")
+            .to_string();
+        assert!(eab_conflict.contains("acme_eab"), "{eab_conflict}");
+    }
+
+    #[test]
     fn known_caddy_directives_are_reported_as_unsupported() {
         // 🧭 Driven from the registry rather than naming one directive, because
         // the hand-picked example goes stale the day it gets implemented — and
