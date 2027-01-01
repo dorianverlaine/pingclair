@@ -196,6 +196,10 @@ jobs:
   build-extra-platforms:
     name: Extra platforms
     needs: verify-tag
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/build-extra-platforms.yml
     with:
       version_label: ${{ needs.verify-tag.outputs.bare_version }}
