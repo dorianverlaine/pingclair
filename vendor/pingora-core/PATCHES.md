@@ -1,6 +1,6 @@
 # 🪝 Pingora core minimal patches
 
-This directory contains the published **pingora-core 0.9.1** crate with three
+This directory contains the published **pingora-core 0.9.1** crate with four
 narrow runtime patches:
 
 1. **`274-upgrade-half-close.patch`** (`src/protocols/http/v1/client.rs`):
@@ -32,19 +32,31 @@ narrow runtime patches:
    (RFC 9113 §8.2.2). Submitted upstream as
    `https://github.com/cloudflare/pingora/pull/1265` for
    `https://github.com/cloudflare/pingora/issues/1170`.
+4. **`296-h1-content-length-flush.patch`** (`src/protocols/http/v1/body.rs`):
+   Flushes HTTP/1 `Content-Length` bodies after each written chunk in both
+   `BodyWriter::do_write_body` (unconditional `stream.flush().await`) and
+   `BodyWriter::poll_write_content_length_body_task` (unconditional transition
+   to `WriteState::Flushing(bytes_written)`), matching chunked and
+   close-delimited body modes so incremental known-length proxied responses do
+   not stall in the stream write buffer until the last byte (#296). Backported
+   from upstream `https://github.com/cloudflare/pingora/pull/1147` for
+   `https://github.com/cloudflare/pingora/issues/1143`.
 
 `UPSTREAM.json` records the registry archive checksum and upstream base.
-Apply all three patches in order from the extracted crate root with:
+Apply all four patches in order from the extracted crate root with:
 
 ```bash
 git apply --unidiff-zero 274-upgrade-half-close.patch
 git apply --unidiff-zero 346-peer-disable-reuse.patch
 git apply --unidiff-zero 207-h2-informational-response.patch
+git apply --unidiff-zero 296-h1-content-length-flush.patch
 ```
 
 The real-binary regressions are `pingclair/tests/integration/websocket_upgrade.rs`
-(#274), `pingclair/tests/integration/http_proxy_protocol.rs` (#346), and
+(#274), `pingclair/tests/integration/http_proxy_protocol.rs` (#346),
 `test_early_hints_reach_an_h2_client_before_the_final_response` in
-`pingclair/tests/integration.rs` (#207).
+`pingclair/tests/integration.rs` (#207), and
+`test_known_length_text_plain_body_streams_per_chunk_with_content_length_intact`
+in `pingclair/tests/integration/rfc_conformance/parity.rs` (#296).
 Remove this directory and its workspace exclusion, `[patch.crates-io]` entry,
-and audit provenance when a published Pingora release contains all three fixes.
+and audit provenance when a published Pingora release contains all four fixes.

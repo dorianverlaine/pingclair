@@ -11,11 +11,15 @@
     "https://github.com/dorianverlaine/pingclair/issues/346",
     "https://github.com/dorianverlaine/pingclair/issues/207",
     "https://github.com/cloudflare/pingora/issues/1170",
-    "https://github.com/cloudflare/pingora/pull/1265"
+    "https://github.com/cloudflare/pingora/pull/1265",
+    "https://github.com/dorianverlaine/pingclair/issues/296",
+    "https://github.com/cloudflare/pingora/issues/1143",
+    "https://github.com/cloudflare/pingora/pull/1147"
   ],
   "patches": [
     "274-upgrade-half-close.patch",
     "346-peer-disable-reuse.patch",
-    "207-h2-informational-response.patch"
+    "207-h2-informational-response.patch",
+    "296-h1-content-length-flush.patch"
   ]
 }

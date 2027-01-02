@@ -13,6 +13,8 @@
 
 use super::{ScriptedUpstream, TestServer, raw_http1, site};
 use crate::{no_proxy_client, read_until_marker};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -123,16 +125,16 @@ async fn test_known_length_body_arrives_before_it_ends() {
         .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let first_event_arrived = tokio::time::timeout(Duration::from_millis(400), async {
+    let first_event = tokio::time::timeout(Duration::from_millis(400), async {
         let mut seen = Vec::new();
         loop {
             let mut chunk = [0u8; 1024];
             match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return false,
+                Ok(0) | Err(_) => return None,
                 Ok(read) => {
                     seen.extend_from_slice(&chunk[..read]);
                     if seen.windows(9).any(|window| window == b"data: one") {
-                        return true;
+                        return Some(seen);
                     }
                 }
             }
@@ -141,10 +143,156 @@ async fn test_known_length_body_arrives_before_it_ends() {
     .await;
     server.stop();
 
+    let first_bytes = first_event
+        .expect("a body produced incrementally must leave the proxy incrementally")
+        .expect("first event must arrive before the stream closes");
+    let head = String::from_utf8_lossy(&first_bytes).to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {}", events.len())),
+        "a known-length event stream must keep its declared Content-Length: {head}"
+    );
+}
+
+/// 🌊 An ordinary `text/plain` proxied HTTP/1.1 response with a declared
+/// `Content-Length` streams each chunk immediately without `flush_interval -1`.
+///
+/// The origin sends response headers with `Content-Length` plus the first chunk,
+/// then blocks on a channel until the client proves it has received that first
+/// chunk before emitting the second. Without per-chunk flushing in
+/// `ContentLength` mode (#296), the first chunk sits in the stream write buffer
+/// waiting for the rest of the body and the client times out before chunk two
+/// is ever sent.
+#[tokio::test]
+async fn test_known_length_text_plain_body_streams_per_chunk_with_content_length_intact() {
+    let chunk1 = b"first-known-length-chunk\n";
+    let chunk2 = b"second-known-length-chunk\n";
+    let total = chunk1.len() + chunk2.len();
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind incremental known-length origin");
+    let upstream_port = listener.local_addr().unwrap().port();
+    let (chunk1_received_tx, chunk1_received_rx) = tokio::sync::oneshot::channel::<()>();
+    let chunk2_sent = Arc::new(AtomicBool::new(false));
+    let chunk2_sent_origin = Arc::clone(&chunk2_sent);
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept proxied request");
+        let _ = read_until_marker(&mut stream, b"\r\n\r\n", Duration::from_secs(5)).await;
+        let first_flight = [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+            chunk1.as_slice(),
+        ]
+        .concat();
+        stream.write_all(&first_flight).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // 🚧 Hold chunk two until the client proves chunk one arrived through
+        // the proxy. A timeout exits cleanly so a failed run does not leak a task.
+        if tokio::time::timeout(Duration::from_secs(5), chunk1_received_rx)
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
+            chunk2_sent_origin.store(true, Ordering::SeqCst);
+            stream.write_all(chunk2).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        let _ = stream.shutdown().await;
+    });
+
+    // 🧾 Plain `reverse_proxy` with no `flush_interval -1` and no SSE content type.
+    let mut server =
+        TestServer::new_pingclairfile(&site(&format!("reverse_proxy 127.0.0.1:{upstream_port}")));
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let mut stream = tokio::net::TcpStream::connect(server.address(0))
+        .await
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    // 🌊 Read until chunk one arrives while the origin is still blocked before chunk two.
+    let mut received = Vec::new();
+    let chunk1_arrived = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return false,
+                Ok(read) => {
+                    received.extend_from_slice(&buf[..read]);
+                    if let Some(split) =
+                        received.windows(4).position(|window| window == b"\r\n\r\n")
+                        && received[split + 4..]
+                            .windows(chunk1.len())
+                            .any(|window| window == chunk1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
     assert_eq!(
-        first_event_arrived,
+        chunk1_arrived,
         Ok(true),
-        "a body produced incrementally must leave the proxy incrementally"
+        "chunk one must reach the client before chunk two is sent: {:?}",
+        String::from_utf8_lossy(&received)
+    );
+    assert!(
+        !chunk2_sent.load(Ordering::SeqCst),
+        "origin must not have sent chunk two yet when chunk one arrived"
+    );
+
+    // 🔓 Release chunk two and read the remainder of the response to EOF.
+    chunk1_received_tx
+        .send(())
+        .expect("origin should still be waiting to send chunk two");
+    let rest_read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => return Ok(()),
+                Ok(read) => received.extend_from_slice(&buf[..read]),
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await;
+    upstream_task.await.unwrap();
+    server.stop();
+
+    assert!(
+        matches!(rest_read, Ok(Ok(()))),
+        "reading the rest of the response must finish cleanly: {rest_read:?}"
+    );
+    let split = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("complete HTTP/1.1 response head");
+    let head = String::from_utf8_lossy(&received[..split]).to_ascii_lowercase();
+    let body = &received[split + 4..];
+
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {total}")),
+        "proxied response must preserve its declared Content-Length: {head}"
+    );
+    assert!(
+        !head.contains("\r\ntransfer-encoding:"),
+        "known-length streaming must not switch to chunked framing: {head}"
+    );
+    assert_eq!(
+        body,
+        [chunk1.as_slice(), chunk2.as_slice()].concat().as_slice(),
+        "client must receive the exact combined body"
     );
 }
 
@@ -205,13 +353,10 @@ async fn test_truncated_upstream_answers_an_h2_client() {
 /// response.
 ///
 /// This is the same origin break the HTTP/2 test above pins: the origin
-/// declares 1 MiB, writes 256 KiB and hangs up. A route that asked for
-/// immediate flushing drops the length so each chunk leaves as it is written
-/// (#247), and a response whose head declares neither `Content-Length` nor
-/// `Transfer-Encoding` is delimited by the close — which turns the very break
-/// the client must notice into a clean end. This build relays the head it
-/// formed with chunked framing instead, so the missing terminating chunk stays
-/// visible — the rule the recorded reference reading applies as well.
+/// declares 1 MiB, writes 256 KiB and hangs up. With per-chunk HTTP/1
+/// `Content-Length` flushing (#296), `flush_interval -1` preserves the origin's
+/// declared `Content-Length` rather than switching to close-delimited framing,
+/// so the missing 768 KiB still surfaces as a read error at the client.
 #[tokio::test]
 async fn test_truncated_flushing_response_is_not_a_clean_h1_end() {
     let upstream = ScriptedUpstream::start(
@@ -250,14 +395,12 @@ async fn test_truncated_flushing_response_is_not_a_clean_h1_end() {
     }
 }
 
-/// 🔁 A flushing route keeps its HTTP/1.1 connection for the next request.
+/// 🔁 A flushing route keeps its declared `Content-Length` and its HTTP/1.1
+/// connection for the next request.
 ///
-/// `flush_interval -1` drops the length so chunks leave as they are written
-/// (#247). A lengthless HTTP/1.1 response is close-delimited unless its head
-/// says chunked, and a close-delimited response ends the connection: without
-/// that framing every proxied response would pay a fresh TCP and TLS
-/// handshake. The recorded reference readings frame it as chunked and keep the
-/// connection too, and the second request on this one is the check.
+/// With per-chunk HTTP/1 `Content-Length` flushing (#296), `flush_interval -1`
+/// no longer strips the declared length, so the response keeps `Content-Length`
+/// intact and the second request rides the same keep-alive connection.
 #[tokio::test]
 async fn test_flushing_route_keeps_its_h1_connection() {
     let upstream = ScriptedUpstream::start(
@@ -287,6 +430,59 @@ async fn test_flushing_route_keeps_its_h1_connection() {
         .await
         .unwrap();
     let second = read_until_marker(&mut stream, b"hello", Duration::from_secs(5)).await;
+    server.stop();
+
+    let first_head = String::from_utf8_lossy(&first).to_ascii_lowercase();
+    assert!(
+        first_head.contains("\r\ncontent-length: 5"),
+        "a known-length response on a flushing route must keep its declared \
+         length: {first_head}"
+    );
+    assert!(
+        !first_head.contains("\r\ntransfer-encoding:"),
+        "a known-length response must not be re-framed as chunked: {first_head}"
+    );
+    assert!(
+        second
+            .windows(b"HTTP/1.1 200".len())
+            .any(|window| window == b"HTTP/1.1 200"),
+        "the second response must arrive on the same connection"
+    );
+}
+
+/// 🔁 A genuinely lengthless HTTP/1.1 origin response is framed as chunked so
+/// the downstream connection stays reusable (#304).
+///
+/// An origin that sends neither `Content-Length` nor `Transfer-Encoding` would
+/// otherwise leave Pingora in close-delimited mode, tearing down keep-alive on
+/// every response. Adding `Transfer-Encoding: chunked` on HTTP/1.1 preserves
+/// connection reuse for the second request.
+#[tokio::test]
+async fn test_lengthless_h1_origin_is_framed_as_chunked_and_keeps_connection() {
+    let upstream = ScriptedUpstream::start(
+        vec![b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello".to_vec()],
+        Duration::ZERO,
+    )
+    .await;
+    let mut server = TestServer::new_pingclairfile(&site(&format!(
+        "reverse_proxy 127.0.0.1:{}",
+        upstream.address.port()
+    )));
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let mut stream = tokio::net::TcpStream::connect(server.address(0))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /one HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .unwrap();
+    let first = read_until_marker(&mut stream, b"0\r\n\r\n", Duration::from_secs(5)).await;
+    stream
+        .write_all(b"GET /two HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .unwrap();
+    let second = read_until_marker(&mut stream, b"0\r\n\r\n", Duration::from_secs(5)).await;
     server.stop();
 
     let first_head = String::from_utf8_lossy(&first).to_ascii_lowercase();
