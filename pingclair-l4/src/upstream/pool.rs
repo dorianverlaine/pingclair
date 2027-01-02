@@ -217,6 +217,10 @@ impl MemberGuard {
     pub(crate) async fn terminated(&self) {
         loop {
             let notified = self.unhealthy_epoch.notify.notified();
+            tokio::pin!(notified);
+            // 🧷 Register before reading `tripped` so `notify_waiters()` cannot
+            // fire between the flag check and the first poll.
+            notified.as_mut().enable();
             if self.unhealthy_epoch.tripped.load(Ordering::Acquire) {
                 return;
             }

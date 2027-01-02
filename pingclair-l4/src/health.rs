@@ -468,6 +468,7 @@ async fn probe_http(
     let expect_body = spec.expect_body.as_deref().map(str::as_bytes);
     let mut buf = Vec::with_capacity(4096.min(MAX_HTTP_PROBE_RESPONSE_BYTES));
     let mut chunk = [0u8; 4096];
+    let mut scan = HttpScanState::default();
 
     loop {
         if buf.len() >= MAX_HTTP_PROBE_RESPONSE_BYTES {
@@ -477,8 +478,9 @@ async fn probe_http(
         match timeout_at(deadline, stream.read(&mut chunk[..limit])).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
+                let prev_len = buf.len();
                 buf.extend_from_slice(&chunk[..n]);
-                if let Some(outcome) = early_evaluate_http(&buf, expected_status, expect_body) {
+                if let Some(outcome) = scan.step(&buf, prev_len, expected_status, expect_body) {
                     return outcome;
                 }
             }
@@ -512,32 +514,83 @@ fn build_http_request(addr: SocketAddr, spec: &Layer4HttpHealthProbe) -> String 
     }
 }
 
-fn parse_http_status(bytes: &[u8]) -> Option<Option<u16>> {
-    let line_end = bytes.windows(2).position(|w| w == b"\r\n")?;
-    let line = &bytes[..line_end];
-    let Some(rest) = line
+/// ⚡ Incremental HTTP/1.x probe scanner that stays O(N) even across 1-byte reads.
+#[derive(Default)]
+struct HttpScanState {
+    status_checked: bool,
+    header_end: Option<usize>,
+    body_scanned_to: usize,
+}
+
+impl HttpScanState {
+    fn step(
+        &mut self,
+        bytes: &[u8],
+        prev_len: usize,
+        expected_status: u16,
+        expect_body: Option<&[u8]>,
+    ) -> Option<ProbeOutcome> {
+        if !self.status_checked {
+            let start = prev_len.saturating_sub(1);
+            let rel = bytes[start..].windows(2).position(|w| w == b"\r\n")?;
+            let line_end = start + rel;
+            let status = match parse_http_status_line(&bytes[..line_end]) {
+                Some(code) => code,
+                None => return Some(ProbeOutcome::IoError),
+            };
+            if status != expected_status {
+                return Some(ProbeOutcome::StatusMismatch);
+            }
+            self.status_checked = true;
+            if expect_body.is_none() {
+                return Some(ProbeOutcome::Ok);
+            }
+        }
+        let needle = expect_body?;
+        if self.header_end.is_none() {
+            let start = prev_len.saturating_sub(3);
+            let rel = bytes[start..].windows(4).position(|w| w == b"\r\n\r\n")?;
+            let body_start = start + rel + 4;
+            self.header_end = Some(body_start);
+            self.body_scanned_to = body_start;
+        }
+        let body_start = self.header_end?;
+        if needle.is_empty() {
+            return Some(ProbeOutcome::Ok);
+        }
+        let overlap = needle.len() - 1;
+        let scan_from = self.body_scanned_to.saturating_sub(overlap).max(body_start);
+        let found = bytes[scan_from..]
+            .windows(needle.len())
+            .any(|window| window == needle);
+        self.body_scanned_to = bytes.len();
+        found.then_some(ProbeOutcome::Ok)
+    }
+}
+
+fn parse_http_status_line(line: &[u8]) -> Option<u16> {
+    let rest = line
         .strip_prefix(b"HTTP/1.1 ")
-        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
-    else {
-        return Some(None);
-    };
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))?;
     if rest.len() < 3 {
-        return Some(None);
+        return None;
     }
     let digits = &rest[..3];
     if !digits.iter().all(u8::is_ascii_digit) {
-        return Some(None);
+        return None;
     }
     if rest.len() > 3 && rest[3] != b' ' {
-        return Some(None);
+        return None;
     }
     let code = u16::from(digits[0] - b'0') * 100
         + u16::from(digits[1] - b'0') * 10
         + u16::from(digits[2] - b'0');
-    if !(100..=599).contains(&code) {
-        return Some(None);
-    }
-    Some(Some(code))
+    (100..=599).contains(&code).then_some(code)
+}
+
+fn parse_http_status(bytes: &[u8]) -> Option<Option<u16>> {
+    let line_end = bytes.windows(2).position(|w| w == b"\r\n")?;
+    Some(parse_http_status_line(&bytes[..line_end]))
 }
 
 fn find_body(bytes: &[u8]) -> Option<&[u8]> {
@@ -547,27 +600,13 @@ fn find_body(bytes: &[u8]) -> Option<&[u8]> {
         .map(|pos| &bytes[pos + 4..])
 }
 
+#[cfg(test)]
 fn early_evaluate_http(
     bytes: &[u8],
     expected_status: u16,
     expect_body: Option<&[u8]>,
 ) -> Option<ProbeOutcome> {
-    let status = match parse_http_status(bytes)? {
-        Some(code) => code,
-        None => return Some(ProbeOutcome::IoError),
-    };
-    if status != expected_status {
-        return Some(ProbeOutcome::StatusMismatch);
-    }
-    match expect_body {
-        None => Some(ProbeOutcome::Ok),
-        Some(needle) => {
-            let body = find_body(bytes)?;
-            body.windows(needle.len())
-                .any(|window| window == needle)
-                .then_some(ProbeOutcome::Ok)
-        }
-    }
+    HttpScanState::default().step(bytes, 0, expected_status, expect_body)
 }
 
 fn evaluate_http_final(
@@ -586,7 +625,7 @@ fn evaluate_http_final(
         return ProbeOutcome::StatusMismatch;
     }
     match expect_body {
-        None => ProbeOutcome::Ok,
+        None | Some([]) => ProbeOutcome::Ok,
         Some(needle) => match find_body(bytes) {
             Some(body) if body.windows(needle.len()).any(|window| window == needle) => {
                 ProbeOutcome::Ok

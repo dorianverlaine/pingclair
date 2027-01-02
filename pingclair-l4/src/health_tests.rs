@@ -111,6 +111,29 @@ fn http_parser_handles_status_lines_and_ignores_header_matches_for_body() {
         early_evaluate_http(b"HTTP/1.1 503 Err\r\n\r\nok", 200, Some(b"ok")),
         Some(ProbeOutcome::StatusMismatch)
     );
+
+    // Incremental 1-byte feeding across CRLF, header end, and body needle boundaries.
+    let stream = b"HTTP/1.1 200 OK\r\nX-Note: ok\r\n\r\nhello READY world";
+    let mut scan = HttpScanState::default();
+    let mut buf = Vec::new();
+    let mut result = None;
+    for &byte in stream {
+        let prev = buf.len();
+        buf.push(byte);
+        if let Some(outcome) = scan.step(&buf, prev, 200, Some(b"READY")) {
+            result = Some(outcome);
+            break;
+        }
+    }
+    assert_eq!(result, Some(ProbeOutcome::Ok));
+    // Matches stop immediately once the needle completes instead of buffering the tail.
+    assert_eq!(&buf[buf.len() - 5..], b"READY");
+    // Empty needle guard succeeds once headers complete.
+    let mut empty_scan = HttpScanState::default();
+    assert_eq!(
+        empty_scan.step(b"HTTP/1.1 200 OK\r\n\r\n", 0, 200, Some(b"")),
+        Some(ProbeOutcome::Ok)
+    );
 }
 
 #[tokio::test]
@@ -289,6 +312,35 @@ async fn terminate_on_unhealthy_wakes_guards_from_the_tripped_epoch_only() {
     assert!(!w3.is_finished());
     m.mark_unhealthy_and_terminate();
     timeout(Duration::from_secs(1), w3).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminate_on_unhealthy_has_no_lost_wakeup_under_concurrent_transitions() {
+    for _ in 0..200 {
+        let m = member("127.0.0.1:8080".parse().unwrap());
+        let mut waiters = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let member = Arc::clone(&m);
+            waiters.push(tokio::spawn(async move {
+                if let Some(guard) = member.try_acquire() {
+                    guard.terminated().await;
+                }
+            }));
+        }
+        let tripper = Arc::clone(&m);
+        let trip = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tripper.mark_unhealthy_and_terminate();
+        });
+        timeout(Duration::from_secs(2), async {
+            trip.await.unwrap();
+            for waiter in waiters {
+                waiter.await.unwrap();
+            }
+        })
+        .await
+        .expect("lost wakeup caused terminated() to hang");
+    }
 }
 
 #[tokio::test]
