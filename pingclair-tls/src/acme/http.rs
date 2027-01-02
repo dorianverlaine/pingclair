@@ -101,6 +101,7 @@ pub(super) struct CapturedResponseMeta {
 struct CaptureState {
     by_url: HashMap<String, CapturedResponseMeta>,
     new_nonce_url: Option<String>,
+    renewal_info_url: Option<String>,
 }
 
 type HyperAcmeClient = Client<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>;
@@ -193,6 +194,12 @@ impl AcmeHttpClient {
     /// 🧭 Returns the `newNonce` endpoint observed in the directory document.
     pub(super) fn new_nonce_url(&self) -> Option<String> {
         self.capture.lock().new_nonce_url.clone()
+    }
+
+    /// 🔄 Returns the `renewalInfo` endpoint observed in the directory document,
+    /// if the ACME server advertises ARI (RFC 9773).
+    pub(super) fn renewal_info_url(&self) -> Option<String> {
+        self.capture.lock().renewal_info_url.clone()
     }
 
     /// 🎲 Fetches a fresh `Replay-Nonce` via `HEAD <newNonce>` (RFC 8555 §7.2).
@@ -291,6 +298,14 @@ async fn execute_bounded_parts(
 }
 
 impl HttpClient for AcmeHttpClient {
+    /// 🛡️ Enforces strict same-origin HTTPS on every outbound ACME request
+    /// (including RFC 9773 `renewalInfo` GETs): the URI scheme must be `https`,
+    /// the host and effective port must match the configured directory origin,
+    /// and embedded `userinfo@` credentials are rejected.
+    ///
+    /// `hyper_util::client::legacy::Client` does not follow HTTP `3xx`
+    /// redirects automatically, preventing malicious redirects from downgrading
+    /// to plaintext HTTP or pivoting to internal hosts (SSRF).
     fn request(
         &self,
         request: Request<BodyWrapper<Bytes>>,
@@ -317,9 +332,16 @@ impl HttpClient for AcmeHttpClient {
                 let mut guard = capture.lock();
                 if target_url == directory_url
                     && let Ok(dir) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    && let Some(new_nonce) = dir.get("newNonce").and_then(|value| value.as_str())
                 {
-                    guard.new_nonce_url = Some(new_nonce.to_string());
+                    if let Some(new_nonce) = dir.get("newNonce").and_then(|value| value.as_str()) {
+                        guard.new_nonce_url = Some(new_nonce.to_string());
+                    }
+                    if let Some(renewal_info) =
+                        dir.get("renewalInfo").and_then(|value| value.as_str())
+                    {
+                        guard.renewal_info_url =
+                            (!renewal_info.is_empty()).then(|| renewal_info.to_string());
+                    }
                 }
 
                 // 🧹 Capture only Link headers that mention `alternate` so routine

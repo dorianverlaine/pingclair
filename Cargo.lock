@@ -2033,7 +2033,9 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.27",
+ "time",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]
