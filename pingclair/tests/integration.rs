@@ -105,6 +105,10 @@ mod socket_activation;
 #[path = "integration/custom_acme_ca.rs"]
 mod custom_acme_ca;
 
+// 🔄 Post-issuance ACME Renewal Information (ARI, RFC 9773, #465).
+#[path = "integration/acme_ari.rs"]
+mod acme_ari;
+
 // 🔒 ACME TLS-ALPN-01 challenge responder (RFC 8737, #427).
 #[path = "integration/tls_alpn_01.rs"]
 mod tls_alpn_01;
