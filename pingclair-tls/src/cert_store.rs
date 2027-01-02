@@ -971,12 +971,15 @@ impl CertStore {
     /// 🔄 Updates only `issuer_data.renewal_info` in `<site>.json` and the
     /// in-memory cache without rewriting `.crt`, `.key`, or exported PEM files.
     ///
-    /// Returns `Ok(false)` when no certificate matching `domain` is cached or
-    /// when the certificate belongs to a local/internal authority (`issuer_data: None`
-    /// with no public ACME directory configured).
+    /// Guards against TOCTOU races where a replacement certificate was stored
+    /// while an ARI poll was in flight: under `self.mutation_lock`, verifies
+    /// that the cached certificate (and durable `.crt` on disk or remote
+    /// storage) still matches `expected_cert_pem`. Returns `Ok(false)` without
+    /// mutating any state when missing, local-authority-owned, or replaced.
     pub async fn update_renewal_info(
         &self,
         domain: &str,
+        expected_cert_pem: &str,
         renewal_info: Option<serde_json::Value>,
     ) -> Result<bool, CertStoreError> {
         let _guard = self.mutation_lock.lock().await;
@@ -989,6 +992,13 @@ impl CertStore {
         let Some(mut cert) = existing else {
             return Ok(false);
         };
+        if cert.cert_pem != expected_cert_pem {
+            tracing::debug!(
+                domain = %domain,
+                "⏭️ Skipping stale ARI metadata update; certificate was replaced"
+            );
+            return Ok(false);
+        }
         let primary_domain = cert
             .domains
             .first()
@@ -1031,6 +1041,14 @@ impl CertStore {
             } else {
                 format!("{}/{}", self.remote_prefix, stem)
             };
+            let current_crt = backend.get(&format!("{base_key}/{stem}.crt")).await?;
+            if current_crt.as_deref() != Some(expected_cert_pem.as_bytes()) {
+                tracing::debug!(
+                    domain = %domain,
+                    "⏭️ Skipping stale remote ARI metadata update; durable certificate changed"
+                );
+                return Ok(false);
+            }
             backend
                 .put(&format!("{base_key}/{stem}.json"), json.into_bytes())
                 .await?;
@@ -1042,13 +1060,25 @@ impl CertStore {
                 self.certificates_path.clone()
             };
             let directory = target_dir.join(&stem);
+            let crt_path = directory.join(format!("{stem}.crt"));
             let meta_path = directory.join(format!("{stem}.json"));
             let json_bytes = json.into_bytes();
+            let expected_bytes = expected_cert_pem.as_bytes().to_vec();
             let store_root = self.path.clone();
-            tokio::task::spawn_blocking(move || {
+            let updated = tokio::task::spawn_blocking(move || {
+                let current_crt = match std::fs::read(&crt_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok::<bool, std::io::Error>(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if current_crt != expected_bytes {
+                    return Ok(false);
+                }
                 crate::secure_file::ensure_private_dir_under(&store_root, &directory)?;
                 crate::secure_file::write_private_file(&meta_path, &json_bytes)?;
-                Ok::<(), std::io::Error>(())
+                Ok(true)
             })
             .await
             .map_err(|error| {
@@ -1056,6 +1086,13 @@ impl CertStore {
                     "certificate metadata writer failed: {error}"
                 )))
             })??;
+            if !updated {
+                tracing::debug!(
+                    domain = %domain,
+                    "⏭️ Skipping stale local ARI metadata update; durable certificate changed"
+                );
+                return Ok(false);
+            }
         }
 
         let mut cache = self.cache.write().await;
@@ -2998,7 +3035,7 @@ mod tests {
         });
         assert!(
             store
-                .update_renewal_info("revoked.example", Some(urgent))
+                .update_renewal_info("revoked.example", &cert.cert_pem, Some(urgent))
                 .await
                 .unwrap()
         );
@@ -3047,7 +3084,7 @@ mod tests {
         });
         assert!(
             store
-                .update_renewal_info("meta.example", Some(ari_json.clone()))
+                .update_renewal_info("meta.example", &cert.cert_pem, Some(ari_json.clone()))
                 .await
                 .unwrap()
         );
@@ -3081,6 +3118,30 @@ mod tests {
         let raw_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert!(raw_json["issuer_data"].get("renewal_info").is_none());
+
+        // Stale `expected_cert_pem` must be rejected without touching the newer cert.
+        let stale_ari = serde_json::json!({
+            "suggestedWindow": {
+                "start": "2028-01-01T00:00:00Z",
+                "end": "2028-01-02T00:00:00Z",
+            },
+            "_uniqueIdentifier": "stale.cert",
+        });
+        assert!(
+            !reloaded
+                .update_renewal_info("meta.example", &cert.cert_pem, Some(stale_ari))
+                .await
+                .unwrap()
+        );
+        let after_stale = reloaded.get("meta.example").await.unwrap();
+        assert!(
+            after_stale
+                .issuer_data
+                .as_ref()
+                .and_then(|d| d.renewal_info.as_ref())
+                .is_none(),
+            "stale ARI update must not overwrite replacement cert metadata"
+        );
     }
 
     /// ☁️ Remote `update_renewal_info` PUTs ONLY `<site>.json` and never
@@ -3200,7 +3261,7 @@ mod tests {
         });
         assert!(
             store
-                .update_renewal_info("remote.example", Some(ari_json.clone()))
+                .update_renewal_info("remote.example", &cert.cert_pem, Some(ari_json.clone()))
                 .await
                 .unwrap()
         );
@@ -3229,6 +3290,45 @@ mod tests {
                 .issuer_data
                 .as_ref()
                 .and_then(|d| d.renewal_info.clone()),
+            Some(ari_json.clone())
+        );
+
+        // Simulate a concurrent replacement written directly to remote storage;
+        // stale `expected_cert_pem` must return Ok(false) with zero PUTs.
+        backend.puts.lock().clear();
+        let replacement = fresh_90d_cert("remote.example", None);
+        let issuer_key = acme_issuer_key(crate::acme::directory::LETS_ENCRYPT_PRODUCTION).unwrap();
+        backend.data.lock().insert(
+            format!("certificates/{issuer_key}/remote.example/remote.example.crt"),
+            replacement.cert_pem.clone().into_bytes(),
+        );
+        assert!(
+            !reloaded
+                .update_renewal_info(
+                    "remote.example",
+                    &cert.cert_pem,
+                    Some(serde_json::json!({
+                        "suggestedWindow": {
+                            "start": "2028-01-01T00:00:00Z",
+                            "end": "2028-01-02T00:00:00Z",
+                        },
+                        "_uniqueIdentifier": "stale.remote",
+                    }))
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend.puts.lock().is_empty(),
+            "stale remote ARI update must not PUT metadata"
+        );
+        assert_eq!(
+            reloaded
+                .get("remote.example")
+                .await
+                .unwrap()
+                .issuer_data
+                .and_then(|d| d.renewal_info),
             Some(ari_json)
         );
     }

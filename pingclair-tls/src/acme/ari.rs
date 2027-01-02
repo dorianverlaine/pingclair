@@ -253,16 +253,17 @@ pub fn parse_retry_after_header(value: Option<&str>, now: SystemTime) -> Duratio
         return DEFAULT_RETRY_AFTER;
     };
 
-    // 1. Delta-seconds (RFC 9110 §10.2.3).
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return clamp_retry_after(Duration::from_secs(seconds));
+    // 1. Delta-seconds (RFC 9110 §10.2.3: `1*DIGIT`; reject leading '+' signs).
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u64>().map_or(MAX_RETRY_AFTER, |seconds| {
+            clamp_retry_after(Duration::from_secs(seconds))
+        });
     }
-    if let Ok(signed) = raw.parse::<i64>() {
-        return if signed <= 0 {
-            MIN_RETRY_AFTER
-        } else {
-            clamp_retry_after(Duration::from_secs(signed as u64))
-        };
+    if let Some(rest) = raw.strip_prefix('-')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return MIN_RETRY_AFTER;
     }
 
     // 2. HTTP-date (IMF-fixdate / RFC 850 / asctime).
@@ -279,10 +280,11 @@ pub fn parse_retry_after_header(value: Option<&str>, now: SystemTime) -> Duratio
     DEFAULT_RETRY_AFTER
 }
 
-/// 🧹 Strips ASCII control characters and bounds length of `explanationURL`
-/// before logging or storing. This URL is never fetched over the network.
+/// 🧹 Strips control characters (ASCII and Unicode C1) and bounds length of
+/// `explanationURL` before logging or storing. This URL is never fetched over
+/// the network.
 pub fn sanitize_explanation_url(raw: &str) -> Option<String> {
-    let stripped: String = raw.chars().filter(|ch| !ch.is_ascii_control()).collect();
+    let stripped: String = raw.chars().filter(|ch| !ch.is_control()).collect();
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return None;
@@ -348,6 +350,11 @@ pub(super) async fn fetch_renewal_info_with_http<H: HttpClient>(
     else {
         return Ok(None);
     };
+    if renewal_info_url.contains(['?', '#']) {
+        return Err(AcmeError::CertGeneration(
+            "ACME renewalInfo URL must not contain query or fragment components".to_string(),
+        ));
+    }
 
     // 2. Enforce strict HTTPS same-origin on the `renewalInfo` URL from the directory.
     let cert_id = certificate_id_from_der(cert_der)?;

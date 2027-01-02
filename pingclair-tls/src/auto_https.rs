@@ -499,6 +499,27 @@ impl AutoHttps {
         domain: &str,
         solver: &ChallengeSolver,
     ) -> Result<Certificate, AutoHttpsError> {
+        self.get_certificate_inner(domain, solver, true).await
+    }
+
+    /// Internal certificate acquisition/renewal helper.
+    ///
+    /// Handshake callers pass `allow_unexpired_fallback = true` so a transient
+    /// CA outage or remote lock error during renewal keeps serving the existing
+    /// unexpired certificate. The background renewal daemon passes `false` so
+    /// real renewal failures still drive exponential backoff.
+    async fn get_certificate_inner(
+        &self,
+        domain: &str,
+        solver: &ChallengeSolver,
+        allow_unexpired_fallback: bool,
+    ) -> Result<Certificate, AutoHttpsError> {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let mut fallback_cert: Option<Certificate> = None;
+
         // 1. Fast Path: Check Store
         let mut replaces_cert_pem: Option<String> = None;
         if let Some(cert) = self.store.get(domain).await {
@@ -510,7 +531,10 @@ impl AutoHttps {
                 "⏰ Expiry Warning: Certificate for {} needs renewal",
                 domain
             );
-            replaces_cert_pem = Some(cert.cert_pem);
+            replaces_cert_pem = Some(cert.cert_pem.clone());
+            if cert.expires_at > now_epoch {
+                fallback_cert = Some(cert);
+            }
         }
 
         // 2. 🚫 The disabled policy stops here.
@@ -561,7 +585,10 @@ impl AutoHttps {
                     );
                     return Ok(cert);
                 }
-                replaces_cert_pem = Some(cert.cert_pem);
+                replaces_cert_pem = Some(cert.cert_pem.clone());
+                if cert.expires_at > now_epoch {
+                    fallback_cert = Some(cert);
+                }
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -593,14 +620,25 @@ impl AutoHttps {
         // including when the awaiting handshake is dropped.
         if let Some(backend) = self.store.remote_storage().cloned() {
             let lock_name = format!("cert/{domain}");
-            let lock = backend
+            let lock = match backend
                 .lock(&lock_name, crate::storage::DEFAULT_LOCK_TTL)
                 .await
-                .map_err(|e| {
-                    AutoHttpsError::Config(format!(
-                        "failed to acquire shared issuance lock for {domain}: {e}"
-                    ))
-                })?;
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    if allow_unexpired_fallback && let Some(fallback) = fallback_cert {
+                        tracing::warn!(
+                            domain = %domain,
+                            %error,
+                            "⚠️ Failed to acquire shared renewal lock; continuing to serve unexpired certificate"
+                        );
+                        return Ok(fallback);
+                    }
+                    return Err(AutoHttpsError::Config(format!(
+                        "failed to acquire shared issuance lock for {domain}: {error}"
+                    )));
+                }
+            };
             let result = async {
                 if let Some(existing) = self.store.try_refresh_remote(domain).await? {
                     if !self.store.needs_renewal(domain, &existing) {
@@ -609,16 +647,33 @@ impl AutoHttps {
                         );
                         return Ok(existing);
                     }
-                    replaces_cert_pem = Some(existing.cert_pem);
+                    replaces_cert_pem = Some(existing.cert_pem.clone());
+                    if existing.expires_at > now_epoch {
+                        fallback_cert = Some(existing);
+                    }
                 }
-                let mut cert = self
+                let mut cert = match self
                     .issuer
                     .obtain_replacement_certificate(
                         &[domain.to_string()],
                         solver,
                         replaces_cert_pem.as_deref(),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(cert) => cert,
+                    Err(error) => {
+                        if allow_unexpired_fallback && let Some(fallback) = fallback_cert {
+                            tracing::warn!(
+                                domain = %domain,
+                                %error,
+                                "⚠️ Renewal failed; continuing to serve unexpired certificate"
+                            );
+                            return Ok(fallback);
+                        }
+                        return Err(AutoHttpsError::Acme(error));
+                    }
+                };
                 // 🧹 Clear stale ARI metadata whenever a replacement cert is stored.
                 if let Some(data) = cert.issuer_data.as_mut() {
                     data.renewal_info = None;
@@ -634,14 +689,28 @@ impl AutoHttps {
             return result;
         }
 
-        let mut cert = self
+        let mut cert = match self
             .issuer
             .obtain_replacement_certificate(
                 &[domain.to_string()],
                 solver,
                 replaces_cert_pem.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(cert) => cert,
+            Err(error) => {
+                if allow_unexpired_fallback && let Some(fallback) = fallback_cert {
+                    tracing::warn!(
+                        domain = %domain,
+                        %error,
+                        "⚠️ Renewal failed; continuing to serve unexpired certificate"
+                    );
+                    return Ok(fallback);
+                }
+                return Err(AutoHttpsError::Acme(error));
+            }
+        };
         // 🧹 Clear stale ARI metadata whenever a replacement cert is stored.
         if let Some(data) = cert.issuer_data.as_mut() {
             data.renewal_info = None;
@@ -770,7 +839,10 @@ impl AutoHttps {
                             crate::acme::clamp_retry_after(Duration::from_secs(secs))
                         })
                         .unwrap_or(crate::acme::DEFAULT_RETRY_AFTER);
-                    if let Err(error) = self.store.update_renewal_info(domain, Some(ari_json)).await
+                    if let Err(error) = self
+                        .store
+                        .update_renewal_info(domain, &cert.cert_pem, Some(ari_json))
+                        .await
                     {
                         tracing::warn!(
                             domain = %domain,
@@ -833,7 +905,7 @@ impl AutoHttps {
                 tracing::info!("🔄 Renewing {}...", domain);
 
                 match self
-                    .get_certificate(domain, policy.solver_for(domain))
+                    .get_certificate_inner(domain, policy.solver_for(domain), false)
                     .await
                 {
                     Ok(_) => {
@@ -986,7 +1058,8 @@ fn preserve_selected_time_if_window_unchanged(
     let Some(new) = crate::acme::ari::StoredAriSchedule::from_json(updated) else {
         return;
     };
-    if old.suggested_window == new.suggested_window
+    if old.unique_identifier == new.unique_identifier
+        && old.suggested_window == new.suggested_window
         && let Some(selected) = old.selected_time_epoch
         && selected >= new.suggested_window.start_epoch
         && selected <= new.suggested_window.end_epoch
@@ -1739,6 +1812,7 @@ mod tests {
         store
             .update_renewal_info(
                 "poll.example",
+                &existing.cert_pem,
                 Some(serde_json::json!({
                     "suggestedWindow": future_ari["suggestedWindow"],
                     "_selectedTime": future_ari["_selectedTime"],
@@ -1760,5 +1834,86 @@ mod tests {
             .renewal_info
             .expect("stored renewal_info must remain after transient ARI failure");
         assert_eq!(kept["suggestedWindow"], future_ari["suggestedWindow"]);
+    }
+
+    #[tokio::test]
+    async fn ari_get_certificate_falls_back_to_unexpired_cert_on_issuer_error() {
+        struct FailingIssuer {
+            attempts: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl CertificateIssuer for FailingIssuer {
+            async fn obtain_certificate(
+                &self,
+                _domains: &[String],
+                _solver: &ChallengeSolver,
+            ) -> Result<Certificate, AcmeError> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Err(AcmeError::OrderFailed("transient CA outage".to_string()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut existing = make_fresh_self_signed("fallback.example");
+        if let Some(data) = existing.issuer_data.as_mut() {
+            data.renewal_info = Some(serde_json::json!({
+                "suggestedWindow": {
+                    "start": crate::acme::ari::format_rfc3339_utc(now_epoch - 600),
+                    "end": crate::acme::ari::format_rfc3339_utc(now_epoch + 600),
+                },
+                "_uniqueIdentifier": "aki.serial",
+                "_selectedTime": crate::acme::ari::format_rfc3339_utc(now_epoch),
+                "_retryAfter": crate::acme::ari::format_rfc3339_utc(now_epoch + 3600),
+            }));
+        }
+
+        let issuer = Arc::new(FailingIssuer {
+            attempts: AtomicUsize::new(0),
+        });
+        let config = AutoHttpsConfig {
+            enabled: true,
+            acme_ca: Some("https://acme.example.test/directory".to_string()),
+            ..Default::default()
+        };
+        let store = Arc::new(CertStore::from_auto_https(&config, dir.path()));
+        store.init().await.unwrap();
+        store.store(&existing).await.unwrap();
+        assert!(!store.has_valid("fallback.example").await);
+
+        let auto = AutoHttps::with_issuer(
+            config,
+            Arc::clone(&store),
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
+        );
+
+        // Handshake path serves the unexpired certificate when renewal fails.
+        let served = auto
+            .get_certificate("fallback.example", &solver())
+            .await
+            .expect("unexpired cert must be served during CA outage");
+        assert_eq!(served.cert_pem, existing.cert_pem);
+        assert_eq!(issuer.attempts.load(Ordering::SeqCst), 1);
+
+        // Renewal daemon still treats the failure as a failure and applies backoff.
+        let policy = ChallengePolicy::uniform(solver());
+        let mut next_attempt = HashMap::new();
+        let mut ari_next_poll = HashMap::new();
+        let mut ari_failures = HashMap::new();
+        auto.run_renewal_cycle(
+            &policy,
+            &mut next_attempt,
+            &mut ari_next_poll,
+            &mut ari_failures,
+        )
+        .await;
+        assert_eq!(issuer.attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            next_attempt.contains_key("fallback.example"),
+            "renewal cycle must record failure backoff instead of treating fallback as success"
+        );
     }
 }

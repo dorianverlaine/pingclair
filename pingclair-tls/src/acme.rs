@@ -2124,7 +2124,7 @@ mod tests {
     /// clamps under-min / over-max values.
     #[test]
     fn ari_retry_after_parsing_and_clamping() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
 
         let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00:00Z
         assert_eq!(parse_retry_after_header(None, now), DEFAULT_RETRY_AFTER);
@@ -2135,6 +2135,10 @@ mod tests {
         );
         assert_eq!(parse_retry_after_header(Some("10"), now), MIN_RETRY_AFTER);
         assert_eq!(parse_retry_after_header(Some("-5"), now), MIN_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after_header(Some("+60"), now),
+            DEFAULT_RETRY_AFTER
+        );
         assert_eq!(
             parse_retry_after_header(Some("999999"), now),
             MAX_RETRY_AFTER
@@ -2163,7 +2167,6 @@ mod tests {
             clamp_retry_after(Duration::from_secs(48 * 3600)),
             MAX_RETRY_AFTER
         );
-        let _ = SystemTime::now();
     }
 
     /// 🧹 `explanationURL` strips ASCII control characters, redacts userinfo,
@@ -2172,7 +2175,7 @@ mod tests {
     fn ari_explanation_url_sanitizes_control_chars_and_bounds_length() {
         assert_eq!(sanitize_explanation_url("   \r\n\t  "), None);
         assert_eq!(
-            sanitize_explanation_url("https://user:pass@ca.example/ari\r\nX-Injected: 1"),
+            sanitize_explanation_url("https://user:pass@ca.example/ari\r\n\u{0085}X-Injected: 1"),
             Some("https://<redacted>@ca.example/ariX-Injected: 1".to_string())
         );
         let huge = format!("https://ca.example/{}", "a".repeat(1000));
@@ -2307,6 +2310,32 @@ mod tests {
                 .is_err()
         );
         assert_eq!(mock_cross.ari_requests.load(Ordering::SeqCst), 0);
+
+        // 4. `renewalInfo` URL carrying query or fragment is refused before appending CertID.
+        for bad_url in [
+            "https://acme.example.test/ari?foo=bar",
+            "https://acme.example.test/ari#frag",
+        ] {
+            let mock_bad = MockAriHttp {
+                dir_body: serde_json::json!({
+                    "newNonce": "https://acme.example.test/new-nonce",
+                    "newAccount": "https://acme.example.test/new-account",
+                    "newOrder": "https://acme.example.test/new-order",
+                    "renewalInfo": bad_url
+                })
+                .to_string(),
+                ari_retry_after: None,
+                ari_body: String::new(),
+                ari_requests: AtomicUsize::new(0),
+            };
+            assert!(
+                ari::fetch_renewal_info_with_http(&mock_bad, DIR_URL, &cert_der, now)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad_url}"
+            );
+            assert_eq!(mock_bad.ari_requests.load(Ordering::SeqCst), 0);
+        }
     }
 
     /// 🔁 `create_order_with_replaces` echoes `replaces` when accepted, and
