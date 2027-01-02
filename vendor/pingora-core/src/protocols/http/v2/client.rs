@@ -209,6 +209,7 @@ impl Http2Session {
             send_body.send_reset(reason);
         }
         self.resp_fut = None;
+        self.response_header = None;
     }
 
     /// Read the response header.
@@ -232,7 +233,8 @@ impl Http2Session {
             .map_err(|e| self.handle_err(e))?,
             None => std::future::poll_fn(|cx| self.poll_next_response_header(cx)).await,
         };
-        match next.map_err(handle_read_header_error)? {
+        let after_informational = self.response_header.is_some();
+        match next.map_err(|e| handle_read_header_error(e, after_informational))? {
             NextResponseHeader::Informational(resp) => {
                 let (resp, ()) = resp.into_parts();
                 let response_header = ResponseHeader::from(resp);
@@ -604,7 +606,14 @@ impl Http2Session {
  5. peer sends REFUSED_STREAM on RST_STREAM, this is safe to retry
  6. All other errors will terminate the request
 */
-fn handle_read_header_error(e: h2::Error) -> Box<Error> {
+fn handle_read_header_error(e: h2::Error, after_informational: bool) -> Box<Error> {
+    if after_informational {
+        // Once a 1xx header was delivered, retrying or downgrading could duplicate
+        // the request or replay interim headers to a client that already received them.
+        let mut err = Error::because(H2Error, "while reading h2 header", e);
+        err.retry = false.into();
+        return err;
+    }
     if e.is_remote() && (e.reason() == Some(h2::Reason::HTTP_1_1_REQUIRED)) {
         let mut err = Error::because(H2Downgrade, "while reading h2 header", e);
         err.retry = true.into();
@@ -1156,6 +1165,158 @@ mod tests_h2 {
         assert_eq!(err.etype(), &InvalidHTTPHeader);
         assert!(h2s.resp_fut.is_none());
         assert!(h2s.response_header().is_none());
+
+        drop(h2s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn read_response_header_clears_prior_103_when_101_follows() {
+        let (mut h2s, server_task, connection_task) =
+            session_with_server(|mut send_resp| async move {
+                let hint = Response::builder()
+                    .status(StatusCode::EARLY_HINTS)
+                    .header(http::header::LINK, "</a.css>; rel=preload; as=style")
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(hint).unwrap();
+                let switching = Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .body(())
+                    .unwrap();
+                send_resp.send_informational(switching).unwrap();
+            })
+            .await;
+
+        h2s.read_response_header().await.unwrap();
+        assert_eq!(
+            h2s.response_header().unwrap().status,
+            StatusCode::EARLY_HINTS
+        );
+
+        let err = h2s.read_response_header().await.unwrap_err();
+        assert_eq!(err.etype(), &H2Error);
+        assert!(!err.retry());
+        assert!(h2s.resp_fut.is_none());
+        assert!(h2s.response_header().is_none());
+
+        drop(h2s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn read_response_header_does_not_retry_or_downgrade_after_103() {
+        for reason in [Reason::HTTP_1_1_REQUIRED, Reason::REFUSED_STREAM] {
+            let (reset_tx, reset_rx) = oneshot::channel();
+            let (mut h2s, server_task, connection_task) =
+                session_with_server(move |mut send_resp| async move {
+                    let hint = Response::builder()
+                        .status(StatusCode::EARLY_HINTS)
+                        .header(http::header::LINK, "</a.css>; rel=preload; as=style")
+                        .body(())
+                        .unwrap();
+                    send_resp.send_informational(hint).unwrap();
+                    let _ = reset_rx.await;
+                    send_resp.send_reset(reason);
+                })
+                .await;
+
+            h2s.read_response_header().await.unwrap();
+            assert_eq!(
+                h2s.response_header().unwrap().status,
+                StatusCode::EARLY_HINTS
+            );
+
+            reset_tx.send(()).unwrap();
+            let err = h2s.read_response_header().await.unwrap_err();
+            assert_eq!(
+                err.etype(),
+                &H2Error,
+                "reason {reason:?} must not downgrade after 103"
+            );
+            assert!(
+                !err.retry(),
+                "reason {reason:?} must not be retryable after 103"
+            );
+
+            drop(h2s);
+            let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn read_response_header_does_not_retry_goaway_no_error_after_103() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut server_io) = duplex(65536);
+        let (goaway_tx, goaway_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            server_io.read_exact(&mut preface).await.unwrap();
+            // Send empty SETTINGS and read the client's SETTINGS + HEADERS frames.
+            server_io
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = server_io.read(&mut buf).await.unwrap();
+            server_io
+                .write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // Send HEADERS on stream 1 with END_HEADERS (0x04) and literal `:status: 103`.
+            server_io
+                .write_all(&[0, 0, 5, 1, 4, 0, 0, 0, 1, 0x08, 0x03, b'1', b'0', b'3'])
+                .await
+                .unwrap();
+            let _ = goaway_rx.await;
+            // Send GOAWAY(last_stream_id=0, NO_ERROR) so stream 1 fails after 103.
+            server_io
+                .write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+            let _ = server_io.shutdown().await;
+        });
+
+        let (send_req, connection) = h2::client::Builder::new()
+            .reset_stream_duration(Duration::ZERO)
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let ping_timeout = Arc::new(AtomicBool::new(false));
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = closed_tx.send(true);
+        });
+        let conn_ref = crate::connectors::http::v2::ConnectionRef::new(
+            send_req.clone(),
+            closed_rx,
+            ping_timeout,
+            0,
+            1,
+            Digest::default(),
+        );
+        let mut h2s = Http2Session::new(send_req, conn_ref);
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header(http::header::HOST, "example.com")
+            .unwrap();
+        h2s.write_request_header(Box::new(req), true).unwrap();
+
+        h2s.read_response_header().await.unwrap();
+        assert_eq!(
+            h2s.response_header().unwrap().status,
+            StatusCode::EARLY_HINTS
+        );
+
+        goaway_tx.send(()).unwrap();
+        let err = h2s.read_response_header().await.unwrap_err();
+        assert_eq!(err.etype(), &H2Error);
+        assert!(!err.retry(), "GOAWAY(NO_ERROR) must not retry after 103");
 
         drop(h2s);
         let _ = tokio::time::timeout(Duration::from_secs(2), connection_task).await;

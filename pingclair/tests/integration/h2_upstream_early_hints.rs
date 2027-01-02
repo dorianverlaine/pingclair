@@ -132,6 +132,8 @@ where
 async fn h2_upstream_early_hints_reach_h1_client_before_final_response() {
     timeout(Duration::from_secs(20), async {
         let (hints_tx, hints_rx) = oneshot::channel();
+        // 🚦 Hold the final 200 until both 103 headers are asserted so loaded CI cannot race.
+        let (release_tx, release_rx) = oneshot::channel();
         let (origin_addr, _dir, cert_path, origin_task) =
             spawn_h2_origin(|mut send_resp| async move {
                 for link in [
@@ -146,7 +148,7 @@ async fn h2_upstream_early_hints_reach_h1_client_before_final_response() {
                     send_resp.send_informational(hint).unwrap();
                 }
                 hints_tx.send(()).unwrap();
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                let _ = release_rx.await;
                 let resp = http::Response::builder()
                     .status(http::StatusCode::OK)
                     .header(http::header::CONTENT_LENGTH, "2")
@@ -176,7 +178,7 @@ async fn h2_upstream_early_hints_reach_h1_client_before_final_response() {
         // Keep one buffer so back-to-back 103 blocks arriving in the same read are both checked.
         let mut received = Vec::new();
         let mut chunk = [0u8; 4096];
-        timeout(Duration::from_millis(500), async {
+        timeout(Duration::from_secs(5), async {
             while received.windows(4).filter(|w| *w == b"\r\n\r\n").count() < 2 {
                 let n = client.read(&mut chunk).await.expect("stream read failed");
                 assert!(n > 0, "stream closed before both 103 headers arrived");
@@ -202,7 +204,8 @@ async fn h2_upstream_early_hints_reach_h1_client_before_final_response() {
         }
         assert!(!early_text.contains("HTTP/1.1 200"), "{early_text}");
 
-        timeout(Duration::from_secs(2), async {
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), async {
             while !received.windows(6).any(|w| w == b"\r\n\r\nok") {
                 let n = client.read(&mut chunk).await.expect("stream read failed");
                 assert!(n > 0, "stream closed before final 200 OK body arrived");
@@ -223,6 +226,8 @@ async fn h2_upstream_early_hints_reach_h1_client_before_final_response() {
 async fn h2_upstream_early_hints_reach_h2_client_before_final_response() {
     timeout(Duration::from_secs(20), async {
         let (hints_tx, hints_rx) = oneshot::channel();
+        // 🚦 Hold the final 200 until both 103 headers are asserted so loaded CI cannot race.
+        let (release_tx, release_rx) = oneshot::channel();
         let (origin_addr, _dir, cert_path, origin_task) =
             spawn_h2_origin(|mut send_resp| async move {
                 for link in [
@@ -237,7 +242,7 @@ async fn h2_upstream_early_hints_reach_h2_client_before_final_response() {
                     send_resp.send_informational(hint).unwrap();
                 }
                 hints_tx.send(()).unwrap();
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                let _ = release_rx.await;
                 let resp = http::Response::builder()
                     .status(http::StatusCode::OK)
                     .header(http::header::CONTENT_LENGTH, "2")
@@ -272,7 +277,7 @@ async fn h2_upstream_early_hints_reach_h2_client_before_final_response() {
             "</app.js>; rel=preload; as=script",
         ] {
             let interim = timeout(
-                Duration::from_millis(500),
+                Duration::from_secs(5),
                 std::future::poll_fn(|cx| response.poll_informational(cx)),
             )
             .await
@@ -286,8 +291,9 @@ async fn h2_upstream_early_hints_reach_h2_client_before_final_response() {
             );
         }
 
+        release_tx.send(()).unwrap();
         let extra = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             std::future::poll_fn(|cx| response.poll_informational(cx)),
         )
         .await

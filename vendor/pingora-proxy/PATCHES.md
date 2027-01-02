@@ -56,6 +56,6 @@ registry coordinate in a temporary copy of that same lockfile. This keeps the
 vendored version visible to RustSec without resolving a different graph.
 
 Remove this directory, its workspace exclusion and `[patch.crates-io]` entry
-when a published Pingora release contains the fix. Update the lockfile, remove
+when a published Pingora release contains all five fixes. Update the lockfile, remove
 the additional audit pass, and run both WebSocket tests and `just ci` against
 the registry release before removing the bridge.
