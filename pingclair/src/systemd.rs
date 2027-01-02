@@ -123,6 +123,39 @@ impl InheritedSockets {
         }
     }
 
+    /// 💡 Returns a bind-mismatch hint when TCP binding fails with `AddrInUse`
+    /// while an unclaimed inherited socket sits on the same port.
+    pub(crate) fn eaddrinuse_hint_tcp(&self, addr: &str, error: &std::io::Error) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let parsed = pingclair_core::config::parse_listen_addr(addr)?;
+            eaddrinuse_hint_for(&self.tcp, "TCP", "ListenStream", parsed, error)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (addr, error);
+            None
+        }
+    }
+
+    /// 💡 Returns a bind-mismatch hint when UDP binding fails with `AddrInUse`
+    /// while an unclaimed inherited socket sits on the same port.
+    pub(crate) fn eaddrinuse_hint_udp(
+        &self,
+        addr: std::net::SocketAddr,
+        error: &std::io::Error,
+    ) -> Option<String> {
+        #[cfg(unix)]
+        {
+            eaddrinuse_hint_for(&self.udp, "UDP", "ListenDatagram", addr, error)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (addr, error);
+            None
+        }
+    }
+
     /// 🔌 Takes ownership of an inherited TCP listener matching `addr`, if any.
     pub(crate) fn take_tcp(&mut self, addr: &str) -> anyhow::Result<Option<std::net::TcpListener>> {
         #[cfg(unix)]
@@ -228,6 +261,48 @@ fn format_entry(kind: &str, addr: &str, label: Option<&str>) -> String {
     match label {
         Some(name) if !name.is_empty() => format!("{kind} {addr} ({name})"),
         _ => format!("{kind} {addr}"),
+    }
+}
+
+/// 💡 Explains an `EADDRINUSE` failure caused by an unclaimed inherited FD on the same port.
+#[cfg(unix)]
+fn eaddrinuse_hint_for(
+    map: &BTreeMap<SocketAddr, InheritedFd>,
+    proto: &str,
+    systemd_directive: &str,
+    requested: SocketAddr,
+    error: &std::io::Error,
+) -> Option<String> {
+    if error.kind() != std::io::ErrorKind::AddrInUse {
+        return None;
+    }
+    let port = requested.port();
+    let matches: Vec<(SocketAddr, Option<&str>)> = map
+        .iter()
+        .filter(|(addr, _)| addr.port() == port && **addr != requested)
+        .map(|(addr, entry)| (*addr, entry.label.as_deref()))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let rendered: Vec<String> = matches
+        .iter()
+        .map(|(addr, label)| match label {
+            Some(name) if !name.is_empty() => format!("{addr} ({name})"),
+            _ => addr.to_string(),
+        })
+        .collect();
+    if matches.len() == 1 {
+        let ip = matches[0].0.ip();
+        Some(format!(
+            " (hint: unclaimed inherited systemd {proto} socket {} is listening on port {port}; add `bind {ip}` or update `{systemd_directive}` to match {requested})",
+            rendered[0]
+        ))
+    } else {
+        Some(format!(
+            " (hint: unclaimed inherited systemd {proto} sockets {} are listening on port {port}; add a matching `bind <ip>` or update `{systemd_directive}` to match {requested})",
+            rendered.join(", ")
+        ))
     }
 }
 
@@ -884,6 +959,56 @@ mod tests {
             inherited
                 .take_tcp(&format!("0.0.0.0:{port}"))
                 .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eaddrinuse_hint_reports_unclaimed_inherited_socket_on_same_port() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let inherited = InheritedSockets::from_owned_fds(vec![
+            (OwnedFd::from(tcp), Some("http".into())),
+            (OwnedFd::from(udp), None),
+        ])
+        .unwrap();
+
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let tcp_hint = inherited
+            .eaddrinuse_hint_tcp(&format!("[::]:{tcp_port}"), &in_use)
+            .expect("expected TCP EADDRINUSE hint");
+        assert!(
+            tcp_hint.contains(&format!("127.0.0.1:{tcp_port} (http)"))
+                && tcp_hint.contains("bind 127.0.0.1")
+                && tcp_hint.contains("ListenStream")
+                && tcp_hint.contains(&format!("[::]:{tcp_port}")),
+            "{tcp_hint}"
+        );
+
+        let udp_hint = inherited
+            .eaddrinuse_hint_udp(format!("[::]:{udp_port}").parse().unwrap(), &in_use)
+            .expect("expected UDP EADDRINUSE hint");
+        assert!(
+            udp_hint.contains(&format!("127.0.0.1:{udp_port}"))
+                && udp_hint.contains("bind 127.0.0.1")
+                && udp_hint.contains("ListenDatagram")
+                && udp_hint.contains(&format!("[::]:{udp_port}")),
+            "{udp_hint}"
+        );
+
+        // 🚫 Unrelated port or unrelated errno must not emit a misleading hint.
+        assert!(
+            inherited
+                .eaddrinuse_hint_tcp(&format!("[::]:{}", tcp_port.wrapping_add(1)), &in_use)
+                .is_none()
+        );
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(
+            inherited
+                .eaddrinuse_hint_tcp(&format!("[::]:{tcp_port}"), &denied)
                 .is_none()
         );
     }

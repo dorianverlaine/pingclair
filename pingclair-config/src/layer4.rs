@@ -5,11 +5,12 @@
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    Layer4HealthCheck, Layer4Network, Layer4Server, MAX_LAYER4_HEALTH_EXPECT_BODY_LEN,
-    MAX_LAYER4_HEALTH_HOST_LEN, MAX_LAYER4_HEALTH_INTERVAL_MS, MAX_LAYER4_HEALTH_PATH_LEN,
-    MAX_LAYER4_HEALTH_THRESHOLD, MAX_LAYER4_UPSTREAM_CONNECTIONS, MAX_LAYER4_UPSTREAM_WEIGHT,
-    MIN_LAYER4_HEALTH_INTERVAL_MS, MIN_LAYER4_HEALTH_TIMEOUT_MS, PingclairConfig, h3_udp_addresses,
-    normalize_domain_host, normalize_listen_addr, socket_addresses_overlap,
+    Layer4HealthCheck, Layer4Network, Layer4Server, Layer4UpstreamTarget,
+    MAX_LAYER4_HEALTH_EXPECT_BODY_LEN, MAX_LAYER4_HEALTH_HOST_LEN, MAX_LAYER4_HEALTH_INTERVAL_MS,
+    MAX_LAYER4_HEALTH_PATH_LEN, MAX_LAYER4_HEALTH_THRESHOLD, MAX_LAYER4_UPSTREAM_CONNECTIONS,
+    MAX_LAYER4_UPSTREAM_WEIGHT, MIN_LAYER4_HEALTH_INTERVAL_MS, MIN_LAYER4_HEALTH_TIMEOUT_MS,
+    PingclairConfig, h3_udp_addresses, normalize_domain_host, normalize_listen_addr,
+    socket_addresses_overlap,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -197,15 +198,17 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
             }
             crate::layer4_dynamic::validate_source(route)?;
             if udp
-                && (route.dynamic.is_some()
-                    || route.proxy_protocol.is_some()
-                    || !route.upstreams.is_empty()
-                    || !route.lb_policy.is_default()
-                    || route.health_check.is_some())
+                && let Some((what, verb)) = udp_tcp_only_phrase(
+                    route.dynamic.is_some(),
+                    &route.upstreams,
+                    route.lb_policy.is_default(),
+                    route.health_check.is_some(),
+                    route.proxy_protocol.is_some(),
+                )
             {
-                return Err(invalid(
-                    "layer4 dynamic upstreams, upstream pools, lb_policy, health_check, and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
-                ));
+                return Err(invalid(format!(
+                    "layer4 {what} {verb} TCP-only and {verb} refused on UDP listeners"
+                )));
             }
             if udp && route.transparent {
                 return Err(invalid(
@@ -364,16 +367,57 @@ fn validate_udp_options(server: &Layer4Server) -> CompileResult<()> {
     Ok(())
 }
 
+/// 🚫 Formats only the TCP-only Layer 4 `proxy` options present on a UDP route,
+/// pairing the phrase with the matching singular or plural verb.
+pub(crate) fn udp_tcp_only_phrase(
+    has_dynamic: bool,
+    upstreams: &[Layer4UpstreamTarget],
+    lb_policy_is_default: bool,
+    has_health_check: bool,
+    has_proxy_protocol: bool,
+) -> Option<(String, &'static str)> {
+    let mut items = Vec::new();
+    if has_dynamic {
+        items.push("`dynamic`");
+    }
+    let tuned_pool = upstreams.len() > 1
+        || upstreams
+            .iter()
+            .any(|target| target.weight != 1 || target.max_connections.is_some());
+    if tuned_pool {
+        items.push("upstream pool");
+    }
+    if !lb_policy_is_default {
+        items.push("`lb_policy`");
+    }
+    if has_health_check {
+        items.push("`health_check`");
+    }
+    if has_proxy_protocol {
+        items.push("outbound `proxy_protocol`");
+    }
+    // 🧭 A single bare `upstream` entry can appear in JSON without pool knobs.
+    if items.is_empty() && !upstreams.is_empty() {
+        items.push("upstream pool");
+    }
+    match items.as_slice() {
+        [] => None,
+        [only] => Some(((*only).to_string(), "is")),
+        [first, second] => Some((format!("{first} and {second}"), "are")),
+        [head @ .., last] => Some((format!("{}, and {last}", head.join(", ")), "are")),
+    }
+}
+
 /// 🩺 Validates active background health-check settings across DSL, JSON, reload, and Admin API.
 fn validate_health_check(hc: &Layer4HealthCheck) -> CompileResult<()> {
     if !(MIN_LAYER4_HEALTH_INTERVAL_MS..=MAX_LAYER4_HEALTH_INTERVAL_MS).contains(&hc.interval_ms) {
         return Err(invalid(format!(
-            "layer4 health_check interval_ms must be between {MIN_LAYER4_HEALTH_INTERVAL_MS} and {MAX_LAYER4_HEALTH_INTERVAL_MS}"
+            "layer4 health_check interval (interval_ms) must be between 500ms and 1h ({MIN_LAYER4_HEALTH_INTERVAL_MS}..={MAX_LAYER4_HEALTH_INTERVAL_MS} ms)"
         )));
     }
     if hc.timeout_ms < MIN_LAYER4_HEALTH_TIMEOUT_MS || hc.timeout_ms > hc.interval_ms {
         return Err(invalid(format!(
-            "layer4 health_check timeout_ms must be between {MIN_LAYER4_HEALTH_TIMEOUT_MS} and interval_ms ({})",
+            "layer4 health_check timeout (timeout_ms) must be between 100ms and interval ({MIN_LAYER4_HEALTH_TIMEOUT_MS}..={} ms)",
             hc.interval_ms
         )));
     }

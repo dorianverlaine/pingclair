@@ -306,51 +306,39 @@ async fn trace_handler_scopes_debug_masking_and_streaming_body_prefix() {
     assert_eq!(fields["response_bytes"], 100_000);
 
     let uri = fields["uri"].as_str().expect("uri field");
-    assert!(uri.contains("token=REDACTED"), "uri={uri}");
-    assert!(uri.contains("view=1"), "uri={uri}");
+    assert_eq!(uri, "/inspect/upload?token=REDACTED&view=1");
 
-    let req_headers = fields["request_headers"]
+    let req_headers_raw = fields["request_headers"]
         .as_str()
         .expect("request_headers field");
-    assert!(
-        req_headers.contains("\"authorization\": \"REDACTED\""),
-        "{req_headers}"
-    );
-    assert!(
-        req_headers.contains("\"cookie\": \"REDACTED\""),
-        "{req_headers}"
-    );
-    assert!(
-        req_headers.contains("\"x-inspect-header\": \"visible\""),
-        "{req_headers}"
-    );
+    let req_headers: Value =
+        serde_json::from_str(req_headers_raw).expect("request_headers must be valid JSON");
+    assert_eq!(req_headers["authorization"], "REDACTED");
+    assert_eq!(req_headers["cookie"], "REDACTED");
+    assert_eq!(req_headers["x-inspect-header"], "visible");
 
-    let resp_headers = fields["response_headers"]
+    let resp_headers_raw = fields["response_headers"]
         .as_str()
         .expect("response_headers field");
-    assert!(
-        resp_headers.contains("\"set-cookie\": \"REDACTED\""),
-        "{resp_headers}"
-    );
+    let resp_headers: Value =
+        serde_json::from_str(resp_headers_raw).expect("response_headers must be valid JSON");
+    assert_eq!(resp_headers["set-cookie"], "REDACTED");
 
-    let req_body_field = fields["request_body"].as_str().expect("request_body field");
-    assert!(
-        req_body_field.contains("REQ-PREFIX-0123456789-ABCDEFGHIJ")
-            && req_body_field.contains("captured_bytes: 32")
-            && req_body_field.contains("truncated: true"),
-        "unexpected request_body view: {req_body_field}"
+    assert_eq!(
+        fields["request_body_prefix"],
+        "REQ-PREFIX-0123456789-ABCDEFGHIJ"
     );
+    assert_eq!(fields["request_body_captured_bytes"], 32);
+    assert_eq!(fields["request_body_total_bytes"], req_body.len() as u64);
+    assert_eq!(fields["request_body_truncated"], true);
 
-    let resp_body_field = fields["response_body"]
-        .as_str()
-        .expect("response_body field");
-    assert!(
-        resp_body_field.contains("HEAD-32-BYTES-MARKER-0123456789!")
-            && resp_body_field.contains("captured_bytes: 32")
-            && resp_body_field.contains("total_bytes: 100000")
-            && resp_body_field.contains("truncated: true"),
-        "unexpected response_body view: {resp_body_field}"
+    assert_eq!(
+        fields["response_body_prefix"],
+        "HEAD-32-BYTES-MARKER-0123456789!"
     );
+    assert_eq!(fields["response_body_captured_bytes"], 32);
+    assert_eq!(fields["response_body_total_bytes"], 100_000);
+    assert_eq!(fields["response_body_truncated"], true);
 
     // 🛡️ Confirm zero unmasked secrets, zero `/quiet` trace events, and zero tail bytes in the process log.
     assert!(
@@ -387,24 +375,12 @@ async fn trace_handler_scopes_debug_masking_and_streaming_body_prefix() {
         .find(|parsed| parsed["fields"]["tag"] == "local-debug")
         .expect("local-debug trace record");
     let local_fields = &local_record["fields"];
-    let local_req_body = local_fields["request_body"]
-        .as_str()
-        .expect("local req body");
-    assert!(
-        local_req_body.contains("LOCAL-REQ-0123456789")
-            && local_req_body.contains("captured_bytes: 20")
-            && local_req_body.contains("truncated: true"),
-        "unexpected local request_body: {local_req_body}"
-    );
-    let local_resp_body = local_fields["response_body"]
-        .as_str()
-        .expect("local resp body");
-    assert!(
-        local_resp_body.contains("LOCAL-RESP-012345678")
-            && local_resp_body.contains("captured_bytes: 20")
-            && local_resp_body.contains("truncated: true"),
-        "unexpected local response_body: {local_resp_body}"
-    );
+    assert_eq!(local_fields["request_body_prefix"], "LOCAL-REQ-0123456789");
+    assert_eq!(local_fields["request_body_captured_bytes"], 20);
+    assert_eq!(local_fields["request_body_truncated"], true);
+    assert_eq!(local_fields["response_body_prefix"], "LOCAL-RESP-012345678");
+    assert_eq!(local_fields["response_body_captured_bytes"], 20);
+    assert_eq!(local_fields["response_body_truncated"], true);
     assert!(
         !local_contents.contains("localkey")
             && !local_contents.contains("localjwt")

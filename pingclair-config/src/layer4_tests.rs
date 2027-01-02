@@ -961,7 +961,27 @@ fn udp_listener_refuses_tcp_only_options_by_name_in_the_dsl() {
     let unused_tls = "{\n layer4 {\n udp/:5353 {\n @unused tls sni example.test\n route {\n proxy udp/127.0.0.1:53\n }\n }\n }\n}";
     assert!(adapt_error(unused_tls).contains("tls matcher"));
     let outbound = "{\n layer4 {\n udp/:5353 {\n route {\n proxy udp/127.0.0.1:53 {\n proxy_protocol v2\n }\n }\n }\n }\n}";
-    assert!(adapt_error(outbound).contains("TCP-only"));
+    let outbound_err = adapt_error(outbound);
+    assert_eq!(
+        outbound_err,
+        "Invalid argument for 'proxy': outbound `proxy_protocol` is TCP-only and is refused on a `udp/` listener"
+    );
+
+    let health_err = adapt_error(
+        "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n upstream udp/127.0.0.1:53\n health_check { interval 1s }\n }\n }\n }\n }\n}",
+    );
+    assert_eq!(
+        health_err,
+        "Invalid argument for 'proxy': `health_check` is TCP-only and is refused on a `udp/` listener"
+    );
+
+    let combined_err = adapt_error(
+        "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n lb_policy random\n upstream udp/127.0.0.1:53\n upstream udp/127.0.0.1:54\n }\n }\n }\n }\n}",
+    );
+    assert_eq!(
+        combined_err,
+        "Invalid argument for 'proxy': upstream pool and `lb_policy` are TCP-only and are refused on a `udp/` listener"
+    );
 }
 
 #[test]
@@ -1637,19 +1657,19 @@ fn layer4_health_check_adapts_round_trips_and_fails_closed() {
         ),
         (
             serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 499 } }),
-            "interval_ms",
+            "interval (interval_ms) must be between 500ms and 1h",
         ),
         (
             serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 3_600_001 } }),
-            "interval_ms",
+            "interval (interval_ms) must be between 500ms and 1h",
         ),
         (
             serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 1000, "timeout_ms": 99 } }),
-            "timeout_ms",
+            "timeout (timeout_ms) must be between 100ms and interval",
         ),
         (
             serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 1000, "timeout_ms": 1001 } }),
-            "timeout_ms",
+            "timeout (timeout_ms) must be between 100ms and interval",
         ),
         (
             serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "rise": 0 } }),

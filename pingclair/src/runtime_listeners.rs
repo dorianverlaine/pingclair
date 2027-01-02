@@ -174,7 +174,7 @@ impl PreparedListenerPolicy {
             };
             let compiled = Arc::new(CompiledClientAuth::compile(config).map_err(|problem| {
                 ConfigApplyError::invalid(format!(
-                    "site {} asks for `tls client_auth` that cannot be honoured: {problem}",
+                    "site {} asks for `tls client_auth` that cannot be honored: {problem}",
                     names.first().copied().unwrap_or("_")
                 ))
             })?);

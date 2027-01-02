@@ -26,7 +26,7 @@ fn apply_filter_operation(
         Some(operation @ ("mask" | "hash" | "replace")) => Err(AdapterError::UnsupportedFeature(
             "log format filter".into(),
             format!(
-                "`{operation}` on `{field}` is not implemented; only `delete` is supported,                      so this configuration is refused instead of logging the value in clear text"
+                "`{operation}` on `{field}` is not implemented; only `delete` is supported, so this configuration is refused instead of logging the value in clear text"
             ),
         )),
         Some(other) => Err(AdapterError::InvalidArgument(

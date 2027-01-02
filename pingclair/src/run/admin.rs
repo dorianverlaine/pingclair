@@ -59,7 +59,10 @@ pub(super) fn start(
         let admin_listener = match inherited.take_tcp(&listen)? {
             Some(listener) => listener,
             None => std::net::TcpListener::bind(addr).map_err(|error| {
-                anyhow::anyhow!("failed to bind admin API on {listen}: {error}")
+                let hint = inherited
+                    .eaddrinuse_hint_tcp(&listen, &error)
+                    .unwrap_or_default();
+                anyhow::anyhow!("failed to bind admin API on {listen}: {error}{hint}")
             })?,
         };
 

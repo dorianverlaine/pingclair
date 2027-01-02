@@ -4,15 +4,15 @@
 //! 🔬 Request and response inspector (`trace` directive, #363).
 //!
 //! Masking of sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, API
-//! keys, and `Referer` query strings) and URL query secrets comes from
-//! `LogHeaders` and `RedactedTarget`'s `Debug` implementations, not from
-//! ad-hoc filtering inside this module. Body capture is opt-in and capped at
-//! the configured prefix limit so streams pass through without buffering.
+//! keys, JWT headers, and `Referer` query strings) and URL query secrets comes
+//! from `LogHeaders::to_json_string` and `redact_target`, not from ad-hoc
+//! filtering inside this module. Body capture is opt-in and capped at the
+//! configured prefix limit so streams pass through without buffering.
 
 use pingclair_core::config::{ErrorRouteConfig, HandlerConfig, TraceConfig, TraceLevel};
 use pingclair_runtime::access_log::LogHeaders;
-use pingclair_runtime::redaction::RedactedTarget;
-use std::fmt;
+use pingclair_runtime::redaction::redact_target;
+use std::borrow::Cow;
 use std::net::IpAddr;
 
 /// 📏 Bounded prefix recorder that retains at most `limit` bytes of a stream.
@@ -61,23 +61,28 @@ impl BoundedBodyPrefix {
     }
 }
 
-/// 🔍 Masked/escaped `Debug` view of a bounded body prefix.
+/// 🔍 Structured view of a bounded body prefix emitted as typed tracing fields.
 pub(crate) struct BoundedBodyView<'a> {
     bytes: &'a [u8],
     total_bytes: u64,
     truncated: bool,
 }
 
-impl fmt::Debug for BoundedBodyView<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = String::from_utf8_lossy(self.bytes);
-        formatter
-            .debug_struct("BoundedBody")
-            .field("prefix", &text.as_ref())
-            .field("captured_bytes", &self.bytes.len())
-            .field("total_bytes", &self.total_bytes)
-            .field("truncated", &self.truncated)
-            .finish()
+impl<'a> BoundedBodyView<'a> {
+    fn prefix_text(&self) -> Cow<'a, str> {
+        String::from_utf8_lossy(self.bytes)
+    }
+
+    fn captured_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    fn truncated(&self) -> bool {
+        self.truncated
     }
 }
 
@@ -172,7 +177,7 @@ impl TraceCapture {
     }
 }
 
-/// 📝 Emits structured trace logs using shared type-level `Debug` masking across transports.
+/// 📝 Emits structured trace logs with plain redacted strings and typed body fields across transports.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_trace_records(
     specs: &[TraceConfig],
@@ -190,9 +195,12 @@ pub(crate) fn emit_trace_records(
     req_body: Option<&BoundedBodyPrefix>,
     resp_body: Option<&BoundedBodyPrefix>,
 ) {
-    let logged_target = RedactedTarget::new(raw_target);
-    let logged_req_headers = LogHeaders::new(req_headers);
-    let logged_resp_headers = resp_headers.map(LogHeaders::new);
+    if specs.is_empty() {
+        return;
+    }
+    let logged_target = redact_target(raw_target);
+    let logged_req_headers = LogHeaders::new(req_headers).to_json_string();
+    let logged_resp_headers = resp_headers.map(|headers| LogHeaders::new(headers).to_json_string());
 
     for spec in specs {
         let tag = spec.tag.as_deref().unwrap_or("-");
@@ -202,6 +210,8 @@ pub(crate) fn emit_trace_records(
         let resp_prefix = (spec.body_bytes > 0)
             .then(|| resp_body.map(|body| body.view(spec.body_bytes)))
             .flatten();
+        let req_prefix_text = req_prefix.as_ref().map(BoundedBodyView::prefix_text);
+        let resp_prefix_text = resp_prefix.as_ref().map(BoundedBodyView::prefix_text);
 
         macro_rules! emit_at {
             ($macro_name:ident) => {
@@ -214,14 +224,20 @@ pub(crate) fn emit_trace_records(
                         client_ip = %client_ip,
                         method = method,
                         host = host,
-                        uri = ?logged_target,
-                        request_headers = ?logged_req_headers,
+                        uri = logged_target.as_ref(),
+                        request_headers = logged_req_headers.as_str(),
                         status = status,
                         response_bytes = response_bytes,
                         duration_ms = duration_ms,
-                        response_headers = ?logged_resp_headers,
-                        request_body = ?req_prefix,
-                        response_body = ?resp_prefix,
+                        response_headers = logged_resp_headers.as_deref(),
+                        request_body_prefix = req_prefix_text.as_deref(),
+                        request_body_captured_bytes = req_prefix.as_ref().map(BoundedBodyView::captured_bytes),
+                        request_body_total_bytes = req_prefix.as_ref().map(BoundedBodyView::total_bytes),
+                        request_body_truncated = req_prefix.as_ref().map(BoundedBodyView::truncated),
+                        response_body_prefix = resp_prefix_text.as_deref(),
+                        response_body_captured_bytes = resp_prefix.as_ref().map(BoundedBodyView::captured_bytes),
+                        response_body_total_bytes = resp_prefix.as_ref().map(BoundedBodyView::total_bytes),
+                        response_body_truncated = resp_prefix.as_ref().map(BoundedBodyView::truncated),
                         "🔬 Traced request/response"
                     );
                 } else {
@@ -233,12 +249,12 @@ pub(crate) fn emit_trace_records(
                         client_ip = %client_ip,
                         method = method,
                         host = host,
-                        uri = ?logged_target,
-                        request_headers = ?logged_req_headers,
+                        uri = logged_target.as_ref(),
+                        request_headers = logged_req_headers.as_str(),
                         status = status,
                         response_bytes = response_bytes,
                         duration_ms = duration_ms,
-                        response_headers = ?logged_resp_headers,
+                        response_headers = logged_resp_headers.as_deref(),
                         "🔬 Traced request/response"
                     );
                 }
@@ -308,11 +324,115 @@ mod tests {
         prefix.record_chunk(b"hello ");
         prefix.record_chunk(b"world from pingclair");
         let view = prefix.view(10);
-        let debug = format!("{view:?}");
-        assert!(debug.contains("hello worl"), "{debug}");
-        assert!(debug.contains("captured_bytes: 10"), "{debug}");
-        assert!(debug.contains("total_bytes: 26"), "{debug}");
-        assert!(debug.contains("truncated: true"), "{debug}");
-        assert!(!debug.contains("pingclair"), "{debug}");
+        assert_eq!(view.prefix_text().as_ref(), "hello worl");
+        assert_eq!(view.captured_bytes(), 10);
+        assert_eq!(view.total_bytes(), 26);
+        assert!(view.truncated());
+        assert!(!view.prefix_text().contains("pingclair"));
+    }
+
+    #[test]
+    fn emit_trace_records_writes_structured_typed_fields_with_redaction() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+
+        #[derive(Default)]
+        struct Collector(serde_json::Map<String, serde_json::Value>);
+
+        impl Visit for Collector {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0
+                    .insert(field.name().into(), serde_json::Value::from(value));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0
+                    .insert(field.name().into(), serde_json::Value::from(value));
+            }
+            fn record_bool(&mut self, field: &Field, value: bool) {
+                self.0
+                    .insert(field.name().into(), serde_json::Value::from(value));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(
+                    field.name().into(),
+                    serde_json::Value::from(format!("{value:?}")),
+                );
+            }
+        }
+
+        struct TestSub(Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>);
+
+        impl tracing::Subscriber for TestSub {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.target() == "http.handlers.trace"
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut collector = Collector::default();
+                event.record(&mut collector);
+                self.0.lock().unwrap().push(collector.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = TestSub(Arc::clone(&captured));
+        let mut req_headers = http::HeaderMap::new();
+        req_headers.insert("authorization", "Bearer super-secret".parse().unwrap());
+        req_headers.insert("cookie", "sid=secret".parse().unwrap());
+        req_headers.insert("cf-access-jwt-assertion", "eyJ.secret.jwt".parse().unwrap());
+        req_headers.insert("x-trace-ok", "visible".parse().unwrap());
+        let mut resp_headers = http::HeaderMap::new();
+        resp_headers.insert("set-cookie", "s=secret".parse().unwrap());
+
+        let mut resp_body = BoundedBodyPrefix::new(12);
+        resp_body.record_chunk(b"HEAD-12-BYTE-AND-TAIL");
+
+        tracing::subscriber::with_default(subscriber, || {
+            emit_trace_records(
+                &[TraceConfig {
+                    tag: Some("unit".into()),
+                    level: TraceLevel::Info,
+                    body_bytes: 12,
+                }],
+                "req-1",
+                "HTTP/1.1",
+                "127.0.0.1".parse().unwrap(),
+                "GET",
+                "example.test",
+                "/inspect/data?api_key=rawkey&ok=1",
+                &req_headers,
+                Some(&resp_headers),
+                200,
+                21,
+                1.5,
+                None,
+                Some(&resp_body),
+            );
+        });
+
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let fields = &events[0];
+        assert_eq!(fields["uri"], "/inspect/data?api_key=REDACTED&ok=1");
+        let parsed_req: serde_json::Value =
+            serde_json::from_str(fields["request_headers"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_req["authorization"], "REDACTED");
+        assert_eq!(parsed_req["cookie"], "REDACTED");
+        assert_eq!(parsed_req["cf-access-jwt-assertion"], "REDACTED");
+        assert_eq!(parsed_req["x-trace-ok"], "visible");
+        let parsed_resp: serde_json::Value =
+            serde_json::from_str(fields["response_headers"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_resp["set-cookie"], "REDACTED");
+        assert!(!fields.contains_key("request_body_prefix"));
+        assert_eq!(fields["response_body_prefix"], "HEAD-12-BYTE");
+        assert_eq!(fields["response_body_captured_bytes"], 12);
+        assert_eq!(fields["response_body_total_bytes"], 21);
+        assert_eq!(fields["response_body_truncated"], true);
     }
 }

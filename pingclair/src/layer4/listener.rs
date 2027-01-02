@@ -19,7 +19,12 @@ pub(crate) fn register(
         let socket = match inherited.take_tcp(address)? {
             Some(socket) => socket,
             None => {
-                let socket = TcpListener::bind(address)?;
+                let socket = TcpListener::bind(address).map_err(|error| {
+                    let hint = inherited
+                        .eaddrinuse_hint_tcp(address, &error)
+                        .unwrap_or_default();
+                    anyhow::anyhow!("failed to bind {address}: {error}{hint}")
+                })?;
                 socket.set_nonblocking(true)?;
                 socket
             }
@@ -41,7 +46,12 @@ pub(crate) fn register(
         let socket = match inherited.take_udp(socket_addr)? {
             Some(socket) => socket,
             None => {
-                let socket = std::net::UdpSocket::bind(socket_addr)?;
+                let socket = std::net::UdpSocket::bind(socket_addr).map_err(|error| {
+                    let hint = inherited
+                        .eaddrinuse_hint_udp(socket_addr, &error)
+                        .unwrap_or_default();
+                    anyhow::anyhow!("failed to bind udp/{address}: {error}{hint}")
+                })?;
                 socket.set_nonblocking(true)?;
                 socket
             }
