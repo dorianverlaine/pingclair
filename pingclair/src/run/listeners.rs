@@ -372,9 +372,14 @@ pub(super) fn register(
                     let socket = match inherited.take_udp(socket_addr)? {
                         Some(socket) => socket,
                         None => pingclair_proxy::quic::bind_udp(socket_addr).map_err(|error| {
-                            let hint = inherited
-                                .eaddrinuse_hint_udp(socket_addr, &error)
-                                .unwrap_or_default();
+                            let hint = match &error {
+                                pingclair_proxy::quic::QuicError::Io(io_error) => inherited
+                                    .eaddrinuse_hint_udp(socket_addr, io_error)
+                                    .unwrap_or_default(),
+                                pingclair_proxy::quic::QuicError::Tls(_)
+                                | pingclair_proxy::quic::QuicError::Quic(_)
+                                | pingclair_proxy::quic::QuicError::H3(_) => String::new(),
+                            };
                             anyhow::anyhow!("failed to bind HTTP/3 (UDP) on {addr}: {error}{hint}")
                         })?,
                     };
