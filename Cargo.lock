@@ -2771,6 +2771,7 @@ dependencies = [
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "tokio-quiche",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

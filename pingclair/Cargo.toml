@@ -99,6 +99,8 @@ flate2 = "1.0"
 h2.workspace = true
 rcgen.workspace = true
 http.workspace = true
+# 🛰️ Drives real HTTP/3 requests in `protocol_matrix.rs` without requiring an external curl build.
+tokio-quiche.workspace = true
 
 [lints]
 workspace = true

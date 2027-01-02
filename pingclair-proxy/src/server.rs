@@ -307,9 +307,9 @@ pub struct RequestContext {
     /// 🌊 Whether this request uses the separately configured long-connection policy.
     pub long_connection: bool,
     /// 📥 Streaming upload-rate pacer with constant memory use.
-    upload_pacer: Option<BandwidthPacer>,
+    upload_pacer: Option<crate::http_policy::BytePacer>,
     /// 📤 Streaming download-rate pacer with constant memory use.
-    download_pacer: Option<BandwidthPacer>,
+    download_pacer: Option<crate::http_policy::BytePacer>,
     /// ⏱️ Whether the last exhausted upstream failed specifically by connect timeout.
     upstream_connect_timed_out: bool,
     /// 🔢 Number of upstream attempts already started for this request.
@@ -442,29 +442,6 @@ impl RequestContext {
         self.request_id_value
             .to_str()
             .expect("request IDs are validated visible ASCII")
-    }
-}
-
-/// 🚦 Paces a byte stream against one cumulative, allocation-free rate budget.
-struct BandwidthPacer {
-    rate: u64,
-    bytes: u64,
-    started: std::time::Instant,
-}
-
-impl BandwidthPacer {
-    fn new(rate: u64) -> Self {
-        Self {
-            rate,
-            bytes: 0,
-            started: std::time::Instant::now(),
-        }
-    }
-
-    fn delay_for(&mut self, bytes: usize) -> Option<Duration> {
-        self.bytes = self.bytes.saturating_add(bytes as u64);
-        let target = Duration::from_secs_f64(self.bytes as f64 / self.rate as f64);
-        target.checked_sub(self.started.elapsed())
     }
 }
 
@@ -3443,8 +3420,12 @@ impl PingclairProxy {
             .request_timeout_ms
             .map(Duration::from_millis)
             .map(|duration| ctx.start_time + duration);
-        ctx.upload_pacer = limits.upload_bytes_per_sec.map(BandwidthPacer::new);
-        ctx.download_pacer = limits.download_bytes_per_sec.map(BandwidthPacer::new);
+        ctx.upload_pacer = limits
+            .upload_bytes_per_sec
+            .map(crate::http_policy::BytePacer::new);
+        ctx.download_pacer = limits
+            .download_bytes_per_sec
+            .map(crate::http_policy::BytePacer::new);
 
         // ⏱️ A route that declares `request_body { read_timeout … }` means it
         // for every request on that route, so it has to be in force here — the
