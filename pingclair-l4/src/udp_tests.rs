@@ -188,7 +188,7 @@ fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
         &log_path,
     );
     type Case = (&'static str, fn(&mut Layer4Server));
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         ("proxy_upload_rate", |c| c.proxy_upload_rate = Some(1024)),
         ("proxy_download_rate", |c| {
             c.proxy_download_rate = Some(1024)
@@ -209,6 +209,9 @@ fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
         }),
         ("lb_policy", |c| {
             c.routes[0].lb_policy = pingclair_core::config::Layer4LbPolicy::LeastConn;
+        }),
+        ("health_check", |c| {
+            c.routes[0].health_check = Some(pingclair_core::config::Layer4HealthCheck::default());
         }),
     ];
     for (name, mutate) in cases {
