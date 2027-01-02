@@ -228,6 +228,23 @@ pub struct AutoHttps {
 
     /// 🚦 Bounds concurrent ACME work across the whole process.
     issuance_slots: Arc<Semaphore>,
+
+    /// 🔔 Wakes the renewal daemon immediately after eager or lazy issuance
+    /// stores a certificate, so initial ARI polling never waits for the 12h tick.
+    renewal_notify: Arc<Notify>,
+}
+
+/// 🧭 Identifies who initiated certificate acquisition so renewal-daemon
+/// passes preserve failure backoff and avoid self-waking loops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IssuanceOrigin {
+    /// 🚀 Eager startup or lazy TLS-handshake path: falls back to an unexpired
+    /// certificate on transient errors and wakes the renewal daemon to fetch
+    /// ARI promptly for the newly stored certificate.
+    ClientOrEager,
+    /// 🔄 Background renewal daemon pass: surfaces renewal errors for backoff
+    /// and does not immediately re-wake itself on completion.
+    RenewalDaemon,
 }
 
 /// 🎟️ One claim on the right to issue for a domain, released however the
@@ -473,6 +490,7 @@ impl AutoHttps {
             store,
             processing: Arc::new(Mutex::new(HashMap::new())),
             issuance_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ISSUANCES)),
+            renewal_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -499,21 +517,36 @@ impl AutoHttps {
         domain: &str,
         solver: &ChallengeSolver,
     ) -> Result<Certificate, AutoHttpsError> {
-        self.get_certificate_inner(domain, solver, true).await
+        self.get_certificate_inner(domain, solver, IssuanceOrigin::ClientOrEager)
+            .await
+    }
+
+    /// 🔔 Wakes the renewal daemon so freshly issued certificates receive a
+    /// prompt best-effort ARI poll and wake-deadline recomputation.
+    fn notify_renewal_daemon(&self) {
+        if self.config.enabled {
+            self.renewal_notify.notify_one();
+        }
     }
 
     /// Internal certificate acquisition/renewal helper.
     ///
-    /// Handshake callers pass `allow_unexpired_fallback = true` so a transient
-    /// CA outage or remote lock error during renewal keeps serving the existing
-    /// unexpired certificate. The background renewal daemon passes `false` so
-    /// real renewal failures still drive exponential backoff.
+    /// Handshake and eager callers pass [`IssuanceOrigin::ClientOrEager`] so a
+    /// transient CA outage or remote lock error during renewal keeps serving
+    /// the existing unexpired certificate and a freshly stored certificate
+    /// wakes the renewal daemon for an immediate ARI poll. The background
+    /// renewal daemon passes [`IssuanceOrigin::RenewalDaemon`] so real renewal
+    /// failures still drive exponential backoff without self-waking loops.
     async fn get_certificate_inner(
         &self,
         domain: &str,
         solver: &ChallengeSolver,
-        allow_unexpired_fallback: bool,
+        origin: IssuanceOrigin,
     ) -> Result<Certificate, AutoHttpsError> {
+        let (allow_unexpired_fallback, notify_renewal) = match origin {
+            IssuanceOrigin::ClientOrEager => (true, true),
+            IssuanceOrigin::RenewalDaemon => (false, false),
+        };
         let now_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -645,7 +678,7 @@ impl AutoHttps {
                         tracing::info!(
                             "🎉 Reused valid certificate written to shared storage for {domain}"
                         );
-                        return Ok(existing);
+                        return Ok((existing, false));
                     }
                     replaces_cert_pem = Some(existing.cert_pem.clone());
                     if existing.expires_at > now_epoch {
@@ -669,7 +702,7 @@ impl AutoHttps {
                                 %error,
                                 "⚠️ Renewal failed; continuing to serve unexpired certificate"
                             );
-                            return Ok(fallback);
+                            return Ok((fallback, false));
                         }
                         return Err(AutoHttpsError::Acme(error));
                     }
@@ -680,13 +713,17 @@ impl AutoHttps {
                 }
                 self.store.store(&cert).await?;
                 tracing::info!("🎉 Certificate issuance complete for {}", domain);
-                Ok(cert)
+                Ok((cert, true))
             }
             .await;
             if let Err(err) = lock.unlock().await {
                 tracing::warn!(lock = %lock_name, error = %err, "⚠️ Failed to release shared cert lock");
             }
-            return result;
+            let (cert, stored_fresh) = result?;
+            if stored_fresh && notify_renewal {
+                self.notify_renewal_daemon();
+            }
+            return Ok(cert);
         }
 
         let mut cert = match self
@@ -718,6 +755,10 @@ impl AutoHttps {
 
         // 6. Persistence
         self.store.store(&cert).await?;
+
+        if notify_renewal {
+            self.notify_renewal_daemon();
+        }
 
         tracing::info!("🎉 Certificate issuance complete for {}", domain);
 
@@ -761,7 +802,14 @@ impl AutoHttps {
                 let sleep_for = self
                     .next_renewal_sleep(interval, &next_attempt, &ari_next_poll)
                     .await;
-                tokio::time::sleep(sleep_for).await;
+                // 🔔 Wake immediately when eager or lazy issuance stores a new
+                // certificate so initial ARI polling never waits for the 12h tick.
+                tokio::select! {
+                    () = tokio::time::sleep(sleep_for) => {}
+                    () = self.renewal_notify.notified() => {
+                        tracing::debug!("🔔 Renewal Daemon woken after certificate issuance");
+                    }
+                }
             }
         });
     }
@@ -839,18 +887,29 @@ impl AutoHttps {
                             crate::acme::clamp_retry_after(Duration::from_secs(secs))
                         })
                         .unwrap_or(crate::acme::DEFAULT_RETRY_AFTER);
-                    if let Err(error) = self
+                    match self
                         .store
                         .update_renewal_info(domain, &cert.cert_pem, Some(ari_json))
                         .await
                     {
-                        tracing::warn!(
-                            domain = %domain,
-                            %error,
-                            "⚠️ Failed to persist ARI renewal_info metadata"
-                        );
+                        Ok(true) => {
+                            ari_next_poll.insert(domain.clone(), Instant::now() + delay);
+                        }
+                        Ok(false) => {
+                            // ⏭️ The certificate was removed or replaced while
+                            // this ARI request was in flight; drop any cached
+                            // poll deadline so the replacement is polled next.
+                            ari_next_poll.remove(domain);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                domain = %domain,
+                                %error,
+                                "⚠️ Failed to persist ARI renewal_info metadata"
+                            );
+                            ari_next_poll.insert(domain.clone(), Instant::now() + delay);
+                        }
                     }
-                    ari_next_poll.insert(domain.clone(), Instant::now() + delay);
                 }
                 Ok(None) => {
                     // Directory does not advertise `renewalInfo`; re-check daily.
@@ -905,7 +964,11 @@ impl AutoHttps {
                 tracing::info!("🔄 Renewing {}...", domain);
 
                 match self
-                    .get_certificate_inner(domain, policy.solver_for(domain), false)
+                    .get_certificate_inner(
+                        domain,
+                        policy.solver_for(domain),
+                        IssuanceOrigin::RenewalDaemon,
+                    )
                     .await
                 {
                     Ok(_) => {
@@ -1914,6 +1977,327 @@ mod tests {
         assert!(
             next_attempt.contains_key("fallback.example"),
             "renewal cycle must record failure backoff instead of treating fallback as success"
+        );
+    }
+
+    // MARK: - Post-issuance ARI wakeup tests
+
+    /// 🔔 Eager issuance wakes the sleeping 12h renewal daemon so ARI
+    /// metadata is persisted promptly and the next sleep deadline shrinks.
+    #[tokio::test]
+    async fn ari_post_issuance_wakes_renewal_daemon_and_recomputes_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = make_fresh_self_signed("fresh.example");
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let selected_epoch = now_epoch + 180;
+        let ari_json = serde_json::json!({
+            "suggestedWindow": {
+                "start": crate::acme::ari::format_rfc3339_utc(now_epoch + 120),
+                "end": crate::acme::ari::format_rfc3339_utc(now_epoch + 600),
+            },
+            "explanationURL": "https://ca.example.test/ari/fresh",
+            "_uniqueIdentifier": "aki.fresh",
+            "_selectedTime": crate::acme::ari::format_rfc3339_utc(selected_epoch),
+            "_retryAfter": crate::acme::ari::format_rfc3339_utc(now_epoch + 6 * 3600),
+        });
+
+        let issuer = Arc::new(AriMockIssuer {
+            ari_calls: AtomicUsize::new(0),
+            ari_response: Mutex::new(Some(Ok(Some(ari_json.clone())))),
+            replaced_pems: Mutex::new(Vec::new()),
+            fresh_cert_pem: issued.cert_pem,
+            fresh_key_pem: issued.key_pem,
+            fresh_expires_at: issued.expires_at,
+        });
+        let config = AutoHttpsConfig {
+            enabled: true,
+            renewal_interval: Duration::from_secs(12 * 60 * 60),
+            acme_ca: Some("https://acme.example.test/directory".to_string()),
+            ..Default::default()
+        };
+        let store = Arc::new(CertStore::from_auto_https(&config, dir.path()));
+        store.init().await.unwrap();
+
+        let auto = Arc::new(AutoHttps::with_issuer(
+            config,
+            Arc::clone(&store),
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
+        ));
+        let policy = Arc::new(ChallengePolicy::uniform(solver()));
+
+        // Start the daemon against an empty store so it parks on its 12h sleep.
+        Arc::clone(&auto).start_renewal_task(Arc::clone(&policy));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(issuer.ari_calls.load(Ordering::SeqCst), 0);
+
+        Arc::clone(&auto)
+            .start_eager_issuance(vec!["fresh.example".to_string()], Arc::clone(&policy));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stored = store.get("fresh.example").await;
+            if let Some(meta) = stored
+                .and_then(|cert| cert.issuer_data)
+                .and_then(|data| data.renewal_info)
+            {
+                assert_eq!(meta, ari_json);
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("renewal_info was not populated promptly after eager issuance");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(issuer.ari_calls.load(Ordering::SeqCst), 1);
+
+        // Next wake deadline must follow `_selectedTime` (~180s) / `_retryAfter`
+        // (6h) rather than remaining at the 12h default interval.
+        let sleep_for = auto
+            .next_renewal_sleep(
+                Duration::from_secs(12 * 60 * 60),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .await;
+        assert!(
+            sleep_for <= Duration::from_secs(180) && sleep_for >= Duration::from_secs(60),
+            "expected sleep deadline near _selectedTime, got {sleep_for:?}"
+        );
+    }
+
+    /// ⚠️ Transient ARI errors during post-issuance polling must leave the
+    /// newly issued certificate intact and apply backoff so later issuances
+    /// do not re-poll the failing domain immediately.
+    #[tokio::test]
+    async fn ari_post_issuance_transient_error_keeps_cert_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let issued = make_fresh_self_signed("transient.example");
+        struct CountingErrorIssuer {
+            ari_calls_by_domain: Mutex<HashMap<String, usize>>,
+            fresh_cert_pem: String,
+            fresh_key_pem: String,
+            fresh_expires_at: i64,
+        }
+        #[async_trait::async_trait]
+        impl CertificateIssuer for CountingErrorIssuer {
+            async fn obtain_certificate(
+                &self,
+                domains: &[String],
+                _solver: &ChallengeSolver,
+            ) -> Result<Certificate, AcmeError> {
+                Ok(Certificate {
+                    cert_pem: self.fresh_cert_pem.clone(),
+                    key_pem: self.fresh_key_pem.clone(),
+                    domains: domains.to_vec(),
+                    expires_at: self.fresh_expires_at,
+                    issuer_data: Some(crate::acme::AcmeIssuerData {
+                        url: "https://acme.example.test/cert/transient".to_string(),
+                        ca: Some("https://acme.example.test/directory".to_string()),
+                        account: Some("https://acme.example.test/acct/1".to_string()),
+                        renewal_info: None,
+                    }),
+                })
+            }
+
+            async fn fetch_renewal_info(
+                &self,
+                domains: &[String],
+                _cert_pem: &str,
+            ) -> Result<Option<serde_json::Value>, AcmeError> {
+                let domain = domains.first().cloned().unwrap_or_default();
+                let mut counts = self.ari_calls_by_domain.lock();
+                *counts.entry(domain).or_insert(0) += 1;
+                Err(AcmeError::CertGeneration("ARI 503".to_string()))
+            }
+        }
+
+        let issuer = Arc::new(CountingErrorIssuer {
+            ari_calls_by_domain: Mutex::new(HashMap::new()),
+            fresh_cert_pem: issued.cert_pem.clone(),
+            fresh_key_pem: issued.key_pem,
+            fresh_expires_at: issued.expires_at,
+        });
+        let config = AutoHttpsConfig {
+            enabled: true,
+            renewal_interval: Duration::from_secs(12 * 60 * 60),
+            acme_ca: Some("https://acme.example.test/directory".to_string()),
+            ..Default::default()
+        };
+        let store = Arc::new(CertStore::from_auto_https(&config, dir.path()));
+        store.init().await.unwrap();
+
+        let auto = Arc::new(AutoHttps::with_issuer(
+            config,
+            Arc::clone(&store),
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
+        ));
+        let policy = Arc::new(ChallengePolicy::uniform(solver()));
+        Arc::clone(&auto).start_renewal_task(Arc::clone(&policy));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Lazy issuance succeeds immediately even though ARI returns 503.
+        let cert = auto
+            .get_certificate("transient.example", &solver())
+            .await
+            .expect("transient ARI error must not fail issuance");
+        assert_eq!(cert.cert_pem, issued.cert_pem);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if issuer
+                .ari_calls_by_domain
+                .lock()
+                .get("transient.example")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("renewal daemon was not woken after lazy issuance");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The issued certificate remains stored with no renewal_info.
+        let stored = store
+            .get("transient.example")
+            .await
+            .expect("certificate must remain in store after ARI failure");
+        assert_eq!(stored.cert_pem, issued.cert_pem);
+        assert!(
+            stored
+                .issuer_data
+                .as_ref()
+                .and_then(|d| d.renewal_info.as_ref())
+                .is_none()
+        );
+
+        // Issuing a second domain wakes the daemon again without immediately
+        // re-polling the domain that just entered ARI backoff.
+        auto.get_certificate("second.example", &solver())
+            .await
+            .expect("second issuance succeeds");
+        let second_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if issuer
+                .ari_calls_by_domain
+                .lock()
+                .get("second.example")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= second_deadline {
+                panic!("renewal daemon was not woken after second issuance");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            issuer
+                .ari_calls_by_domain
+                .lock()
+                .get("transient.example")
+                .copied(),
+            Some(1),
+            "failing domain must stay in backoff when another domain wakes the daemon"
+        );
+    }
+
+    /// 🛡️ When a replacement certificate is stored while an ARI poll is in
+    /// flight, `update_renewal_info` returns `Ok(false)` and the renewal cycle
+    /// drops the stale poll deadline so the newer certificate is polled cleanly.
+    #[tokio::test]
+    async fn ari_stale_poll_returning_false_clears_next_poll_deadline() {
+        struct RacingIssuer {
+            store: Arc<CertStore>,
+            replacement: Certificate,
+        }
+        #[async_trait::async_trait]
+        impl CertificateIssuer for RacingIssuer {
+            async fn obtain_certificate(
+                &self,
+                _domains: &[String],
+                _solver: &ChallengeSolver,
+            ) -> Result<Certificate, AcmeError> {
+                unreachable!("unexpected issuance")
+            }
+
+            async fn fetch_renewal_info(
+                &self,
+                _domains: &[String],
+                _cert_pem: &str,
+            ) -> Result<Option<serde_json::Value>, AcmeError> {
+                // Swap in a newer certificate before returning ARI for the old one.
+                self.store.store(&self.replacement).await.unwrap();
+                let now_epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                Ok(Some(serde_json::json!({
+                    "suggestedWindow": {
+                        "start": crate::acme::ari::format_rfc3339_utc(now_epoch + 30 * 86_400),
+                        "end": crate::acme::ari::format_rfc3339_utc(now_epoch + 31 * 86_400),
+                    },
+                    "_uniqueIdentifier": "aki.old",
+                    "_selectedTime": crate::acme::ari::format_rfc3339_utc(now_epoch + 30 * 86_400),
+                    "_retryAfter": crate::acme::ari::format_rfc3339_utc(now_epoch + 6 * 3600),
+                })))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_cert = make_fresh_self_signed("race.example");
+        let new_cert = make_fresh_self_signed("race.example");
+        let config = AutoHttpsConfig {
+            enabled: true,
+            acme_ca: Some("https://acme.example.test/directory".to_string()),
+            ..Default::default()
+        };
+        let store = Arc::new(CertStore::from_auto_https(&config, dir.path()));
+        store.init().await.unwrap();
+        store.store(&old_cert).await.unwrap();
+
+        let issuer = Arc::new(RacingIssuer {
+            store: Arc::clone(&store),
+            replacement: new_cert.clone(),
+        });
+        let auto = AutoHttps::with_issuer(
+            config,
+            Arc::clone(&store),
+            Arc::clone(&issuer) as Arc<dyn CertificateIssuer>,
+        );
+        let policy = ChallengePolicy::uniform(solver());
+        let mut next_attempt = HashMap::new();
+        let mut ari_next_poll = HashMap::new();
+        let mut ari_failures = HashMap::new();
+
+        auto.run_renewal_cycle(
+            &policy,
+            &mut next_attempt,
+            &mut ari_next_poll,
+            &mut ari_failures,
+        )
+        .await;
+
+        let kept = store.get("race.example").await.unwrap();
+        assert_eq!(kept.cert_pem, new_cert.cert_pem);
+        assert!(
+            kept.issuer_data
+                .as_ref()
+                .and_then(|d| d.renewal_info.as_ref())
+                .is_none(),
+            "stale ARI response must not overwrite the newer certificate metadata"
+        );
+        assert!(
+            !ari_next_poll.contains_key("race.example"),
+            "stale ARI response must clear cached poll deadline for the replacement cert"
         );
     }
 }

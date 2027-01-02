@@ -119,6 +119,35 @@ struct OrderRecord {
     chains: Vec<String>,
 }
 
+/// 🗓️ Formats Unix epoch seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// for mock ARI responses.
+fn format_rfc3339_utc(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// 🔄 Optional RFC 9773 ARI mock state shared across requests on one test CA.
+#[derive(Clone, Default)]
+pub(super) struct MockAriState {
+    pub(super) enabled: Arc<AtomicBool>,
+    pub(super) hits: Arc<Mutex<Vec<String>>>,
+    pub(super) response_override: Arc<Mutex<Option<(String, String)>>>,
+}
+
 /// 🧪 In-process HTTPS RFC 8555 ACME server with HTTP-01 verification, CSR
 /// signing, per-directory account counting, and an alternate certificate chain.
 pub(super) struct TestAcmeServer {
@@ -131,6 +160,7 @@ pub(super) struct TestAcmeServer {
     pub(super) alt_chain_downloads: Arc<AtomicUsize>,
     pub(super) verified_challenges: Arc<AtomicUsize>,
     pub(super) issue_near_expiry: Arc<AtomicBool>,
+    pub(super) ari: MockAriState,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -203,6 +233,7 @@ impl TestAcmeServer {
         let alt_chain_downloads = Arc::new(AtomicUsize::new(0));
         let verified_challenges = Arc::new(AtomicUsize::new(0));
         let issue_near_expiry = Arc::new(AtomicBool::new(false));
+        let ari = MockAriState::default();
         let orders: Arc<Mutex<HashMap<String, OrderRecord>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicUsize::new(1));
 
@@ -213,6 +244,7 @@ impl TestAcmeServer {
         let task_alt_downloads = Arc::clone(&alt_chain_downloads);
         let task_verified = Arc::clone(&verified_challenges);
         let task_near_expiry = Arc::clone(&issue_near_expiry);
+        let task_ari = ari.clone();
 
         let task = tokio::spawn(async move {
             let _staging = staging;
@@ -233,6 +265,7 @@ impl TestAcmeServer {
                 let alt_chain_downloads = Arc::clone(&task_alt_downloads);
                 let verified_challenges = Arc::clone(&task_verified);
                 let issue_near_expiry = Arc::clone(&task_near_expiry);
+                let ari = task_ari.clone();
 
                 tokio::spawn(async move {
                     let Ok(ssl) = Ssl::new(&context) else {
@@ -269,6 +302,7 @@ impl TestAcmeServer {
                             &alt_chain_downloads,
                             &verified_challenges,
                             &issue_near_expiry,
+                            &ari,
                         )
                         .await;
                         if tls.write_all(response.as_bytes()).await.is_err() {
@@ -292,6 +326,7 @@ impl TestAcmeServer {
             alt_chain_downloads,
             verified_challenges,
             issue_near_expiry,
+            ari,
             task,
         }
     }
@@ -371,6 +406,9 @@ fn sign_csr_with_template(csr_der: &[u8], template: &ChainTemplate, near_expiry:
     let csr_der_ref = rustls::pki_types::CertificateSigningRequestDer::from(csr_der);
     let mut csr_params =
         CertificateSigningRequestParams::from_der(&csr_der_ref).expect("parse ACME CSR");
+    // 🆔 Real ACME CAs attach Authority Key Identifier so RFC 9773 ARI can
+    // compute `base64url(AKI).base64url(serial)`.
+    csr_params.params.use_authority_key_identifier_extension = true;
     let now = SystemTime::now();
     if near_expiry {
         csr_params.params.not_before = (now - Duration::from_secs(70 * 24 * 60 * 60)).into();
@@ -406,15 +444,42 @@ async fn handle_acme_request(
     alt_chain_downloads: &Arc<AtomicUsize>,
     verified_challenges: &Arc<AtomicUsize>,
     issue_near_expiry: &Arc<AtomicBool>,
+    ari: &MockAriState,
 ) -> String {
     if method == "GET" && path == "/directory" {
-        let dir = serde_json::json!({
+        let mut dir = serde_json::json!({
             "newNonce": format!("{base_url}/new-nonce"),
             "newAccount": format!("{base_url}/new-account"),
             "newOrder": format!("{base_url}/new-order"),
+        });
+        if ari.enabled.load(Ordering::SeqCst) {
+            dir["renewalInfo"] = serde_json::Value::String(format!("{base_url}/renewal-info"));
+        }
+        return format_response("200 OK", "application/json", &[], &dir.to_string());
+    }
+    if method == "GET" && path.starts_with("/renewal-info/") {
+        ari.hits.lock().unwrap().push(path.to_string());
+        if let Some((status, resp_body)) = ari.response_override.lock().unwrap().clone() {
+            return format_response(&status, "application/json", &[], &resp_body);
+        }
+        let now_epoch = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs() as i64;
+        let body = serde_json::json!({
+            "suggestedWindow": {
+                "start": format_rfc3339_utc(now_epoch + 30 * 86_400),
+                "end": format_rfc3339_utc(now_epoch + 32 * 86_400),
+            },
+            "explanationURL": "https://ca.sandbox.test/incidents/ari-live",
         })
         .to_string();
-        return format_response("200 OK", "application/json", &[], &dir);
+        return format_response(
+            "200 OK",
+            "application/json",
+            &[("Retry-After", "21600".to_string())],
+            &body,
+        );
     }
     if path == "/new-nonce" {
         return format_response("200 OK", "text/plain", &[], "");
