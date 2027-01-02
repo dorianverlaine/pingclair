@@ -20,6 +20,9 @@ pub use relay::{RelayOptions, relay};
 #[path = "../src/dns/mod.rs"]
 mod dns;
 pub use dns::{DnsPreparation, DnsRuntime};
+#[path = "../src/health.rs"]
+mod health;
+pub use health::{HealthPreparation, HealthRuntime};
 #[path = "../src/dial.rs"]
 mod dial;
 #[path = "../src/metrics.rs"]

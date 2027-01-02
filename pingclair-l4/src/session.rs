@@ -4,6 +4,7 @@
 //! 🔌 Load-time routing state and the bounded preread-to-relay connection path.
 
 use crate::dns::{DnsPreparation, Source};
+use crate::health::HealthPreparation;
 use crate::metrics::Metrics;
 use crate::observation::{Counted, Observation, Outcome, Phase};
 use crate::upstream::{MemberGuard, Upstream, UpstreamPool};
@@ -52,6 +53,7 @@ struct Route {
     upstream: Destination,
     proxy_protocol: Option<ProxyProtocolVersion>,
     transparent: bool,
+    terminate_on_unhealthy: bool,
 }
 
 enum Destination {
@@ -130,7 +132,7 @@ impl PreparedListener {
         blocked: &[String],
         previous: Option<&Self>,
     ) -> io::Result<Self> {
-        Self::prepare_inner(config, blocked, previous, None, Vec::new())
+        Self::prepare_inner(config, blocked, previous, None, None, Vec::new())
     }
 
     /// 🌐 Compiles dynamic sources into a draft owned by the executable's DNS coordinator.
@@ -140,7 +142,7 @@ impl PreparedListener {
         previous: Option<&Self>,
         dns: &mut DnsPreparation,
     ) -> io::Result<Self> {
-        Self::prepare_inner(config, blocked, previous, Some(dns), Vec::new())
+        Self::prepare_inner(config, blocked, previous, Some(dns), None, Vec::new())
     }
 
     /// ☁️ Compiles dynamic DNS sources and attaches live trusted-proxy CIDR snapshots.
@@ -156,6 +158,26 @@ impl PreparedListener {
             blocked,
             previous,
             Some(dns),
+            None,
+            dynamic_trusted_proxies,
+        )
+    }
+
+    /// 🩺 Compiles dynamic DNS sources, active pool health checks, and trusted-proxy snapshots.
+    pub fn prepare_with_dns_health_and_trusted_proxies(
+        config: &Layer4Server,
+        blocked: &[String],
+        previous: Option<&Self>,
+        dns: &mut DnsPreparation,
+        health: &mut HealthPreparation,
+        dynamic_trusted_proxies: Vec<TrustedProxySnapshot>,
+    ) -> io::Result<Self> {
+        Self::prepare_inner(
+            config,
+            blocked,
+            previous,
+            Some(dns),
+            Some(health),
             dynamic_trusted_proxies,
         )
     }
@@ -165,6 +187,7 @@ impl PreparedListener {
         blocked: &[String],
         previous: Option<&Self>,
         mut dns: Option<&mut DnsPreparation>,
+        mut health: Option<&mut HealthPreparation>,
         dynamic_trusted_proxies: Vec<TrustedProxySnapshot>,
     ) -> io::Result<Self> {
         if config.max_connections == 0 || config.max_connections > 4096 {
@@ -256,7 +279,25 @@ impl PreparedListener {
                     Destination::Static(Upstream::prepare(&route.upstream)?)
                 }
                 (None, true, false) => {
-                    Destination::Pool(UpstreamPool::prepare(&route.upstreams, route.lb_policy)?)
+                    let pool = UpstreamPool::prepare(&route.upstreams, route.lb_policy)?;
+                    if let Some(health_check) = &route.health_check {
+                        let health = health.as_deref_mut().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "L4 health_check requires the health coordinator",
+                            )
+                        })?;
+                        for (member_index, member) in pool.members().iter().enumerate() {
+                            health.register(
+                                Arc::clone(member),
+                                health_check.clone(),
+                                &listener,
+                                index,
+                                member_index,
+                            );
+                        }
+                    }
+                    Destination::Pool(pool)
                 }
                 (Some(Layer4Dynamic::A(config)), true, true) => {
                     if !route.lb_policy.is_default() {
@@ -282,6 +323,12 @@ impl PreparedListener {
                     ));
                 }
             };
+            if route.health_check.is_some() && !matches!(upstream, Destination::Pool(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "L4 health_check requires a static TCP upstream pool",
+                ));
+            }
             if route.transparent {
                 match &upstream {
                     Destination::Static(pool) => {
@@ -325,6 +372,10 @@ impl PreparedListener {
                 upstream,
                 proxy_protocol: route.proxy_protocol,
                 transparent: route.transparent,
+                terminate_on_unhealthy: route
+                    .health_check
+                    .as_ref()
+                    .is_some_and(|hc| hc.terminate_on_unhealthy),
             });
         }
         // 🛡️ Probe required kernel capabilities before publishing a listener or reload.
@@ -549,7 +600,8 @@ impl PreparedListener {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "L4 timeout overflow"))?;
         let attempts = observation.metrics.map(|metrics| metrics.attempts(index));
         let transparent_source = route.transparent.then_some(effective_peer.ip());
-        let (mut upstream, _member_guard) = route
+        let terminate_on_unhealthy = route.terminate_on_unhealthy;
+        let (mut upstream, member_guard) = route
             .upstream
             .connect(peer_ip, self.connect_timeout, attempts, transparent_source)
             .await?;
@@ -587,7 +639,20 @@ impl PreparedListener {
             stats: &mut observation.upstream,
             written: observation.metrics.map(|m| &m.to_upstream),
         };
-        relay(&mut stream, &mut upstream, prefix, relay_options).await
+        if terminate_on_unhealthy && let Some(guard) = &member_guard {
+            tokio::select! {
+                biased;
+                () = guard.terminated() => {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "L4 upstream became unhealthy",
+                    ))
+                }
+                result = relay(&mut stream, &mut upstream, prefix, relay_options) => result,
+            }
+        } else {
+            relay(&mut stream, &mut upstream, prefix, relay_options).await
+        }
     }
 }
 

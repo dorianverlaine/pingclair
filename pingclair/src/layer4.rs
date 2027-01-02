@@ -8,7 +8,9 @@ use pingclair_core::config::{
     Layer4Network, PingclairConfig, h3_udp_addresses, normalize_listen_addr,
     socket_addresses_overlap,
 };
-use pingclair_l4::{DnsPreparation, DnsRuntime, PreparedListener, PreparedUdp};
+use pingclair_l4::{
+    DnsPreparation, DnsRuntime, HealthPreparation, HealthRuntime, PreparedListener, PreparedUdp,
+};
 use pingclair_proxy::server::ConfigApplyError;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,6 +33,7 @@ pub(crate) struct PreparedGeneration {
     listeners: Generation,
     udp: UdpGeneration,
     dns: DnsPreparation,
+    health: HealthPreparation,
 }
 
 /// 📦 New connections load one generation; established tunnels retain their own state.
@@ -39,6 +42,7 @@ pub(crate) struct Runtime(
     Arc<Semaphore>,
     DnsRuntime,
     ArcSwap<UdpGeneration>,
+    HealthRuntime,
 );
 
 impl Default for Runtime {
@@ -48,6 +52,7 @@ impl Default for Runtime {
             Arc::new(Semaphore::new(4096)),
             DnsRuntime::default(),
             ArcSwap::default(),
+            HealthRuntime::default(),
         )
     }
 }
@@ -57,10 +62,15 @@ impl Runtime {
         self.0.store(Arc::new(next.listeners));
         self.3.store(Arc::new(next.udp));
         self.2.publish(next.dns);
+        self.4.publish(next.health);
     }
 
     pub(crate) async fn run_dns(&self) {
         self.2.run(pingclair_proxy::drain::stopping()).await;
+    }
+
+    pub(crate) async fn run_health(&self) {
+        self.4.run(pingclair_proxy::drain::stopping()).await;
     }
 }
 
@@ -118,6 +128,7 @@ pub(crate) fn prepare(
         occupied
     };
     let mut dns = current.2.prepare(own);
+    let mut health = current.4.prepare();
     let previous = current.0.load();
     let mut next = HashMap::new();
     let mut next_udp = HashMap::new();
@@ -145,11 +156,12 @@ pub(crate) fn prepare(
             .as_ref()
             .map(|pp| trusted_proxy_manager.snapshots_for(&pp.trusted_proxy_sources))
             .unwrap_or_default();
-        let prepared = PreparedListener::prepare_with_dns_and_trusted_proxies(
+        let prepared = PreparedListener::prepare_with_dns_health_and_trusted_proxies(
             listener,
             &config.global.blocked_ips,
             previous.get(&address).map(Arc::as_ref),
             &mut dns,
+            &mut health,
             dynamic_trusted_proxies,
         )
         .map_err(|error| {
@@ -173,6 +185,7 @@ pub(crate) fn prepare(
         listeners: next,
         udp: next_udp,
         dns,
+        health,
     })
 }
 
@@ -227,6 +240,7 @@ mod tests {
             upstream: upstream.into(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             proxy_protocol: None,
             transparent: false,
         });
@@ -276,6 +290,7 @@ mod tests {
                 upstream: upstream.into(),
                 upstreams: vec![],
                 lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+                health_check: None,
                 proxy_protocol: None,
                 transparent: false,
             });
@@ -301,6 +316,7 @@ mod tests {
                 upstream: "127.0.0.1:8053".into(),
                 upstreams: vec![],
                 lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+                health_check: None,
                 proxy_protocol: None,
                 transparent: false,
             });
@@ -316,6 +332,7 @@ mod tests {
                     upstream: "127.0.0.1:9053".into(),
                     upstreams: vec![],
                     lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+                    health_check: None,
                     proxy_protocol: None,
                     transparent: false,
                 });

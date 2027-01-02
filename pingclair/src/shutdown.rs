@@ -202,6 +202,7 @@ pub(crate) async fn drain_then_exit(
     mut phases: broadcast::Receiver<ExecutionPhase>,
     grace: Duration,
     l4_dns: tokio::task::JoinHandle<()>,
+    l4_health: tokio::task::JoinHandle<()>,
 ) -> ! {
     loop {
         match phases.recv().await {
@@ -228,9 +229,13 @@ pub(crate) async fn drain_then_exit(
     // because a QUIC client is not told when a process exits and would wait
     // out its idle timeout instead.
     let stopped = pingclair_proxy::drain::stop(grace).await;
-    // 🧹 The coordinator cancels DNS and joins its transport scopes before process exit.
-    if let Err(error) = l4_dns.await {
+    // 🧹 Coordinators cancel DNS and active health checks and join their tasks before process exit.
+    let (dns_res, health_res) = tokio::join!(l4_dns, l4_health);
+    if let Err(error) = dns_res {
         tracing::error!(%error, "🚫 L4 DNS coordinator ended unexpectedly");
+    }
+    if let Err(error) = health_res {
+        tracing::error!(%error, "🚫 L4 health-check coordinator ended unexpectedly");
     }
     // 🧼 The count reaches zero when the proxy has *handed* the response to
     // its transport, which is not the same as the bytes being on the wire:

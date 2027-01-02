@@ -37,10 +37,15 @@ pub use filesystem::{
 pub use ip_ranges::{InvalidIpRange, IpRanges, PRIVATE_RANGES};
 pub use jwt::{CompiledJwtSpec, build_jwt_verifier_spec};
 pub use layer4::{
-    Layer4LbPolicy, Layer4Matcher, Layer4Network, Layer4ProxyProtocol, Layer4Route, Layer4Server,
-    Layer4TlsMatcher, Layer4UpstreamTarget, MAX_LAYER4_UPSTREAM_CONNECTIONS,
-    MAX_LAYER4_UPSTREAM_WEIGHT, ProxyProtocolVersion, UDP_DEFAULT_PROXY_TIMEOUT_MS,
-    h3_udp_addresses, socket_addresses_overlap, udp_address_owns, udp_relay_cycle,
+    DEFAULT_LAYER4_HEALTH_FALL, DEFAULT_LAYER4_HEALTH_INTERVAL_MS, DEFAULT_LAYER4_HEALTH_RISE,
+    DEFAULT_LAYER4_HEALTH_TIMEOUT_MS, DEFAULT_LAYER4_HTTP_HEALTH_STATUS, Layer4HealthCheck,
+    Layer4HttpHealthProbe, Layer4LbPolicy, Layer4Matcher, Layer4Network, Layer4ProxyProtocol,
+    Layer4Route, Layer4Server, Layer4TlsMatcher, Layer4UpstreamTarget,
+    MAX_LAYER4_HEALTH_EXPECT_BODY_LEN, MAX_LAYER4_HEALTH_HOST_LEN, MAX_LAYER4_HEALTH_INTERVAL_MS,
+    MAX_LAYER4_HEALTH_PATH_LEN, MAX_LAYER4_HEALTH_THRESHOLD, MAX_LAYER4_UPSTREAM_CONNECTIONS,
+    MAX_LAYER4_UPSTREAM_WEIGHT, MIN_LAYER4_HEALTH_INTERVAL_MS, MIN_LAYER4_HEALTH_TIMEOUT_MS,
+    ProxyProtocolVersion, UDP_DEFAULT_PROXY_TIMEOUT_MS, h3_udp_addresses, socket_addresses_overlap,
+    udp_address_owns, udp_relay_cycle,
 };
 pub use layer4_dynamic::{Layer4Dns, Layer4Dynamic, Layer4IpVersions};
 pub use listener_tls::{

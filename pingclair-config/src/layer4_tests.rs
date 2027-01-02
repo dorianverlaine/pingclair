@@ -62,6 +62,7 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                 upstream: "backend.example:443".into(),
                 upstreams: vec![],
                 lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+                health_check: None,
                 proxy_protocol: None,
                 transparent: false,
             },
@@ -71,6 +72,7 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                 upstream: "127.0.0.1:8443".into(),
                 upstreams: vec![],
                 lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+                health_check: None,
                 proxy_protocol: None,
                 transparent: false,
             },
@@ -1527,4 +1529,217 @@ fn layer4_upstream_pools_fail_closed_in_dsl_and_json() {
             .to_string();
         assert!(err.contains("TCP-only"), "{err}");
     }
+}
+
+#[test]
+fn layer4_health_check_adapts_round_trips_and_fails_closed() {
+    let source = r#"{
+        layer4 {
+            :9443 {
+                route {
+                    proxy {
+                        lb_policy round_robin
+                        upstream 127.0.0.1:8001
+                        upstream 127.0.0.1:8002
+                        health_check {
+                            interval 2s
+                            timeout 500ms
+                            rise 2
+                            fall 3
+                            http_path /healthz
+                            http_host backend.internal
+                            http_status 204
+                            http_body ok
+                            terminate_on_unhealthy
+                        }
+                    }
+                }
+            }
+            :9444 {
+                route {
+                    proxy {
+                        upstream 127.0.0.1:8003
+                        health_check {
+                            interval 1s
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(source).expect("health_check config compiles");
+    let hc = config.layer4[0].routes[0]
+        .health_check
+        .as_ref()
+        .expect("health_check populated");
+    assert_eq!(hc.interval_ms, 2_000);
+    assert_eq!(hc.timeout_ms, 500);
+    assert_eq!(hc.rise, 2);
+    assert_eq!(hc.fall, 3);
+    assert!(hc.terminate_on_unhealthy);
+    let http = hc.http.as_ref().expect("http probe populated");
+    assert_eq!(http.path, "/healthz");
+    assert_eq!(http.host.as_deref(), Some("backend.internal"));
+    assert_eq!(http.expected_status, Some(204));
+    assert_eq!(http.expect_body.as_deref(), Some("ok"));
+
+    // Single `upstream <addr>` with `health_check` promotes into `upstreams` of length 1.
+    assert!(config.layer4[1].routes[0].upstream.is_empty());
+    assert_eq!(config.layer4[1].routes[0].upstreams.len(), 1);
+    assert_eq!(
+        config.layer4[1].routes[0]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .interval_ms,
+        1_000
+    );
+    assert_eq!(
+        config.layer4[1].routes[0]
+            .health_check
+            .as_ref()
+            .unwrap()
+            .timeout_ms,
+        1_000
+    );
+
+    // JSON round-trip preserves exact fields.
+    let json = serde_json::to_value(&config).unwrap();
+    let round_trip: PingclairConfig = serde_json::from_value(json).unwrap();
+    crate::compiler::validate_config(&round_trip).unwrap();
+    assert_eq!(round_trip.layer4, config.layer4);
+
+    // 🚫 Caddyfile rejects bad syntax, duplicates, UDP, dynamic, positional, and orphan http_*.
+    for bad in [
+        "{ layer4 { :9443 { route { proxy 127.0.0.1:8001 { health_check { interval 1s } } } } } }",
+        "{ layer4 { :9443 { route { proxy { dynamic a { name backend.test\n port 443 }\n health_check { interval 1s } } } } } }",
+        "{ layer4 { udp/:5353 { route { proxy { upstream udp/127.0.0.1:53\n health_check { interval 1s } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check { http_status 200 } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check { interval 1s\n interval 2s } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check { terminate_on_unhealthy yes } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check { unknown 1 } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check extra { interval 1s } } } } } }",
+        "{ layer4 { :9443 { route { proxy { upstream 127.0.0.1:8001\n health_check { interval 1s }\n health_check { interval 2s } } } } } }",
+    ] {
+        assert!(crate::compile(bad).is_err(), "accepted invalid DSL: {bad}");
+    }
+
+    // 🚫 Shared JSON validation rejects invalid intervals, timeouts, thresholds, CRLF, and UDP.
+    let oversized_body = "x".repeat(4_097);
+    let oversized_path = format!("/{}", "a".repeat(2_048));
+    for (route, expected) in [
+        (
+            serde_json::json!({ "upstream": "127.0.0.1:8001", "health_check": { "interval_ms": 1000 } }),
+            "upstream pool",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 499 } }),
+            "interval_ms",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 3_600_001 } }),
+            "interval_ms",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 1000, "timeout_ms": 99 } }),
+            "timeout_ms",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "interval_ms": 1000, "timeout_ms": 1001 } }),
+            "timeout_ms",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "rise": 0 } }),
+            "rise",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "rise": 101 } }),
+            "rise",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "fall": 0 } }),
+            "fall",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "fall": 101 } }),
+            "fall",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "health" } } }),
+            "start with '/'",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/a\r\nHost: evil" } } }),
+            "control characters",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/a b" } } }),
+            "whitespace",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": oversized_path } } }),
+            "must not exceed",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/ok", "host": "a\nb" } } }),
+            "control characters",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/ok", "expected_status": 600 } } }),
+            "100 and 599",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/ok", "expect_body": "" } } }),
+            "expect_body",
+        ),
+        (
+            serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:8001" }], "health_check": { "http": { "path": "/ok", "expect_body": oversized_body } } }),
+            "expect_body",
+        ),
+    ] {
+        let cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "layer4": [{ "listen": ":9443", "routes": [route] }]
+        }))
+        .unwrap();
+        let err = crate::compiler::validate_config(&cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{route}: {err}");
+    }
+
+    // 🚫 Unknown fields inside `health_check` and `http` fail serde deserialization.
+    for hc in [
+        serde_json::json!({ "typo": true }),
+        serde_json::json!({ "http": { "path": "/ok", "typo": true } }),
+    ] {
+        let bad = serde_json::json!({
+            "layer4": [{
+                "listen": ":9443",
+                "routes": [{
+                    "upstreams": [{ "address": "127.0.0.1:8001" }],
+                    "health_check": hc
+                }]
+            }]
+        });
+        assert!(serde_json::from_value::<PingclairConfig>(bad).is_err());
+    }
+
+    // 🚫 UDP JSON listener rejects `health_check`.
+    let udp_cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+        "layer4": [{
+            "listen": ":5353",
+            "network": "udp",
+            "routes": [{
+                "upstream": "127.0.0.1:53",
+                "health_check": { "interval_ms": 1000 }
+            }]
+        }]
+    }))
+    .unwrap();
+    assert!(
+        crate::compiler::validate_config(&udp_cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("TCP-only")
+    );
 }

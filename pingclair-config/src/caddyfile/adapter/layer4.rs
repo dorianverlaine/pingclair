@@ -138,11 +138,12 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                     && (source.dynamic.is_some()
                         || source.proxy_protocol.is_some()
                         || !source.upstreams.is_empty()
-                        || !source.lb_policy.is_default())
+                        || !source.lb_policy.is_default()
+                        || source.health_check.is_some())
                 {
                     return Err(tcp_only(
                         proxy,
-                        "dynamic upstreams, upstream pools, lb_policy, and outbound proxy_protocol",
+                        "dynamic upstreams, upstream pools, lb_policy, health_check, and outbound proxy_protocol",
                     ));
                 }
                 if udp && source.transparent {
@@ -167,6 +168,7 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                     upstream: source.upstream,
                     upstreams: source.upstreams,
                     lb_policy: source.lb_policy,
+                    health_check: source.health_check,
                     proxy_protocol: source.proxy_protocol,
                     transparent: source.transparent,
                 });
