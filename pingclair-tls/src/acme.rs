@@ -10,9 +10,14 @@
 //! - Challenge solving (HTTP-01 / DNS-01)
 //! - Certificate finalization, alternate-chain selection, and download.
 
+pub(crate) mod ari;
 mod chains;
 mod http;
 
+pub use ari::{
+    AriResponse, AriWindow, DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER, MIN_RETRY_AFTER,
+    clamp_retry_after, parse_retry_after_header, sanitize_explanation_url, select_renewal_time,
+};
 pub use chains::ChainPreference;
 pub use http::load_trust_roots;
 
@@ -220,7 +225,12 @@ impl Certificate {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let remaining = self.expires_at - now;
+        self.needs_renewal_at(ratio, now)
+    }
+
+    /// 🕰️ Deterministic variant of [`Self::needs_renewal`] evaluated at `now_epoch`.
+    pub fn needs_renewal_at(&self, ratio: f64, now_epoch: i64) -> bool {
+        let remaining = self.expires_at - now_epoch;
 
         match certificate_lifetime_seconds(&self.cert_pem) {
             Some(lifetime) if lifetime > 0 => {
@@ -228,6 +238,35 @@ impl Certificate {
             }
             _ => remaining < 30 * 24 * 60 * 60,
         }
+    }
+
+    /// 🔄 Whether this certificate needs renewal right now, preferring stored
+    /// ACME Renewal Information (RFC 9773) over the local lifetime fraction.
+    ///
+    /// Expired certificates always require renewal even if a stale ARI window
+    /// lies in the future. When ARI metadata is absent or invalid, falls back
+    /// cleanly to [`Self::needs_renewal`].
+    pub fn needs_renewal_with_ari(&self, ratio: f64) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.needs_renewal_with_ari_at(ratio, now)
+    }
+
+    /// 🕰️ Deterministic variant of [`Self::needs_renewal_with_ari`] evaluated at `now_epoch`.
+    pub fn needs_renewal_with_ari_at(&self, ratio: f64, now_epoch: i64) -> bool {
+        if self.expires_at <= now_epoch {
+            return true;
+        }
+        let ari_value = self
+            .issuer_data
+            .as_ref()
+            .and_then(|data| data.renewal_info.as_ref());
+        if let Some(decision) = ari::should_renew_from_ari(ari_value, now_epoch) {
+            return decision;
+        }
+        self.needs_renewal_at(ratio, now_epoch)
     }
 }
 
@@ -358,6 +397,78 @@ async fn invalid_order_detail(
     }
 
     (!details.is_empty()).then(|| details.join("; "))
+}
+
+/// 🔄 Creates an ACME order, attaching RFC 9773 §5 `replaces` when provided.
+///
+/// If the server rejects the order due to `replaces` (conflict, already
+/// replaced, unsupported ARI, or mismatched/missing `replaces` echo), logs a
+/// warning and retries **once** without `replaces`.
+async fn create_order_with_replaces(
+    account: &Account,
+    identifiers: &[Identifier],
+    replaces: Option<instant_acme::CertificateIdentifier<'static>>,
+) -> Result<instant_acme::Order, AcmeError> {
+    if let Some(cert_id) = replaces {
+        let cert_id_display = cert_id.to_string();
+        let order_req = NewOrder::new(identifiers).replaces(cert_id);
+        match account.new_order(&order_req).await {
+            Ok(order) => {
+                tracing::info!(
+                    replaces = %cert_id_display,
+                    "🔄 Renewal order created with ARI replaces"
+                );
+                return Ok(order);
+            }
+            Err(error) if should_retry_without_replaces(&error) => {
+                tracing::warn!(
+                    replaces = %cert_id_display,
+                    %error,
+                    "⚠️ ACME server rejected order with replaces; retrying once without replaces"
+                );
+                return account
+                    .new_order(&NewOrder::new(identifiers))
+                    .await
+                    .map_err(|e| AcmeError::OrderFailed(format!("Failed to create order: {e}")));
+            }
+            Err(error) => {
+                return Err(AcmeError::OrderFailed(format!(
+                    "Failed to create order: {error}"
+                )));
+            }
+        }
+    }
+
+    account
+        .new_order(&NewOrder::new(identifiers))
+        .await
+        .map_err(|e| AcmeError::OrderFailed(format!("Failed to create order: {e}")))
+}
+
+/// 🔎 Whether an `account.new_order` error reflects rejection of RFC 9773
+/// `replaces` rather than an unrelated auth, nonce, or rate-limit failure.
+fn should_retry_without_replaces(error: &instant_acme::Error) -> bool {
+    match error {
+        instant_acme::Error::Unsupported(_) => true,
+        instant_acme::Error::Api(problem) => {
+            if problem.status == Some(409) {
+                return true;
+            }
+            match problem.r#type.as_deref() {
+                Some("urn:ietf:params:acme:error:alreadyReplaced") => true,
+                Some("urn:ietf:params:acme:error:malformed") => problem
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("replace")),
+                _ => false,
+            }
+        }
+        instant_acme::Error::Other(inner) => inner
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("replaces field mismatch"),
+        _ => false,
+    }
 }
 
 /// 📅 Reads the leaf certificate's authoritative X.509 expiration timestamp.
@@ -516,6 +627,27 @@ pub trait CertificateIssuer: Send + Sync {
         domains: &[String],
         solver: &ChallengeSolver,
     ) -> Result<Certificate, AcmeError>;
+
+    /// 📜 Obtains a certificate replacing an existing certificate leaf (`replaces`
+    /// per RFC 9773 §5) when supported by the issuer.
+    async fn obtain_replacement_certificate(
+        &self,
+        domains: &[String],
+        solver: &ChallengeSolver,
+        _replaces_cert_pem: Option<&str>,
+    ) -> Result<Certificate, AcmeError> {
+        self.obtain_certificate(domains, solver).await
+    }
+
+    /// 🔄 Queries ACME Renewal Information (RFC 9773) for an existing leaf
+    /// certificate. Returns `Ok(None)` when ARI is unsupported or unavailable.
+    async fn fetch_renewal_info(
+        &self,
+        _domains: &[String],
+        _cert_pem: &str,
+    ) -> Result<Option<serde_json::Value>, AcmeError> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -526,6 +658,40 @@ impl CertificateIssuer for AcmeClient {
         solver: &ChallengeSolver,
     ) -> Result<Certificate, AcmeError> {
         AcmeClient::obtain_certificate(self, domains, solver).await
+    }
+
+    async fn obtain_replacement_certificate(
+        &self,
+        domains: &[String],
+        solver: &ChallengeSolver,
+        replaces_cert_pem: Option<&str>,
+    ) -> Result<Certificate, AcmeError> {
+        let replaces_der = replaces_cert_pem.and_then(|pem| {
+            match ari::leaf_cert_der_from_pem(pem) {
+                Ok(der) => Some(der),
+                Err(error) => {
+                    tracing::warn!(
+                        domains = ?domains,
+                        %error,
+                        "⚠️ Could not parse existing certificate leaf for ARI replaces; proceeding without replaces"
+                    );
+                    None
+                }
+            }
+        });
+        AcmeClient::obtain_certificate_replacing(self, domains, solver, replaces_der.as_deref())
+            .await
+    }
+
+    async fn fetch_renewal_info(
+        &self,
+        _domains: &[String],
+        cert_pem: &str,
+    ) -> Result<Option<serde_json::Value>, AcmeError> {
+        let cert_der = ari::leaf_cert_der_from_pem(cert_pem)?;
+        Ok(AcmeClient::fetch_renewal_info(self, &cert_der)
+            .await?
+            .map(|info| info.to_json()))
     }
 }
 
@@ -585,6 +751,29 @@ impl CertificateIssuer for IssuerPolicy {
         let primary = domains.first().map(String::as_str).unwrap_or("");
         self.issuer_for(primary)
             .obtain_certificate(domains, solver)
+            .await
+    }
+
+    async fn obtain_replacement_certificate(
+        &self,
+        domains: &[String],
+        solver: &ChallengeSolver,
+        replaces_cert_pem: Option<&str>,
+    ) -> Result<Certificate, AcmeError> {
+        let primary = domains.first().map(String::as_str).unwrap_or("");
+        self.issuer_for(primary)
+            .obtain_replacement_certificate(domains, solver, replaces_cert_pem)
+            .await
+    }
+
+    async fn fetch_renewal_info(
+        &self,
+        domains: &[String],
+        cert_pem: &str,
+    ) -> Result<Option<serde_json::Value>, AcmeError> {
+        let primary = domains.first().map(String::as_str).unwrap_or("");
+        self.issuer_for(primary)
+            .fetch_renewal_info(domains, cert_pem)
             .await
     }
 }
@@ -727,6 +916,27 @@ impl AcmeClient {
         self
     }
 
+    /// 🔄 Queries ACME Renewal Information (ARI, RFC 9773) for a DER-encoded
+    /// leaf certificate.
+    ///
+    /// Returns `Ok(None)` cleanly when the directory does not advertise
+    /// `renewalInfo`. Enforces strict HTTPS same-origin checks, honors missing
+    /// `Retry-After` headers gracefully, clamps polling intervals, and never
+    /// fetches `explanationURL`.
+    pub async fn fetch_renewal_info(
+        &self,
+        cert_der: &[u8],
+    ) -> Result<Option<ari::AriResponse>, AcmeError> {
+        let http = http::AcmeHttpClient::new(self.directory_url.clone(), self.trust_roots.clone())?;
+        ari::fetch_renewal_info_with_http(
+            &http,
+            &self.directory_url,
+            cert_der,
+            std::time::SystemTime::now(),
+        )
+        .await
+    }
+
     /// Obtains a certificate for the specified domains.
     ///
     /// This method executes the full ACME workflow:
@@ -739,6 +949,23 @@ impl AcmeClient {
         &self,
         domains: &[String],
         solver: &ChallengeSolver,
+    ) -> Result<Certificate, AcmeError> {
+        self.obtain_certificate_replacing(domains, solver, None)
+            .await
+    }
+
+    /// Obtains a certificate for `domains`, optionally referencing the existing
+    /// leaf certificate DER in RFC 9773 §5's `replaces` field when the ACME
+    /// directory advertises `renewalInfo`.
+    ///
+    /// If the server rejects the order due to `replaces` (for example,
+    /// `alreadyReplaced`, HTTP 409 conflict, or missing/mismatched `replaces`
+    /// echo), logs a warning and retries once without `replaces`.
+    pub async fn obtain_certificate_replacing(
+        &self,
+        domains: &[String],
+        solver: &ChallengeSolver,
+        replaces_cert_der: Option<&[u8]>,
     ) -> Result<Certificate, AcmeError> {
         let handler = solver.handler.as_ref();
         let directory_url = self.directory_url.as_str();
@@ -754,14 +981,24 @@ impl AcmeClient {
         // 2. Account Setup (serialized per directory account file).
         let (account, credentials) = self.ensure_account(directory_url, &http).await?;
 
-        // 3. Create Order
+        // 3. Create Order (with optional RFC 9773 `replaces` and one-shot fallback).
         let identifiers: Vec<Identifier> =
             domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
+        let replaces_id = replaces_cert_der
+            .filter(|_| http.renewal_info_url().is_some())
+            .and_then(|der| match ari::certificate_id_from_der(der) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    tracing::warn!(
+                        domains = ?domains,
+                        %error,
+                        "⚠️ Existing certificate lacks a usable ARI CertificateIdentifier; omitting replaces"
+                    );
+                    None
+                }
+            });
 
-        let mut order = account
-            .new_order(&NewOrder::new(&identifiers))
-            .await
-            .map_err(|e| AcmeError::OrderFailed(format!("Failed to create order: {e}")))?;
+        let mut order = create_order_with_replaces(&account, &identifiers, replaces_id).await?;
 
         tracing::info!("✅ Order created. URL: {}", order.url());
 
@@ -1814,5 +2051,447 @@ mod tests {
             URL_SAFE_NO_PAD.encode(expected_tag.as_ref()),
             "EAB signature must be a valid HS256 HMAC over protected.payload"
         );
+    }
+
+    // MARK: - ACME Renewal Information (ARI, RFC 9773) tests
+
+    fn self_signed_with_aki(domain: &str, aki_bytes: &[u8], serial_bytes: &[u8]) -> Vec<u8> {
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(aki_bytes.to_vec());
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(serial_bytes));
+        params.not_before = std::time::SystemTime::now().into();
+        params.not_after =
+            (std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 86_400)).into();
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.signed_by(&key, &issuer).unwrap().der().to_vec()
+    }
+
+    /// 🆔 RFC 9773 §4.1: `CertID` is `base64url(AKI).base64url(serial_value_bytes)`.
+    #[test]
+    fn ari_certificate_id_matches_rfc9773_aki_dot_serial() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let aki = [0x69, 0x88, 0x5b, 0x6b, 0x87, 0x46, 0x40, 0x41];
+        let serial = [0x01, 0x23, 0x45, 0x67, 0x89];
+        let cert_der = self_signed_with_aki("ari.example", &aki, &serial);
+
+        let cert_id = ari::certificate_id_from_der(&cert_der).expect("derive CertID");
+        let expected = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(aki),
+            URL_SAFE_NO_PAD.encode(serial)
+        );
+        assert_eq!(cert_id.to_string(), expected);
+    }
+
+    /// 🎲 Uniform window selection stays inside `[start, end]`, and past
+    /// `suggestedWindow.start` selects immediate renewal (`now`).
+    #[test]
+    fn ari_select_renewal_time_handles_future_and_past_windows() {
+        let now = 1_750_000_000i64;
+        let past_window = ari::AriWindow {
+            start_epoch: now - 3600,
+            end_epoch: now + 3600,
+        };
+        assert_eq!(select_renewal_time(&past_window, now), now);
+
+        let future_window = ari::AriWindow {
+            start_epoch: now + 10_000,
+            end_epoch: now + 20_000,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let chosen = select_renewal_time(&future_window, now);
+            assert!(
+                chosen >= future_window.start_epoch && chosen <= future_window.end_epoch,
+                "selected time {chosen} outside [{}, {}]",
+                future_window.start_epoch,
+                future_window.end_epoch
+            );
+            seen.insert(chosen);
+        }
+        assert!(seen.len() > 1, "window selection should vary randomly");
+    }
+
+    /// ⏳ `Retry-After` supports delta-seconds, HTTP-date, missing header, and
+    /// clamps under-min / over-max values.
+    #[test]
+    fn ari_retry_after_parsing_and_clamping() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600); // 2025-01-01T00:00:00Z
+        assert_eq!(parse_retry_after_header(None, now), DEFAULT_RETRY_AFTER);
+        assert_eq!(parse_retry_after_header(Some(""), now), DEFAULT_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after_header(Some("not-a-date"), now),
+            DEFAULT_RETRY_AFTER
+        );
+        assert_eq!(parse_retry_after_header(Some("10"), now), MIN_RETRY_AFTER);
+        assert_eq!(parse_retry_after_header(Some("-5"), now), MIN_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after_header(Some("999999"), now),
+            MAX_RETRY_AFTER
+        );
+        assert_eq!(
+            parse_retry_after_header(Some("3600"), now),
+            Duration::from_secs(3600)
+        );
+        // IMF-fixdate 2 hours after `now` (2025-01-01T02:00:00Z).
+        assert_eq!(
+            parse_retry_after_header(Some("Wed, 01 Jan 2025 02:00:00 GMT"), now),
+            Duration::from_secs(2 * 3600)
+        );
+        // Past HTTP-date clamps up to MIN_RETRY_AFTER.
+        assert_eq!(
+            parse_retry_after_header(Some("Tue, 31 Dec 2024 23:00:00 GMT"), now),
+            MIN_RETRY_AFTER
+        );
+        // Far future HTTP-date clamps down to MAX_RETRY_AFTER.
+        assert_eq!(
+            parse_retry_after_header(Some("Sat, 01 Feb 2025 00:00:00 GMT"), now),
+            MAX_RETRY_AFTER
+        );
+        assert_eq!(clamp_retry_after(Duration::from_secs(1)), MIN_RETRY_AFTER);
+        assert_eq!(
+            clamp_retry_after(Duration::from_secs(48 * 3600)),
+            MAX_RETRY_AFTER
+        );
+        let _ = SystemTime::now();
+    }
+
+    /// 🧹 `explanationURL` strips ASCII control characters, redacts userinfo,
+    /// and bounds byte length.
+    #[test]
+    fn ari_explanation_url_sanitizes_control_chars_and_bounds_length() {
+        assert_eq!(sanitize_explanation_url("   \r\n\t  "), None);
+        assert_eq!(
+            sanitize_explanation_url("https://user:pass@ca.example/ari\r\nX-Injected: 1"),
+            Some("https://<redacted>@ca.example/ariX-Injected: 1".to_string())
+        );
+        let huge = format!("https://ca.example/{}", "a".repeat(1000));
+        let sanitized = sanitize_explanation_url(&huge).expect("bounded url");
+        assert_eq!(sanitized.len(), 512);
+    }
+
+    /// 🌐 `fetch_renewal_info_with_http` handles valid responses without
+    /// `Retry-After`, omits cleanly when directory lacks `renewalInfo`, and
+    /// refuses cross-origin `renewalInfo` URLs.
+    #[tokio::test]
+    async fn ari_fetch_renewal_info_missing_retry_after_absent_dir_and_cross_origin() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const DIR_URL: &str = "https://acme.example.test/directory";
+        struct MockAriHttp {
+            dir_body: String,
+            ari_retry_after: Option<String>,
+            ari_body: String,
+            ari_requests: AtomicUsize,
+        }
+        impl HttpClient for MockAriHttp {
+            fn request(
+                &self,
+                request: hyper::Request<BodyWrapper<Bytes>>,
+            ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>>
+            {
+                let uri = request.uri().to_string();
+                let is_dir = uri == DIR_URL;
+                let dir_body = self.dir_body.clone();
+                let ari_body = self.ari_body.clone();
+                let retry_after = self.ari_retry_after.clone();
+                if !is_dir {
+                    self.ari_requests.fetch_add(1, Ordering::SeqCst);
+                }
+                Box::pin(async move {
+                    let mut builder = hyper::Response::builder().status(200);
+                    let body = if is_dir {
+                        dir_body
+                    } else {
+                        if let Some(ra) = retry_after {
+                            builder = builder.header("retry-after", ra);
+                        }
+                        ari_body
+                    };
+                    Ok(BytesResponse::from(
+                        builder
+                            .body(http_body_util::Full::new(Bytes::from(body)))
+                            .expect("mock response"),
+                    ))
+                })
+            }
+        }
+
+        let cert_der = self_signed_with_aki("ari.example", &[1, 2, 3, 4], &[9, 8, 7]);
+        let expected_id = ari::certificate_id_from_der(&cert_der).unwrap().to_string();
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+
+        // 1. Valid ARI JSON with NO `Retry-After` header still succeeds with default clamped delay.
+        let mock_no_ra = MockAriHttp {
+            dir_body: serde_json::json!({
+                "newNonce": "https://acme.example.test/new-nonce",
+                "newAccount": "https://acme.example.test/new-account",
+                "newOrder": "https://acme.example.test/new-order",
+                "renewalInfo": "https://acme.example.test/ari/"
+            })
+            .to_string(),
+            ari_retry_after: None,
+            ari_body: serde_json::json!({
+                "suggestedWindow": {
+                    "start": "2025-01-02T00:00:00Z",
+                    "end": "2025-01-03T00:00:00Z"
+                },
+                "explanationURL": "https://ca.example/ari\nnotice"
+            })
+            .to_string(),
+            ari_requests: AtomicUsize::new(0),
+        };
+        let info = ari::fetch_renewal_info_with_http(&mock_no_ra, DIR_URL, &cert_der, now)
+            .await
+            .expect("ARI fetch must succeed without Retry-After")
+            .expect("ARI info must be present");
+        assert_eq!(info.cert_id, expected_id);
+        assert_eq!(info.retry_after, DEFAULT_RETRY_AFTER);
+        assert_eq!(
+            info.explanation_url.as_deref(),
+            Some("https://ca.example/arinotice")
+        );
+        let json = info.to_json();
+        assert_eq!(json["_uniqueIdentifier"], expected_id);
+        assert!(json["suggestedWindow"]["start"].is_string());
+        assert!(json["_selectedTime"].is_string());
+        assert!(json["_retryAfter"].is_string());
+        assert_eq!(mock_no_ra.ari_requests.load(Ordering::SeqCst), 1);
+
+        // 2. Directory without `renewalInfo` returns Ok(None) with zero ARI GETs.
+        let mock_no_ari = MockAriHttp {
+            dir_body: serde_json::json!({
+                "newNonce": "https://acme.example.test/new-nonce",
+                "newAccount": "https://acme.example.test/new-account",
+                "newOrder": "https://acme.example.test/new-order"
+            })
+            .to_string(),
+            ari_retry_after: None,
+            ari_body: String::new(),
+            ari_requests: AtomicUsize::new(0),
+        };
+        assert!(
+            ari::fetch_renewal_info_with_http(&mock_no_ari, DIR_URL, &cert_der, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mock_no_ari.ari_requests.load(Ordering::SeqCst), 0);
+
+        // 3. Cross-origin `renewalInfo` URL is refused before sending any GET.
+        let mock_cross = MockAriHttp {
+            dir_body: serde_json::json!({
+                "newNonce": "https://acme.example.test/new-nonce",
+                "newAccount": "https://acme.example.test/new-account",
+                "newOrder": "https://acme.example.test/new-order",
+                "renewalInfo": "https://evil.example.test/ari"
+            })
+            .to_string(),
+            ari_retry_after: None,
+            ari_body: String::new(),
+            ari_requests: AtomicUsize::new(0),
+        };
+        assert!(
+            ari::fetch_renewal_info_with_http(&mock_cross, DIR_URL, &cert_der, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock_cross.ari_requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// 🔁 `create_order_with_replaces` echoes `replaces` when accepted, and
+    /// retries ONCE without `replaces` when rejected with `alreadyReplaced` or
+    /// mismatched `replaces` echo.
+    #[tokio::test]
+    async fn ari_new_order_replaces_echo_and_one_shot_fallback() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use http_body_util::BodyExt as _;
+
+        const DIR_URL: &str = "https://acme.example.test/directory";
+        const NONCE_URL: &str = "https://acme.example.test/new-nonce";
+        const ORDER_URL: &str = "https://acme.example.test/new-order";
+
+        enum Mode {
+            Echo,
+            AlreadyReplaced,
+            MismatchEcho,
+        }
+
+        struct MockReplacesHttp {
+            mode: Mode,
+            order_payloads: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
+            attempts: AtomicUsize,
+        }
+        impl HttpClient for MockReplacesHttp {
+            fn request(
+                &self,
+                request: hyper::Request<BodyWrapper<Bytes>>,
+            ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>>
+            {
+                let target = request.uri().to_string();
+                let payloads = Arc::clone(&self.order_payloads);
+                let attempt =
+                    (target == ORDER_URL).then(|| self.attempts.fetch_add(1, Ordering::SeqCst));
+                let mode = match self.mode {
+                    Mode::Echo => 0u8,
+                    Mode::AlreadyReplaced => 1u8,
+                    Mode::MismatchEcho => 2u8,
+                };
+
+                Box::pin(async move {
+                    let (status, location, body) = match target.as_str() {
+                        DIR_URL => (
+                            200,
+                            None,
+                            serde_json::json!({
+                                "newNonce": NONCE_URL,
+                                "newAccount": "https://acme.example.test/new-account",
+                                "newOrder": ORDER_URL,
+                                "renewalInfo": "https://acme.example.test/ari"
+                            })
+                            .to_string(),
+                        ),
+                        NONCE_URL => (200, None, String::new()),
+                        ORDER_URL => {
+                            let raw = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("collect body")
+                                .to_bytes();
+                            let jws: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            let payload_b64 = jws["payload"].as_str().unwrap();
+                            let payload: serde_json::Value = serde_json::from_slice(
+                                &URL_SAFE_NO_PAD.decode(payload_b64).unwrap(),
+                            )
+                            .unwrap();
+                            let replaces = payload.get("replaces").cloned();
+                            payloads.lock().push(payload);
+
+                            match (mode, attempt.unwrap_or(0)) {
+                                (0, _) => (
+                                    201,
+                                    Some("https://acme.example.test/order/1"),
+                                    serde_json::json!({
+                                        "status": "pending",
+                                        "authorizations": [],
+                                        "finalize": "https://acme.example.test/order/1/finalize",
+                                        "replaces": replaces,
+                                    })
+                                    .to_string(),
+                                ),
+                                (1, 0) => (
+                                    409,
+                                    None,
+                                    serde_json::json!({
+                                        "type": "urn:ietf:params:acme:error:alreadyReplaced",
+                                        "detail": "certificate already replaced",
+                                        "status": 409
+                                    })
+                                    .to_string(),
+                                ),
+                                (2, 0) => (
+                                    201,
+                                    Some("https://acme.example.test/order/1"),
+                                    serde_json::json!({
+                                        "status": "pending",
+                                        "authorizations": [],
+                                        "finalize": "https://acme.example.test/order/1/finalize",
+                                        "replaces": "wrong.serial",
+                                    })
+                                    .to_string(),
+                                ),
+                                _ => (
+                                    201,
+                                    Some("https://acme.example.test/order/2"),
+                                    serde_json::json!({
+                                        "status": "pending",
+                                        "authorizations": [],
+                                        "finalize": "https://acme.example.test/order/2/finalize"
+                                    })
+                                    .to_string(),
+                                ),
+                            }
+                        }
+                        unexpected => panic!("unexpected mock ACME request to {unexpected}"),
+                    };
+
+                    let mut builder = hyper::Response::builder()
+                        .status(status)
+                        .header("replay-nonce", "next-nonce");
+                    if let Some(loc) = location {
+                        builder = builder.header("location", loc);
+                    }
+                    Ok(BytesResponse::from(
+                        builder
+                            .body(http_body_util::Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    ))
+                })
+            }
+        }
+
+        let cert_der = self_signed_with_aki("ari.example", &[5, 6, 7], &[1, 2, 3]);
+        let cert_id = ari::certificate_id_from_der(&cert_der).unwrap();
+        let creds_json = serde_json::json!({
+            "id": "https://acme.example.test/acct/1",
+            "key_pkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJVWC_QzOTCS5vtsJp2IG-UDc8cdDfeoKtxSZxaznM-mhRANCAAQenCPoGgPFTdPJ7VLLKt56RxPlYT1wNXnHc54PEyBg3LxKaH0-sJkX0mL8LyPEdsfL_Oz4TxHkWLJGrXVtNhfH",
+            "directory": DIR_URL
+        })
+        .to_string();
+
+        for (mode, expected_attempts) in [
+            (Mode::Echo, 1usize),
+            (Mode::AlreadyReplaced, 2usize),
+            (Mode::MismatchEcho, 2usize),
+        ] {
+            let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let http = MockReplacesHttp {
+                mode,
+                order_payloads: Arc::clone(&payloads),
+                attempts: AtomicUsize::new(0),
+            };
+            let credentials: AccountCredentials = serde_json::from_str(&creds_json).unwrap();
+            let account = Account::builder_with_http(Box::new(http))
+                .from_credentials(credentials)
+                .await
+                .unwrap();
+            let mut order = create_order_with_replaces(
+                &account,
+                &[Identifier::Dns("ari.example".to_string())],
+                Some(cert_id.clone()),
+            )
+            .await
+            .expect("order creation must succeed");
+
+            let recorded = payloads.lock().clone();
+            assert_eq!(recorded.len(), expected_attempts);
+            assert_eq!(
+                recorded[0].get("replaces").and_then(|v| v.as_str()),
+                Some(cert_id.to_string().as_str())
+            );
+            if expected_attempts == 2 {
+                assert!(
+                    recorded[1].get("replaces").is_none(),
+                    "fallback retry must omit replaces"
+                );
+            } else {
+                assert_eq!(
+                    order.state().replaces.as_ref().map(ToString::to_string),
+                    Some(cert_id.to_string())
+                );
+            }
+        }
     }
 }
