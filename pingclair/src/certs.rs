@@ -89,6 +89,10 @@ pub(crate) struct DynamicCertResolver {
     /// carry the handle so a handshake records the same generation its
     /// requests will route by; an ordinary generation has an empty auth table.
     listener_policy: Option<Arc<PublishedListenerPolicy>>,
+    /// 🔒 When `true` (dedicated `alt_tlsalpn_port` responders), reject any
+    /// handshake that did not offer ALPN `acme-tls/1` without ever calling
+    /// `resolve_pem`.
+    challenge_only: bool,
 }
 
 // Manual Debug because TlsManager might not implement it
@@ -109,6 +113,20 @@ impl DynamicCertResolver {
             default_sni: None,
             listener_ip_cert: None,
             listener_policy: None,
+            challenge_only: false,
+        }
+    }
+
+    /// 🔒 Creates a defense-in-depth resolver that serves active TLS-ALPN-01
+    /// challenge certificates only and never falls back to `resolve_pem`.
+    pub(crate) fn new_acme_tls_alpn_only(tls_manager: Arc<TlsManager>) -> Self {
+        Self {
+            tls_manager,
+            ssl_cache: Arc::new(RwLock::new(HashMap::new())),
+            default_sni: None,
+            listener_ip_cert: None,
+            listener_policy: None,
+            challenge_only: true,
         }
     }
 
@@ -284,6 +302,13 @@ impl TlsAccept for DynamicCertResolver {
             if let Err(error) = install_certificate_chain(ssl, &chain, &pkey) {
                 tracing::error!(sni = %sni, %error, "🔐 Failed to install TLS-ALPN-01 certificate");
             }
+            return;
+        }
+
+        // 🛡️ Defense in depth for dedicated `alt_tlsalpn_port` listeners:
+        // never resolve or install a site certificate if `acme-tls/1` was absent.
+        if self.challenge_only {
+            tracing::debug!("🚫 Refused non-acme-tls/1 handshake on challenge-only resolver");
             return;
         }
         // 🪪 Mutual TLS is decided from the name the client actually sent, not

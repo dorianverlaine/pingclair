@@ -195,6 +195,7 @@ struct MockTlsAlpnAcmeServer {
     address: std::net::SocketAddr,
     root_pem: String,
     challenge_tls_port: Arc<AtomicU16>,
+    client_alpn_wire: Arc<Mutex<Vec<u8>>>,
     verified_count: Arc<AtomicUsize>,
     _task: tokio::task::JoinHandle<()>,
 }
@@ -226,6 +227,7 @@ impl MockTlsAlpnAcmeServer {
         let base_url = format!("https://{address}");
 
         let challenge_tls_port = Arc::new(AtomicU16::new(0));
+        let client_alpn_wire = Arc::new(Mutex::new(b"\x0aacme-tls/1".to_vec()));
         let verified_count = Arc::new(AtomicUsize::new(0));
         let thumbprint = Arc::new(Mutex::new(String::new()));
         let orders: Arc<Mutex<HashMap<String, OrderRecord>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -236,6 +238,7 @@ impl MockTlsAlpnAcmeServer {
         let ca_pem = Arc::new(ca_cert.pem());
 
         let task_port = Arc::clone(&challenge_tls_port);
+        let task_alpn = Arc::clone(&client_alpn_wire);
         let task_verified = Arc::clone(&verified_count);
         let task_thumb = Arc::clone(&thumbprint);
 
@@ -249,6 +252,7 @@ impl MockTlsAlpnAcmeServer {
                 let orders = Arc::clone(&orders);
                 let next_id = Arc::clone(&next_id);
                 let port = Arc::clone(&task_port);
+                let client_alpn = Arc::clone(&task_alpn);
                 let verified = Arc::clone(&task_verified);
                 let thumb = Arc::clone(&task_thumb);
                 let ca_params = Arc::clone(&ca_params);
@@ -364,9 +368,14 @@ impl MockTlsAlpnAcmeServer {
                         let target_port = port.load(Ordering::SeqCst);
                         assert_ne!(target_port, 0, "challenge TLS port must be set");
 
-                        let result =
-                            validate_tls_alpn_challenge(target_port, &domain, &expected_digest)
-                                .await;
+                        let alpn_wire = client_alpn.lock().unwrap().clone();
+                        let result = validate_tls_alpn_challenge(
+                            target_port,
+                            &domain,
+                            &expected_digest,
+                            &alpn_wire,
+                        )
+                        .await;
                         assert!(
                             result.is_ok(),
                             "RFC 8737 TLS-ALPN-01 validation failed: {:?}",
@@ -449,6 +458,7 @@ impl MockTlsAlpnAcmeServer {
             address,
             root_pem: ca_cert.pem(),
             challenge_tls_port,
+            client_alpn_wire,
             verified_count,
             _task,
         }
@@ -544,14 +554,39 @@ async fn connect_alpn(
     Ok((selected, cert_der, trailing))
 }
 
+async fn connect_without_alpn(port: u16, sni: &str) -> Result<Vec<u8>, String> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("tcp connect failed: {e}"))?;
+    let mut connector = SslConnector::builder(SslMethod::tls()).map_err(|e| e.to_string())?;
+    connector.set_verify(SslVerifyMode::NONE);
+    let connector = connector.build();
+    let mut config = connector.configure().map_err(|e| e.to_string())?;
+    config.set_use_server_name_indication(true);
+    let ssl = config.into_ssl(sni).map_err(|e| e.to_string())?;
+    let mut tls = SslStream::new(ssl, stream).map_err(|e| e.to_string())?;
+    std::pin::Pin::new(&mut tls)
+        .connect()
+        .await
+        .map_err(|e| format!("tls handshake failed: {e}"))?;
+    let cert_der = tls
+        .ssl()
+        .peer_certificate()
+        .ok_or_else(|| "missing peer certificate".to_string())?
+        .to_der()
+        .map_err(|e| e.to_string())?;
+    Ok(cert_der)
+}
+
 async fn validate_tls_alpn_challenge(
     port: u16,
     domain: &str,
     expected_digest: &[u8],
+    alpn_wire: &[u8],
 ) -> Result<(), String> {
     let mut last_err = String::new();
     for _ in 0..40 {
-        match connect_alpn(port, Some(domain), b"\x0aacme-tls/1").await {
+        match connect_alpn(port, Some(domain), alpn_wire).await {
             Ok((selected, cert_der, trailing)) => {
                 if selected.as_deref() != Some(b"acme-tls/1") {
                     return Err(format!("unexpected ALPN: {selected:?}"));
@@ -761,6 +796,70 @@ https://mtls-alpn.sandbox.test:__PINGCLAIR_TEST_PORT__ {{
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_alpn_01_mtls_listener_prefers_acme_tls_in_mixed_alpn() {
+    let acme = MockTlsAlpnAcmeServer::start().await;
+    // Offer ["h2", "acme-tls/1"] — `acme-tls/1` must win and skip CertificateRequest.
+    *acme.client_alpn_wire.lock().unwrap() = b"\x02h2\x0aacme-tls/1".to_vec();
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ca_path = temp.path().join("acme-root.pem");
+    let store_dir = temp.path().join("store");
+    let client_ca_path = temp.path().join("client-ca.pem");
+    std::fs::write(&ca_path, &acme.root_pem).expect("write ca root");
+
+    let (client_ca_params, client_ca_key, client_ca_cert) = make_root_ca("Test Client CA Mixed");
+    let _unused_client = make_client_cert("client.test", &client_ca_params, &client_ca_key);
+    std::fs::write(&client_ca_path, client_ca_cert.pem()).expect("write client ca");
+
+    let config = format!(
+        r#"{{
+    admin off
+    auto_https disable_redirects
+    http_port __PINGCLAIR_TEST_HTTP_PORT__
+    https_port __PINGCLAIR_TEST_HTTPS_PORT__
+    acme_ca https://{acme_addr}/directory
+    acme_ca_root {ca_path}
+    storage file_system {store_dir}
+}}
+
+https://mixed-mtls.sandbox.test:__PINGCLAIR_TEST_PORT__ {{
+    @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+    respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+    tls {{
+        issuer acme {{
+            disable_http_challenge
+        }}
+        client_auth {{
+            mode require_and_verify
+            trusted_ca_cert_file {client_ca_path}
+        }}
+    }}
+    respond "mixed-mtls-ok"
+}}
+"#,
+        acme_addr = acme.address,
+        ca_path = ca_path.display(),
+        store_dir = store_dir.display(),
+        client_ca_path = client_ca_path.display(),
+    );
+
+    let mut server = TestServer::new_pingclairfile(&config);
+    let https_port = server.server_addresses[0][0].port();
+    acme.challenge_tls_port.store(https_port, Ordering::SeqCst);
+
+    wait_for_acme_verification(&acme.verified_count, &mut server).await;
+
+    assert!(
+        connect_alpn_http_get(https_port, "mixed-mtls.sandbox.test", "mixed-mtls-ok")
+            .await
+            .is_err(),
+        "mTLS listener must still reject normal HTTPS handshakes without a client cert"
+    );
+
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_alpn_01_alt_tlsalpn_port_accepts_only_acme_tls() {
     let acme = MockTlsAlpnAcmeServer::start().await;
     let temp = tempfile::tempdir().expect("tempdir");
@@ -813,6 +912,14 @@ https://alt-alpn.sandbox.test:__PINGCLAIR_TEST_PORT__ {{
         .await
         .is_err(),
         "alt_tlsalpn_port must refuse non-acme-tls/1 ALPN"
+    );
+
+    // No-ALPN ClientHello on alt_tlsalpn_port must be rejected and never return a site cert.
+    assert!(
+        connect_without_alpn(alt_port, "alt-alpn.sandbox.test")
+            .await
+            .is_err(),
+        "alt_tlsalpn_port must refuse ClientHellos without an ALPN extension"
     );
 
     server.stop();

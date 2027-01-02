@@ -90,8 +90,16 @@ pub(crate) fn select_alpn(alpn_in: &[u8], mode: TcpAlpnMode) -> Result<&[u8], Al
 /// 🔐 Installs the early `select_certificate_cb` that detects `acme-tls/1`
 /// before `servername_cb` and `cert_cb` run, and disables session tickets on
 /// those handshakes.
-pub(crate) fn install_select_cert_callback(builder: &mut SslContextBuilder) {
-    builder.set_select_certificate_callback(|mut hello| {
+///
+/// When `require_acme_tls` is `true` (dedicated `alt_tlsalpn_port` responders),
+/// ClientHellos with no ALPN extension, non-`acme-tls/1` ALPN lists, or
+/// malformed ALPN framing are rejected immediately before `servername_cb` or
+/// `cert_cb` run.
+pub(crate) fn install_select_cert_callback(
+    builder: &mut SslContextBuilder,
+    require_acme_tls: bool,
+) {
+    builder.set_select_certificate_callback(move |mut hello| {
         let offers_acme_tls = hello
             .get_extension(ExtensionType::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
             .is_some_and(alpn_extension_offers_acme_tls);
@@ -105,6 +113,9 @@ pub(crate) fn install_select_cert_callback(builder: &mut SslContextBuilder) {
                 tracing::error!(%error, "❌ Failed to mark acme-tls/1 handshake state");
                 return Err(SelectCertError::ERROR);
             }
+        } else if require_acme_tls {
+            tracing::debug!("🚫 Refused non-acme-tls/1 handshake on alt_tlsalpn_port");
+            return Err(SelectCertError::ERROR);
         }
         Ok(())
     });
@@ -338,7 +349,7 @@ mod tests {
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).expect("acceptor");
         builder.set_certificate(&challenge_cert).expect("cert");
         builder.set_private_key(&challenge_key).expect("key");
-        install_select_cert_callback(&mut builder);
+        install_select_cert_callback(&mut builder, false);
         install_alpn_select_callback(&mut builder, TcpAlpnMode::H1Only);
         let acceptor = builder.build();
 

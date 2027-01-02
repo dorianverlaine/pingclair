@@ -1381,6 +1381,9 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
         Vec<&'a str>,
         Option<&'a str>,
         Option<&'a pingclair_core::config::PreferredChains>,
+        bool,
+        bool,
+        Option<u16>,
     );
     const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
         "https://acme-v02.api.letsencrypt.org/directory";
@@ -1487,6 +1490,9 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
             effective_roots,
             effective_email,
             effective_chains,
+            tls.disable_http_challenge,
+            tls.disable_tlsalpn_challenge,
+            tls.alt_tlsalpn_port,
         );
         for name in server.site_names() {
             if !pingclair_core::config::is_valid_public_issuance_name(name) {
@@ -6841,6 +6847,55 @@ mod tests {
                 "tls.internal combined with {label} must be refused in validate_config"
             );
         }
+
+        // Conflicting challenge controls across server blocks for one host fail closed.
+        let mut conflicting_hosts = PingclairConfig::default();
+        conflicting_hosts.servers.push(ServerConfig {
+            name: Some("dup-alpn.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                disable_http_challenge: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        conflicting_hosts.servers.push(ServerConfig {
+            name: Some("dup-alpn.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                disable_tlsalpn_challenge: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&conflicting_hosts).is_err(),
+            "conflicting ACME challenge flags across server blocks for one host must be refused"
+        );
+
+        let mut conflicting_alt_port = PingclairConfig::default();
+        conflicting_alt_port.servers.push(ServerConfig {
+            name: Some("dup-port.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                alt_tlsalpn_port: Some(8443),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        conflicting_alt_port.servers.push(ServerConfig {
+            name: Some("dup-port.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                alt_tlsalpn_port: Some(9443),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&conflicting_alt_port).is_err(),
+            "conflicting alt_tlsalpn_port across server blocks for one host must be refused"
+        );
 
         let mut internal_with_eab = PingclairConfig::default();
         internal_with_eab.servers.push(ServerConfig {

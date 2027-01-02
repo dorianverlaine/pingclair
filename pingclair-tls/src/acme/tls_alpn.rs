@@ -33,6 +33,9 @@ pub const ACME_IDENTIFIER_OID: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
 /// ⏱️ Maximum lifetime for an active TLS-ALPN-01 challenge entry.
 const CHALLENGE_TTL_SECS: u64 = 15 * 60;
 
+/// ⏱️ Maximum tolerated future clock skew on stored challenge timestamps.
+const MAX_FUTURE_CLOCK_SKEW_SECS: u64 = 300;
+
 /// 🧱 Hard ceiling on in-memory active challenge entries.
 const MAX_ACTIVE_ENTRIES: usize = 1024;
 
@@ -63,21 +66,23 @@ pub fn is_wildcard_domain(domain: &str) -> bool {
 
 /// 🔎 Finds `target` inside a raw RFC 7301 length-prefixed ALPN protocol list.
 ///
-/// Returns `None` on malformed framing (zero-length or truncated entry).
+/// Validates the entire list framing before returning so trailing malformed
+/// entries (zero-length or truncated) always return `None`.
 pub fn find_alpn_protocol<'a>(alpn_wire: &'a [u8], target: &[u8]) -> Option<&'a [u8]> {
     let mut rest = alpn_wire;
+    let mut found = None;
     while !rest.is_empty() {
         let len = rest[0] as usize;
         if len == 0 || rest.len() < 1 + len {
             return None;
         }
         let proto = &rest[1..1 + len];
-        if proto == target {
-            return Some(proto);
+        if found.is_none() && proto == target {
+            found = Some(proto);
         }
         rest = &rest[1 + len..];
     }
-    None
+    found
 }
 
 /// 🔎 Returns whether a raw RFC 7301 ALPN protocol list offers `acme-tls/1`.
@@ -189,6 +194,10 @@ struct StoredChallengeCert {
     cert_pem: String,
     key_pem: String,
     created_at: u64,
+    /// Hex-encoded SHA-256 of `keyAuthorization` used to guard shared-storage
+    /// cleanup against deleting a newer overlapping challenge.
+    #[serde(default)]
+    key_auth_digest: String,
 }
 
 impl std::fmt::Debug for StoredChallengeCert {
@@ -262,12 +271,20 @@ impl TlsAlpnChallengeHandler {
     }
 
     fn is_fresh(created_at: u64, now: u64) -> bool {
-        now.saturating_sub(created_at) < CHALLENGE_TTL_SECS
+        created_at <= now.saturating_add(MAX_FUTURE_CLOCK_SKEW_SECS)
+            && now.saturating_sub(created_at) < CHALLENGE_TTL_SECS
     }
 
     fn storage_key(normalized_domain: &str) -> String {
         format!(
             "acme/tls-alpn/{}.json",
+            crate::storage::sha256_hex(normalized_domain.as_bytes())
+        )
+    }
+
+    fn lock_name(normalized_domain: &str) -> String {
+        format!(
+            "acme-tls-alpn-{}",
             crate::storage::sha256_hex(normalized_domain.as_bytes())
         )
     }
@@ -448,16 +465,24 @@ impl ChallengeHandler for TlsAlpnChallengeHandler {
         }
 
         let normalized = normalize_challenge_domain(&challenge.domain);
+        let key_auth_digest_raw = digest(&SHA256, challenge.key_authorization.as_bytes());
+        let key_auth_digest: [u8; 32] = key_auth_digest_raw
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest is 32 bytes");
+        let key_auth_digest_hex =
+            crate::storage::sha256_hex(challenge.key_authorization.as_bytes());
         let (cert_pem, key_pem) =
             generate_tls_alpn_cert(&normalized, &challenge.key_authorization)?;
         let entry = StoredChallengeCert {
             cert_pem,
             key_pem,
             created_at: Self::current_epoch(),
+            key_auth_digest: key_auth_digest_hex,
         };
 
-        // Store remotely BEFORE exposing locally or returning so every peer node
-        // can validate the handshake as soon as the ACME server is notified.
+        // Store remotely under a per-domain lock BEFORE exposing locally or
+        // returning so every peer node sees the challenge consistently.
         if let Some(backend) = &self.backend {
             let key = Self::storage_key(&normalized);
             let payload = serde_json::to_vec(&entry).map_err(|error| {
@@ -465,7 +490,21 @@ impl ChallengeHandler for TlsAlpnChallengeHandler {
                     "Failed to serialize TLS-ALPN-01 challenge certificate: {error}"
                 ))
             })?;
-            backend.put(&key, payload).await.map_err(|error| {
+            let lock = backend
+                .lock(
+                    &Self::lock_name(&normalized),
+                    crate::storage::DEFAULT_LOCK_TTL,
+                )
+                .await
+                .map_err(|error| {
+                    AcmeError::ChallengeFailed(format!(
+                        "Failed to lock TLS-ALPN-01 challenge in {}: {error}",
+                        backend.backend_name()
+                    ))
+                })?;
+            let put_result = backend.put(&key, payload).await;
+            let _ = lock.unlock().await;
+            put_result.map_err(|error| {
                 AcmeError::ChallengeFailed(format!(
                     "Failed to store TLS-ALPN-01 challenge in {}: {error}",
                     backend.backend_name()
@@ -473,10 +512,6 @@ impl ChallengeHandler for TlsAlpnChallengeHandler {
             })?;
         }
 
-        let key_auth_digest: [u8; 32] = digest(&SHA256, challenge.key_authorization.as_bytes())
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 digest is 32 bytes");
         self.insert_active(normalized.clone(), entry, key_auth_digest);
         self.remote_cache.write().remove(&normalized);
         tracing::debug!(domain = %normalized, "🔐 Deployed TLS-ALPN-01 challenge certificate");
@@ -489,31 +524,71 @@ impl ChallengeHandler for TlsAlpnChallengeHandler {
             .as_ref()
             .try_into()
             .expect("SHA-256 digest is 32 bytes");
-        let removed_current = {
+        let expected_digest_hex =
+            crate::storage::sha256_hex(challenge.key_authorization.as_bytes());
+
+        // Decide local removal and whether remote verification is needed under
+        // one write lock so a concurrent `deploy` cannot slip in between.
+        let should_delete_remote = {
             let mut active = self.active.write();
-            if active
-                .get(&normalized)
-                .is_some_and(|entry| entry.key_auth_digest == key_auth_digest)
-            {
-                active.remove(&normalized);
-                true
-            } else {
-                false
+            match active.get(&normalized) {
+                Some(entry) if entry.key_auth_digest == key_auth_digest => {
+                    active.remove(&normalized);
+                    true
+                }
+                Some(_) => false,
+                // Absent locally (for example, evicted under capacity); still
+                // check shared storage under lock before deleting.
+                None => true,
             }
         };
-        if !removed_current && self.active.read().contains_key(&normalized) {
+        if !should_delete_remote {
             return Ok(());
         }
         self.remote_cache.write().remove(&normalized);
 
         if let Some(backend) = &self.backend {
             let key = Self::storage_key(&normalized);
-            backend.delete(&key).await.map_err(|error| {
-                AcmeError::ChallengeFailed(format!(
-                    "Failed to remove TLS-ALPN-01 challenge from {}: {error}",
-                    backend.backend_name()
-                ))
-            })?;
+            let lock = backend
+                .lock(
+                    &Self::lock_name(&normalized),
+                    crate::storage::DEFAULT_LOCK_TTL,
+                )
+                .await
+                .map_err(|error| {
+                    AcmeError::ChallengeFailed(format!(
+                        "Failed to lock TLS-ALPN-01 challenge in {}: {error}",
+                        backend.backend_name()
+                    ))
+                })?;
+
+            let cleanup_result = async {
+                let Some(bytes) = backend.get(&key).await.map_err(|error| {
+                    AcmeError::ChallengeFailed(format!(
+                        "Failed to read TLS-ALPN-01 challenge from {}: {error}",
+                        backend.backend_name()
+                    ))
+                })?
+                else {
+                    return Ok(());
+                };
+                let Ok(parsed) = serde_json::from_slice::<StoredChallengeCert>(&bytes) else {
+                    return Ok(());
+                };
+                if parsed.key_auth_digest != expected_digest_hex {
+                    return Ok(());
+                }
+                backend.delete(&key).await.map_err(|error| {
+                    AcmeError::ChallengeFailed(format!(
+                        "Failed to remove TLS-ALPN-01 challenge from {}: {error}",
+                        backend.backend_name()
+                    ))
+                })
+            }
+            .await;
+
+            let _ = lock.unlock().await;
+            cleanup_result?;
         }
 
         tracing::debug!(domain = %normalized, "🧹 Removed TLS-ALPN-01 challenge certificate");
@@ -604,11 +679,38 @@ mod tests {
         ext.extend_from_slice(exact_list);
         assert!(alpn_extension_offers_acme_tls(&ext));
 
-        // Malformed lengths rejected.
+        // Malformed lengths rejected, including trailing garbage after a match.
         assert!(!alpn_extension_offers_acme_tls(&[0x00, 0x05, b'a']));
         assert!(!alpn_extension_offers_acme_tls(&[0x00, 0x01, 0x00]));
         assert!(!alpn_list_offers_acme_tls(&[0x00]));
         assert!(!alpn_list_offers_acme_tls(&[0x0a, b'a', b'b']));
+        assert_eq!(
+            find_alpn_protocol(b"\x0aacme-tls/1\x05abc", ACME_TLS_ALPN_PROTO),
+            None
+        );
+        assert_eq!(
+            find_alpn_protocol(b"\x0aacme-tls/1\x00", ACME_TLS_ALPN_PROTO),
+            None
+        );
+    }
+
+    #[test]
+    fn is_fresh_caps_future_clock_skew() {
+        let now = 1_700_000_000;
+        assert!(TlsAlpnChallengeHandler::is_fresh(now, now));
+        assert!(TlsAlpnChallengeHandler::is_fresh(
+            now + MAX_FUTURE_CLOCK_SKEW_SECS,
+            now
+        ));
+        assert!(!TlsAlpnChallengeHandler::is_fresh(
+            now + MAX_FUTURE_CLOCK_SKEW_SECS + 1,
+            now
+        ));
+        assert!(!TlsAlpnChallengeHandler::is_fresh(u64::MAX, now));
+        assert!(!TlsAlpnChallengeHandler::is_fresh(
+            now - CHALLENGE_TTL_SECS,
+            now
+        ));
     }
 
     #[tokio::test]
@@ -679,12 +781,92 @@ mod tests {
             .expect("cleanup succeeds");
     }
 
+    #[tokio::test]
+    async fn shared_storage_cleanup_does_not_clobber_newer_challenge_from_peer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(dir.path()),
+        );
+
+        let node_a = TlsAlpnChallengeHandler::new_with_storage(Arc::clone(&backend));
+        let node_b = TlsAlpnChallengeHandler::new_with_storage(Arc::clone(&backend));
+        let reader = TlsAlpnChallengeHandler::new_with_storage(backend);
+
+        let challenge_1 = ChallengeResponse {
+            domain: "race.example.test".to_string(),
+            challenge_type: ChallengeType::TlsAlpn01,
+            token: "tok-1".to_string(),
+            key_authorization: "tok-1.thumb".to_string(),
+        };
+        let challenge_2 = ChallengeResponse {
+            domain: "race.example.test".to_string(),
+            challenge_type: ChallengeType::TlsAlpn01,
+            token: "tok-2".to_string(),
+            key_authorization: "tok-2.thumb".to_string(),
+        };
+
+        node_a.deploy(&challenge_1).await.expect("deploy 1");
+        node_b.deploy(&challenge_2).await.expect("deploy 2");
+        let expected_cert_2 = node_b
+            .resolve_cert("race.example.test")
+            .await
+            .expect("cert 2 present");
+
+        node_a.cleanup(&challenge_1).await.expect("cleanup 1");
+        let served = reader
+            .resolve_cert("race.example.test")
+            .await
+            .expect("challenge 2 must remain in shared storage");
+        assert_eq!(served.0, expected_cert_2.0);
+    }
+
+    #[tokio::test]
+    async fn shared_storage_cleanup_after_eviction_does_not_clobber_newer_challenge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(dir.path()),
+        );
+
+        let node_a = TlsAlpnChallengeHandler::new_with_storage(Arc::clone(&backend));
+        let node_b = TlsAlpnChallengeHandler::new_with_storage(Arc::clone(&backend));
+        let reader = TlsAlpnChallengeHandler::new_with_storage(backend);
+
+        let challenge_1 = ChallengeResponse {
+            domain: "evicted.example.test".to_string(),
+            challenge_type: ChallengeType::TlsAlpn01,
+            token: "tok-1".to_string(),
+            key_authorization: "tok-1.thumb".to_string(),
+        };
+        let challenge_2 = ChallengeResponse {
+            domain: "evicted.example.test".to_string(),
+            challenge_type: ChallengeType::TlsAlpn01,
+            token: "tok-2".to_string(),
+            key_authorization: "tok-2.thumb".to_string(),
+        };
+
+        node_a.deploy(&challenge_1).await.expect("deploy 1");
+        node_a.active.write().clear();
+        node_b.deploy(&challenge_2).await.expect("deploy 2");
+        let expected_cert_2 = node_b
+            .resolve_cert("evicted.example.test")
+            .await
+            .expect("cert 2 present");
+
+        node_a.cleanup(&challenge_1).await.expect("cleanup 1");
+        let served = reader
+            .resolve_cert("evicted.example.test")
+            .await
+            .expect("challenge 2 must remain after evicted peer cleanup");
+        assert_eq!(served.0, expected_cert_2.0);
+    }
+
     #[test]
     fn debug_output_redacts_private_key() {
         let stored = StoredChallengeCert {
             cert_pem: "CERT".to_string(),
             key_pem: "SUPER-SECRET-PRIVATE-KEY".to_string(),
             created_at: 42,
+            key_auth_digest: "deadbeef".to_string(),
         };
         let rendered = format!("{stored:?}");
         assert!(!rendered.contains("SUPER-SECRET-PRIVATE-KEY"));
