@@ -964,15 +964,15 @@ fn udp_listener_refuses_tcp_only_options_by_name_in_the_dsl() {
     let outbound_err = adapt_error(outbound);
     assert_eq!(
         outbound_err,
-        "Invalid argument for 'proxy': outbound `proxy_protocol` is TCP-only and is refused on a `udp/` listener"
+        "Parse/analyze error: Adapt error: Invalid argument for 'proxy': outbound `proxy_protocol` is TCP-only and is refused on a `udp/` listener"
     );
 
     let health_err = adapt_error(
-        "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n upstream udp/127.0.0.1:53\n health_check { interval 1s }\n }\n }\n }\n }\n}",
+        "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n upstream udp/127.0.0.1:53\n health_check {\n interval 1s\n }\n }\n }\n }\n }\n}",
     );
     assert_eq!(
         health_err,
-        "Invalid argument for 'proxy': `health_check` is TCP-only and is refused on a `udp/` listener"
+        "Parse/analyze error: Adapt error: Invalid argument for 'proxy': `health_check` is TCP-only and is refused on a `udp/` listener"
     );
 
     let combined_err = adapt_error(
@@ -980,7 +980,7 @@ fn udp_listener_refuses_tcp_only_options_by_name_in_the_dsl() {
     );
     assert_eq!(
         combined_err,
-        "Invalid argument for 'proxy': upstream pool and `lb_policy` are TCP-only and are refused on a `udp/` listener"
+        "Parse/analyze error: Adapt error: Invalid argument for 'proxy': upstream pool and `lb_policy` are TCP-only and are refused on a `udp/` listener"
     );
 }
 
