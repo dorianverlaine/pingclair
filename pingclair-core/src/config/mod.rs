@@ -56,7 +56,7 @@ pub use loader::ConfigLoader;
 pub use observability::{
     CompiledLogTemplate, DEFAULT_TRACE_BODY_BYTES, LogFilterTarget, LogTimeFormat,
     LogTransformConfig, MAX_TRACE_BODY_BYTES, TemplateField, TemplatePart, TraceConfig, TraceLevel,
-    parse_log_filter_field,
+    is_valid_log_dir_mode, parse_log_filter_field, parse_octal_mode,
 };
 pub use pingclair_tls::dns01::exec::blocked_exec_env_reason;
 pub use pingclair_tls::jwt::JwtAlgorithm;
