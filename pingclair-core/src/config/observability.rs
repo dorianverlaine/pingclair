@@ -117,6 +117,30 @@ pub struct TraceConfig {
     pub body_bytes: usize,
 }
 
+/// 🔢 Parses a POSIX octal permission string such as `0644`, `644`, or `0o644`.
+///
+/// Rejects empty strings, repeated `0o` prefixes, signs, non-octal digits, and
+/// values above `0o7777` so malformed permission bits fail closed instead of
+/// falling back to platform defaults.
+pub fn parse_octal_mode(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let digits = trimmed.strip_prefix("0o").unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+/// 📁 Returns `true` when `value` is a valid `LogRotation::dir_mode` setting.
+///
+/// Accepts `inherit`, `from_file`, or any octal mode accepted by
+/// [`parse_octal_mode`].
+pub fn is_valid_log_dir_mode(value: &str) -> bool {
+    matches!(value, "inherit" | "from_file") || parse_octal_mode(value).is_some()
+}
+
 /// 🔎 Canonical target parsed from one `format filter` `exclude_fields` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogFilterTarget {
@@ -930,6 +954,46 @@ mod tests {
             })
             .expect_err(&format!("{invalid:?} must be refused"));
             assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn parse_octal_mode_and_dir_mode_validate_strictly() {
+        assert_eq!(parse_octal_mode("0644"), Some(0o644));
+        assert_eq!(parse_octal_mode("644"), Some(0o644));
+        assert_eq!(parse_octal_mode("0o640"), Some(0o640));
+        assert_eq!(parse_octal_mode(" 0600 "), Some(0o600));
+        assert_eq!(parse_octal_mode("0000"), Some(0));
+        assert_eq!(parse_octal_mode("7777"), Some(0o7777));
+
+        for invalid in [
+            "",
+            "   ",
+            "0o",
+            "0o0o644",
+            "+644",
+            "-644",
+            "0844",
+            "0999",
+            "10000",
+            "0o10000",
+            "0O644",
+            "rwx",
+            "from_file",
+            "inherit",
+        ] {
+            assert_eq!(parse_octal_mode(invalid), None, "must reject {invalid:?}");
+        }
+
+        assert!(is_valid_log_dir_mode("inherit"));
+        assert!(is_valid_log_dir_mode("from_file"));
+        assert!(is_valid_log_dir_mode("0755"));
+        assert!(is_valid_log_dir_mode("0o750"));
+        for invalid in ["", "bogus", "0844", "+755", "0o0o755", "10000"] {
+            assert!(
+                !is_valid_log_dir_mode(invalid),
+                "must reject dir_mode {invalid:?}"
+            );
         }
     }
 }

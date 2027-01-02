@@ -119,3 +119,132 @@ async fn check_reload_channels(method: ReloadMethod) {
         );
     }
 }
+
+/// 🚫 Admin `POST /load` rejects malformed `LogRotation.mode`/`dir_mode` across
+/// global, channel, and site loggers and rejects an `"encode"` handler variant,
+/// leaving the running server untouched.
+#[tokio::test]
+async fn admin_load_refuses_invalid_log_rotation_modes_and_encode_handler() {
+    let mut server = TestServer::new_pingclairfile(
+        r#"
+        {
+            admin __PINGCLAIR_TEST_ADMIN_LISTEN__
+        }
+        http://__PINGCLAIR_TEST_LISTEN__ {
+            @readiness path __PINGCLAIR_TEST_READINESS_PATH__
+            respond @readiness "__PINGCLAIR_TEST_READINESS_TOKEN__"
+            respond "before"
+        }
+        "#,
+    );
+    assert!(server.wait_until_ready().await, "server failed to start");
+    let client = no_proxy_client();
+    let listen = server.address(0);
+    let admin_listen = server.admin_address.unwrap().to_string();
+
+    let cases = [
+        (
+            "site log mode",
+            serde_json::json!({
+                "admin": { "enabled": true, "listen": admin_listen },
+                "servers": [{
+                    "listen": [listen],
+                    "log": {
+                        "output": "stdout",
+                        "format": "json",
+                        "rotation": { "mode": "0844" }
+                    },
+                    "routes": [{ "path": "/*", "handler": { "type": "respond", "status": 200 } }]
+                }]
+            }),
+            "is not an octal permission",
+        ),
+        (
+            "global log mode",
+            serde_json::json!({
+                "admin": { "enabled": true, "listen": admin_listen },
+                "logging": {
+                    "default": {
+                        "output": "stdout",
+                        "format": "json",
+                        "rotation": { "mode": "+644" }
+                    }
+                },
+                "servers": [{
+                    "listen": [listen],
+                    "routes": [{ "path": "/*", "handler": { "type": "respond", "status": 200 } }]
+                }]
+            }),
+            "is not an octal permission",
+        ),
+        (
+            "channel log dir_mode",
+            serde_json::json!({
+                "admin": { "enabled": true, "listen": admin_listen },
+                "logging": {
+                    "channels": {
+                        "audit": {
+                            "output": "stderr",
+                            "format": "json",
+                            "rotation": { "dir_mode": "bogus" }
+                        }
+                    }
+                },
+                "servers": [{
+                    "listen": [listen],
+                    "routes": [{ "path": "/*", "handler": { "type": "respond", "status": 200 } }]
+                }]
+            }),
+            "dir_mode",
+        ),
+        (
+            "encode handler variant",
+            serde_json::json!({
+                "admin": { "enabled": true, "listen": admin_listen },
+                "servers": [{
+                    "listen": [listen],
+                    "routes": [{
+                        "path": "/*",
+                        "handler": {
+                            "type": "pipeline",
+                            "handlers": [
+                                {
+                                    "type": "response_replace",
+                                    "replacements": [{ "search": "a", "replace": "b" }]
+                                },
+                                { "type": "encode" }
+                            ]
+                        }
+                    }]
+                }]
+            }),
+            "unknown variant `encode`",
+        ),
+    ];
+
+    for (label, doc, expected_phrase) in cases {
+        let response = client
+            .post(server.admin_url("/load"))
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_string(&doc).unwrap())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{label} must be refused with 400, got {status}: {body}"
+        );
+        assert!(
+            body.contains(expected_phrase),
+            "{label} refusal must mention `{expected_phrase}`; got: {body}"
+        );
+    }
+
+    // 🧭 The previously running configuration must keep answering unchanged.
+    let response = client.get(server.url(0, "/check")).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "before");
+}

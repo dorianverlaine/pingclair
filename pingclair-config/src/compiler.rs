@@ -3473,7 +3473,30 @@ fn validate_log_filter_fields(context: &str, log: &LogConfig) -> CompileResult<(
     Ok(())
 }
 
-/// 📝 Validates every `format transform` template and `format filter` path across channels, sites, and L4 listeners.
+/// 🔐 Validates `LogRotation::mode` and `LogRotation::dir_mode` across DSL and Admin JSON.
+fn validate_log_rotation_modes(context: &str, log: &LogConfig) -> CompileResult<()> {
+    if let Some(mode) = &log.rotation.mode
+        && pingclair_core::config::parse_octal_mode(mode).is_none()
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "{context}: `log output file mode` `{mode}` is not an octal permission such as 0644"
+            ),
+        });
+    }
+    if let Some(dir_mode) = &log.rotation.dir_mode
+        && !pingclair_core::config::is_valid_log_dir_mode(dir_mode)
+    {
+        return Err(CompileError::InvalidServer {
+            message: format!(
+                "{context}: `log output file dir_mode` `{dir_mode}` is not an octal permission such as 0755, `inherit`, or `from_file`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 📝 Validates every `format transform` template, `format filter` path, and rotation mode across channels, sites, and L4 listeners.
 fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
     if let Some(default_log) = &config.logging.default {
         if matches!(default_log.format, CoreLogFormat::Transform(_)) {
@@ -3483,6 +3506,7 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
             });
         }
         validate_log_filter_fields("global `log`", default_log)?;
+        validate_log_rotation_modes("global `log`", default_log)?;
     }
     for (name, log) in &config.logging.channels {
         if let CoreLogFormat::Transform(cfg) = &log.format {
@@ -3492,7 +3516,9 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                 }
             })?;
         }
-        validate_log_filter_fields(&format!("log channel `{name}`"), log)?;
+        let context = format!("log channel `{name}`");
+        validate_log_filter_fields(&context, log)?;
+        validate_log_rotation_modes(&context, log)?;
     }
     for server in &config.servers {
         let label = server.name.as_deref().unwrap_or("_");
@@ -3504,7 +3530,9 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                     }
                 })?;
             }
-            validate_log_filter_fields(&format!("site `{label}` log"), log)?;
+            let context = format!("site `{label}` log");
+            validate_log_filter_fields(&context, log)?;
+            validate_log_rotation_modes(&context, log)?;
         }
         for named in &server.named_logs {
             if let CoreLogFormat::Transform(cfg) = &named.config.format {
@@ -3514,10 +3542,9 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                     }
                 })?;
             }
-            validate_log_filter_fields(
-                &format!("site `{label}` log `{}`", named.name),
-                &named.config,
-            )?;
+            let context = format!("site `{label}` log `{}`", named.name);
+            validate_log_filter_fields(&context, &named.config)?;
+            validate_log_rotation_modes(&context, &named.config)?;
         }
     }
     for (index, l4) in config.layer4.iter().enumerate() {
@@ -3529,7 +3556,9 @@ fn validate_log_formats(config: &PingclairConfig) -> CompileResult<()> {
                     }
                 })?;
             }
-            validate_log_filter_fields(&format!("layer4 listener #{} log", index + 1), log)?;
+            let context = format!("layer4 listener #{} log", index + 1);
+            validate_log_filter_fields(&context, log)?;
+            validate_log_rotation_modes(&context, log)?;
         }
     }
     Ok(())
@@ -8011,5 +8040,191 @@ mod fail_closed_handler_tests {
                 .to_string();
             assert!(error.contains("response subroute"), "{label}: {error}");
         }
+    }
+
+    /// 🔐 `validate_config` enforces `LogRotation.mode` and `dir_mode` across
+    /// every logger scope so Admin JSON `/load` cannot bypass the adapter.
+    #[test]
+    fn validate_config_rejects_malformed_log_rotation_modes_in_every_scope() {
+        let base_json = || {
+            serde_json::json!({
+                "servers": [
+                    {
+                        "name": "example.test",
+                        "listen": [":8080"],
+                        "routes": [
+                            {
+                                "path": "/*",
+                                "handler": { "type": "respond", "status": 200 }
+                            }
+                        ]
+                    }
+                ]
+            })
+        };
+
+        type ScopeSetter = (&'static str, fn(&mut serde_json::Value, serde_json::Value));
+        let scopes: [ScopeSetter; 5] = [
+            ("global `log`", |doc, rotation| {
+                doc["logging"] = serde_json::json!({
+                    "default": { "output": "stdout", "format": "json", "rotation": rotation }
+                });
+            }),
+            ("log channel `audit`", |doc, rotation| {
+                doc["logging"] = serde_json::json!({
+                    "channels": {
+                        "audit": { "output": "stderr", "format": "json", "rotation": rotation }
+                    }
+                });
+            }),
+            ("site `example.test` log", |doc, rotation| {
+                doc["servers"][0]["log"] = serde_json::json!({
+                    "output": "stdout",
+                    "format": "json",
+                    "rotation": rotation
+                });
+            }),
+            ("site `example.test` log `errors`", |doc, rotation| {
+                doc["servers"][0]["named_logs"] = serde_json::json!([
+                    {
+                        "name": "errors",
+                        "output": "stderr",
+                        "format": "json",
+                        "rotation": rotation
+                    }
+                ]);
+            }),
+            ("layer4 listener #1 log", |doc, rotation| {
+                doc["layer4"] = serde_json::json!([
+                    {
+                        "listen": ":9000",
+                        "routes": [
+                            { "upstream": "127.0.0.1:9001" }
+                        ],
+                        "log": { "output": "stdout", "format": "json", "rotation": rotation }
+                    }
+                ]);
+            }),
+        ];
+
+        for (expected_context, apply) in &scopes {
+            for bad_mode in [
+                "",
+                "0844",
+                "+644",
+                "0o0o644",
+                "10000",
+                "from_file",
+                "inherit",
+            ] {
+                let mut doc = base_json();
+                apply(&mut doc, serde_json::json!({ "mode": bad_mode }));
+                let cfg: PingclairConfig = serde_json::from_value(doc).unwrap();
+                let err = validate_config(&cfg)
+                    .expect_err(&format!("{expected_context} must reject mode `{bad_mode}`"))
+                    .to_string();
+                assert!(
+                    err.contains(expected_context) && err.contains("mode"),
+                    "{expected_context} mode `{bad_mode}`: {err}"
+                );
+            }
+
+            for bad_dir_mode in ["", "bogus", "0844", "+755", "0o0o755", "10000"] {
+                let mut doc = base_json();
+                apply(&mut doc, serde_json::json!({ "dir_mode": bad_dir_mode }));
+                let cfg: PingclairConfig = serde_json::from_value(doc).unwrap();
+                let err = validate_config(&cfg)
+                    .expect_err(&format!(
+                        "{expected_context} must reject dir_mode `{bad_dir_mode}`"
+                    ))
+                    .to_string();
+                assert!(
+                    err.contains(expected_context) && err.contains("dir_mode"),
+                    "{expected_context} dir_mode `{bad_dir_mode}`: {err}"
+                );
+            }
+
+            for good_dir_mode in ["0755", "0o750", "inherit", "from_file"] {
+                let mut doc = base_json();
+                apply(
+                    &mut doc,
+                    serde_json::json!({ "mode": "0640", "dir_mode": good_dir_mode }),
+                );
+                let cfg: PingclairConfig = serde_json::from_value(doc).unwrap();
+                validate_config(&cfg).unwrap_or_else(|err| {
+                    panic!("{expected_context} must accept dir_mode `{good_dir_mode}`: {err}")
+                });
+            }
+        }
+    }
+
+    /// 🗜️ `PingclairConfig` JSON has no `encode` handler variant or directive
+    /// order table: an explicit `"encode"` handler is rejected at decode time,
+    /// while server-level `encodings` with nested `response_replace` stays valid
+    /// because runtime execution always rewrites identity bytes before encoding.
+    #[test]
+    fn json_config_cannot_place_replace_before_an_encode_handler() {
+        let with_encode_handler = serde_json::json!({
+            "servers": [
+                {
+                    "name": "example.test",
+                    "listen": [":8080"],
+                    "routes": [
+                        {
+                            "path": "/*",
+                            "handler": {
+                                "type": "pipeline",
+                                "handlers": [
+                                    {
+                                        "type": "response_replace",
+                                        "replacements": [{ "search": "a", "replace": "b" }]
+                                    },
+                                    { "type": "encode" }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let decode_err = serde_json::from_value::<PingclairConfig>(with_encode_handler)
+            .expect_err("HandlerConfig must not accept an `encode` handler variant")
+            .to_string();
+        assert!(
+            decode_err.contains("encode"),
+            "unexpected decode error: {decode_err}"
+        );
+
+        let with_server_encodings = serde_json::json!({
+            "servers": [
+                {
+                    "name": "example.test",
+                    "listen": [":8080"],
+                    "encodings": ["gzip"],
+                    "routes": [
+                        {
+                            "path": "/*",
+                            "handler": {
+                                "type": "pipeline",
+                                "handlers": [
+                                    {
+                                        "type": "response_replace",
+                                        "replacements": [{ "search": "a", "replace": "b" }]
+                                    },
+                                    {
+                                        "type": "response_status_replace",
+                                        "search": "err",
+                                        "status_code": 503
+                                    },
+                                    { "type": "respond", "status": 200 }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let cfg: PingclairConfig = serde_json::from_value(with_server_encodings).unwrap();
+        validate_config(&cfg).expect("server-level encodings run after replace at runtime");
     }
 }

@@ -54,7 +54,7 @@ use std::sync::LazyLock;
 mod writer;
 pub use writer::flush_all;
 
-use pingclair_core::config::{LogConfig, LogFormat, LogOutput, LogRotation};
+use pingclair_core::config::{LogConfig, LogFormat, LogOutput, LogRotation, parse_octal_mode};
 
 /// 🪵 Access-log lines dropped because the writer could not keep up.
 ///
@@ -122,18 +122,6 @@ fn file_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<File>>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 🔢 Reads an octal permission string such as `0644`.
-///
-/// Returns `None` for anything unreadable; the caller then leaves the platform
-/// default in place rather than guessing, because guessing at permissions on a
-/// file full of request data is how a log ends up world-readable.
-fn parse_octal_mode(value: &str) -> Option<u32> {
-    let digits = value.trim().trim_start_matches("0o");
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
 /// 🔐 Applies a configured mode to a path that already exists.
 ///
 /// Unix only: `mode` and `dir_mode` describe POSIX permission bits, and there
@@ -142,7 +130,17 @@ fn parse_octal_mode(value: &str) -> Option<u32> {
 #[cfg(unix)]
 fn apply_mode(path: &Path, mode: Option<&String>) {
     use std::os::unix::fs::PermissionsExt;
-    let Some(mode) = mode.and_then(|value| parse_octal_mode(value)) else {
+    let Some(raw) = mode else {
+        return;
+    };
+    // 🚫 `validate_config` rejects invalid modes at load time; warn here if a
+    // caller constructed `LogRotation` directly so the skip is never silent.
+    let Some(mode) = parse_octal_mode(raw) else {
+        tracing::warn!(
+            path = %path.display(),
+            mode = %raw,
+            "🚫 Ignoring invalid configured log file mode"
+        );
         return;
     };
     if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
@@ -181,11 +179,20 @@ fn resolve_dir_mode(parent: &Path, rotation: &LogRotation) -> Option<u32> {
     }
 
     match rotation.dir_mode.as_deref()? {
-        "from_file" => rotation
-            .mode
-            .as_deref()
-            .and_then(parse_octal_mode)
-            .map(read_implies_execute),
+        "from_file" => {
+            let raw = rotation.mode.as_deref()?;
+            match parse_octal_mode(raw) {
+                Some(mode) => Some(read_implies_execute(mode)),
+                None => {
+                    tracing::warn!(
+                        path = %parent.display(),
+                        mode = %raw,
+                        "🚫 Ignoring invalid configured log file mode for dir_mode `from_file`"
+                    );
+                    None
+                }
+            }
+        }
         // 🧭 The nearest existing ancestor, since the directory being created
         // has no permissions of its own to copy yet.
         "inherit" => {
@@ -198,7 +205,17 @@ fn resolve_dir_mode(parent: &Path, rotation: &LogRotation) -> Option<u32> {
             }
             None
         }
-        explicit => parse_octal_mode(explicit),
+        explicit => {
+            let parsed = parse_octal_mode(explicit);
+            if parsed.is_none() {
+                tracing::warn!(
+                    path = %parent.display(),
+                    dir_mode = %explicit,
+                    "🚫 Ignoring invalid configured log directory mode"
+                );
+            }
+            parsed
+        }
     }
 }
 

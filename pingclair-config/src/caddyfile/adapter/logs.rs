@@ -100,16 +100,12 @@ fn parse_transform_format(
 /// by everyone on the box while the configuration says it is not. Failing at
 /// load time is the only point where the operator can still see it.
 fn parse_octal_permissions(directive: &str, value: &str) -> Result<u32, AdapterError> {
-    let digits = value.trim().trim_start_matches("0o");
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-        .ok_or_else(|| {
-            AdapterError::InvalidArgument(
-                format!("log output file {directive}"),
-                format!("`{value}` is not an octal permission such as 0644"),
-            )
-        })
+    pingclair_core::config::parse_octal_mode(value).ok_or_else(|| {
+        AdapterError::InvalidArgument(
+            format!("log output file {directive}"),
+            format!("`{value}` is not an octal permission such as 0644"),
+        )
+    })
 }
 
 pub(super) fn adapt_log_block(block: Block) -> Result<LogBlock, AdapterError> {
@@ -461,8 +457,13 @@ pub(super) fn parse_caddy_roll_block(
             // the filesystem at open time, not on what the configuration said.
             "dir_mode" => {
                 let value = r.args.first().cloned().unwrap_or_default();
-                if !matches!(value.as_str(), "inherit" | "from_file") {
-                    parse_octal_permissions("dir_mode", &value)?;
+                if !pingclair_core::config::is_valid_log_dir_mode(&value) {
+                    return Err(AdapterError::InvalidArgument(
+                        "log output file dir_mode".into(),
+                        format!(
+                            "`{value}` is not an octal permission such as 0755, `inherit`, or `from_file`"
+                        ),
+                    ));
                 }
                 rotation.dir_mode = Some(value);
             }

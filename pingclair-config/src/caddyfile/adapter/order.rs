@@ -238,6 +238,11 @@ impl DirectiveOrder {
     }
 
     /// 🛡️ Ensures neither `replace` nor `replace_status` is ordered ahead of `encode`.
+    ///
+    /// 📌 This invariant lives only in the Caddyfile adapter because
+    /// `PingclairConfig` carries no directive-order table and no `encode`
+    /// handler variant; server-level `encodings` always wraps after `replace`
+    /// and `replace_status` rewrite uncompressed identity bytes on H1/H2 and H3.
     pub(super) fn validate_replace_after_encode(&self) -> Result<(), AdapterError> {
         if self.rank("replace") < self.rank("encode")
             || self.rank("replace_status") < self.rank("encode")
