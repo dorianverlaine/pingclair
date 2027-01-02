@@ -334,6 +334,10 @@ mod upstream_write_timeout;
 #[path = "integration/h2_body_stall.rs"]
 mod h2_body_stall;
 
+// 🌐 HTTP/2 upstream `103 Early Hints` forwarded before the final response (#466).
+#[path = "integration/h2_upstream_early_hints.rs"]
+mod h2_upstream_early_hints;
+
 // 🍪 Several `Cookie` field lines read as one cookie-string.
 #[path = "integration/cookie_fold.rs"]
 mod cookie_fold;

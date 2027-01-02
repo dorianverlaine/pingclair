@@ -1,0 +1,50 @@
+diff --git a/src/proxy_h2.rs b/src/proxy_h2.rs
+index 3842d19c..24324794 100644
+--- a/src/proxy_h2.rs
++++ b/src/proxy_h2.rs
+@@ -1112,0 +1113,2 @@ where
++const MAX_INFORMATIONAL_RESPONSES: usize = 32;
++
+@@ -1119,6 +1121,36 @@ pub(crate) async fn pipe_up_to_down_response(
+-    client
+-        .read_response_header()
+-        .await
+-        .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
+-
+-    let resp_header = Box::new(client.response_header().expect("just read").clone());
++    let mut informational_count = 0usize;
++    let resp_header = loop {
++        client
++            .read_response_header()
++            .await
++            .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
++
++        let resp_header = Box::new(client.response_header().expect("just read").clone());
++        if resp_header.status.is_informational() {
++            // RFC 9113 sections 8.1 and 8.6 forbid 101 Switching Protocols on HTTP/2.
++            if resp_header.status == StatusCode::SWITCHING_PROTOCOLS {
++                return Error::e_explain(
++                    H2Error,
++                    "received forbidden 101 Switching Protocols from h2 upstream",
++                )
++                .map_err(|e| e.into_up());
++            }
++            if informational_count >= MAX_INFORMATIONAL_RESPONSES {
++                return Error::e_explain(
++                    H2Error,
++                    "too many informational responses from h2 upstream",
++                )
++                .map_err(|e| e.into_up());
++            }
++            informational_count += 1;
++            let send_result = tx.send(HttpTask::Header(resp_header, false)).await;
++            if send_result.is_err()
++                && PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire))
++            {
++                return Ok(());
++            }
++            send_result.or_err(InternalError, "sending h2 informational headers to pipe")?;
++            continue;
++        }
++        break resp_header;
++    };

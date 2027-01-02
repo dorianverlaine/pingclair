@@ -1,6 +1,6 @@
 # 🪝 Pingora core minimal patches
 
-This directory contains the published **pingora-core 0.9.1** crate with five
+This directory contains the published **pingora-core 0.9.1** crate with six
 narrow runtime patches:
 
 1. **`274-upgrade-half-close.patch`** (`src/protocols/http/v1/client.rs`):
@@ -53,9 +53,21 @@ narrow runtime patches:
    of silently discarding chunked request trailers (#257). Submitted upstream
    as `https://github.com/cloudflare/pingora/pull/1267` for
    `https://github.com/cloudflare/pingora/issues/1266`.
+6. **`466-h2-client-informational-response.patch`**
+   (`src/protocols/http/client.rs`, `src/protocols/http/v2/client.rs`):
+   Reads HTTP/2 informational (`1xx`) responses in
+   `Http2Session::read_response_header` via `ResponseFuture::poll_informational`
+   (leaving `resp_fut` intact and `response_body_reader` empty until the final
+   response header arrives, and keeping `poll_read_response_header` final-only).
+   Rejects forbidden `101 Switching Protocols` on HTTP/2 (RFC 9113 §8.1 / §8.6)
+   with `H2Error` and rejects `Content-Length` on `1xx` responses
+   (RFC 9110 §8.6) with `InvalidHTTPHeader`, resetting and clearing the stream
+   handles (#466). Submitted upstream as
+   `https://github.com/cloudflare/pingora/pull/1268` (related to
+   `https://github.com/cloudflare/pingora/issues/1170`).
 
 `UPSTREAM.json` records the registry archive checksum and upstream base.
-Apply all five patches in order from the extracted crate root with:
+Apply all six patches in order from the extracted crate root with:
 
 ```bash
 git apply --unidiff-zero 274-upgrade-half-close.patch
@@ -63,6 +75,7 @@ git apply --unidiff-zero 346-peer-disable-reuse.patch
 git apply --unidiff-zero 207-h2-informational-response.patch
 git apply --unidiff-zero 296-h1-content-length-flush.patch
 git apply --unidiff-zero 257-h1-reject-trailers.patch
+git apply --unidiff-zero 466-h2-client-informational-response.patch
 ```
 
 The real-binary regressions are `pingclair/tests/integration/websocket_upgrade.rs`
@@ -70,8 +83,9 @@ The real-binary regressions are `pingclair/tests/integration/websocket_upgrade.r
 `test_early_hints_reach_an_h2_client_before_the_final_response` in
 `pingclair/tests/integration.rs` (#207),
 `test_known_length_text_plain_body_streams_per_chunk_with_content_length_intact`
-in `pingclair/tests/integration/rfc_conformance/parity.rs` (#296), and
+in `pingclair/tests/integration/rfc_conformance/parity.rs` (#296),
 `test_undeclared_request_trailer_is_not_silently_dropped` in
-`pingclair/tests/integration/rfc_conformance/parity.rs` (#257).
+`pingclair/tests/integration/rfc_conformance/parity.rs` (#257), and
+`pingclair/tests/integration/h2_upstream_early_hints.rs` (#466).
 Remove this directory and its workspace exclusion, `[patch.crates-io]` entry,
-and audit provenance when a published Pingora release contains all five fixes.
+and audit provenance when a published Pingora release contains all six fixes.

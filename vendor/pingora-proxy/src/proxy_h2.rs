@@ -1110,18 +1110,50 @@ where
     }
 }
 
+const MAX_INFORMATIONAL_RESPONSES: usize = 32;
+
 /* Read response header, body and trailer from h2 upstream and send them to tx */
 pub(crate) async fn pipe_up_to_down_response(
     client: &mut Http2Session,
     tx: mpsc::Sender<HttpTask>,
     pipe_state: Arc<AtomicU8>,
 ) -> Result<()> {
-    client
-        .read_response_header()
-        .await
-        .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
+    let mut informational_count = 0usize;
+    let resp_header = loop {
+        client
+            .read_response_header()
+            .await
+            .map_err(|e| e.into_up())?; // should we send the error as an HttpTask?
 
-    let resp_header = Box::new(client.response_header().expect("just read").clone());
+        let resp_header = Box::new(client.response_header().expect("just read").clone());
+        if resp_header.status.is_informational() {
+            // RFC 9113 sections 8.1 and 8.6 forbid 101 Switching Protocols on HTTP/2.
+            if resp_header.status == StatusCode::SWITCHING_PROTOCOLS {
+                return Error::e_explain(
+                    H2Error,
+                    "received forbidden 101 Switching Protocols from h2 upstream",
+                )
+                .map_err(|e| e.into_up());
+            }
+            if informational_count >= MAX_INFORMATIONAL_RESPONSES {
+                return Error::e_explain(
+                    H2Error,
+                    "too many informational responses from h2 upstream",
+                )
+                .map_err(|e| e.into_up());
+            }
+            informational_count += 1;
+            let send_result = tx.send(HttpTask::Header(resp_header, false)).await;
+            if send_result.is_err()
+                && PipeState::is_downstream_complete(pipe_state.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
+            send_result.or_err(InternalError, "sending h2 informational headers to pipe")?;
+            continue;
+        }
+        break resp_header;
+    };
 
     match client.check_response_end_or_error() {
         Ok(eos) => {
