@@ -1,0 +1,131 @@
+diff --git a/src/protocols/http/v1/body.rs b/src/protocols/http/v1/body.rs
+index ff777cbc..a0ec1955 100644
+--- a/src/protocols/http/v1/body.rs
++++ b/src/protocols/http/v1/body.rs
+@@ -1317,3 +1317,3 @@ impl BodyWriter {
+-    // But it hurts real time communication
+-    // So we only allow buffering when the body size is known ahead, which is less likely
+-    // to be real time interaction
++    // But it hurts real time communication: the peer may be waiting on each chunk
++    // even when the body size is known ahead (slow downloads, streamed files), so
++    // every body mode flushes after each write.
+@@ -1367,3 +1367 @@ impl BodyWriter {
+-                        if self.finished() {
+-                            stream.flush().await.or_err(WriteError, "flushing body")?;
+-                        }
++                        stream.flush().await.or_err(WriteError, "flushing body")?;
+@@ -1768 +1766 @@ impl BodyWriter {
+-    /// and flushes at end.
++    /// and flushes after each write.
+@@ -1821,7 +1819,3 @@ impl BodyWriter {
+-                    if written + bytes_written >= total {
+-                        // All content-length bytes written, flush needed
+-                        self.send_body_state.write_state = WriteState::Flushing(bytes_written);
+-                    } else {
+-                        // More bytes to come, no flush needed
+-                        self.send_body_state.write_state = WriteState::Done(bytes_written);
+-                    }
++                    // Flush after every write, not just the last one: the peer
++                    // may be waiting on this chunk even if more bytes are coming.
++                    self.send_body_state.write_state = WriteState::Flushing(bytes_written);
+@@ -4064,0 +4059,87 @@ mod test_body_task_api {
++    // Regression test for #1143: a content-length body written in multiple
++    // chunks must flush after every chunk, not only when the last byte is
++    // written. Otherwise a slow upstream's early chunks sit in the write
++    // buffer and the downstream client stalls.
++    // Async write_body() path.
++    #[tokio::test]
++    async fn content_length_write_body_flushes_each_chunk() {
++        init_log();
++
++        let chunk1 = b"Hello";
++        let chunk2 = b"World";
++        let total_len = chunk1.len() + chunk2.len();
++
++        let mock_io = Builder::new().write(chunk1).write(chunk2).build();
++        let (mut flush_mock, flush_count) = FlushTrackingMock::new(mock_io);
++
++        let mut body_writer = BodyWriter::new();
++        body_writer.init_content_length(total_len);
++
++        let result = body_writer
++            .write_body(&mut flush_mock, chunk1)
++            .await
++            .unwrap();
++        assert_eq!(result, Some(chunk1.len()));
++        assert!(!body_writer.finished());
++        assert_eq!(
++            FlushTrackingMock::flush_count(&flush_count),
++            1,
++            "First content-length chunk should flush even though more bytes are coming"
++        );
++
++        let result = body_writer
++            .write_body(&mut flush_mock, chunk2)
++            .await
++            .unwrap();
++        assert_eq!(result, Some(chunk2.len()));
++        assert!(body_writer.finished());
++        assert_eq!(
++            FlushTrackingMock::flush_count(&flush_count),
++            2,
++            "Final content-length chunk should flush as well"
++        );
++    }
++
++    // Regression test for #1143, cancel-safe task path
++    // (send_body_task + write_current_body_task).
++    #[tokio::test]
++    async fn content_length_body_task_flushes_each_chunk() {
++        init_log();
++
++        let chunk1 = b"Hello";
++        let chunk2 = b"World";
++        let total_len = chunk1.len() + chunk2.len();
++
++        let mock_io = Builder::new().write(chunk1).write(chunk2).build();
++        let (mut flush_mock, flush_count) = FlushTrackingMock::new(mock_io);
++
++        let mut body_writer = BodyWriter::new();
++        body_writer.init_content_length(total_len);
++
++        body_writer.send_body_task(Bytes::from_static(chunk1), None);
++        let result = body_writer
++            .write_current_body_task(&mut flush_mock)
++            .await
++            .unwrap();
++        assert_eq!(result, Some(chunk1.len()));
++        assert!(!body_writer.finished());
++        assert_eq!(
++            FlushTrackingMock::flush_count(&flush_count),
++            1,
++            "First content-length chunk should flush even though more bytes are coming"
++        );
++
++        body_writer.send_body_task(Bytes::from_static(chunk2), None);
++        let result = body_writer
++            .write_current_body_task(&mut flush_mock)
++            .await
++            .unwrap();
++        assert_eq!(result, Some(chunk2.len()));
++        assert!(body_writer.finished());
++        assert_eq!(
++            FlushTrackingMock::flush_count(&flush_count),
++            2,
++            "Final content-length chunk should flush as well"
++        );
++    }
++
+@@ -4066,3 +4147,3 @@ mod test_body_task_api {
+-    // content-length body in multiple chunks. Each intermediate chunk
+-    // does not trigger a flush; the body_mode must still accumulate
+-    // bytes correctly so that finish_task succeeds.
++    // content-length body in multiple chunks. Each chunk flushes; the
++    // body_mode must still accumulate bytes correctly so that
++    // finish_task succeeds.
+@@ -4077 +4158 @@ mod test_body_task_api {
+-        // Mock expects both writes; the final write triggers a flush internally
++        // Mock expects both writes; each write triggers a flush internally
+@@ -4083 +4164 @@ mod test_body_task_api {
+-        // Write first chunk (intermediate, no flush expected)
++        // Write first chunk (intermediate)

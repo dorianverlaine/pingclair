@@ -592,17 +592,17 @@ struct NegotiatedUpstreamAlpn(Vec<u8>);
 
 // MARK: - Proxy State
 
-/// Whether a route's `flush_interval` means "forward each chunk downstream
+/// 🌊 Whether a route's `flush_interval` means "forward each chunk downstream
 /// as soon as it arrives from upstream" (configured as `-1`).
 ///
 /// Positive `flush_interval` values are deliberately not implemented as a
-/// timer: Pingora 0.9.0 has no timed downstream flush mechanism (the
+/// timer: Pingora 0.9.1 has no timed downstream flush mechanism (the
 /// `Option<Duration>` returned by its body filters is a *delay* before
-/// forwarding, not a flush schedule), and its transport layer already
-/// flushes every chunk for unknown-length bodies (see the buffering note in
-/// pingora-core `v1/body.rs`: buffering is only allowed when the body size
-/// is known ahead). Immediate mode therefore only needs to disable anything
-/// on our side that would hold chunks back — today that is response gzip.
+/// forwarding, not a flush schedule), and our patched `pingora-core` HTTP/1
+/// writer flushes after every written chunk across all body modes, including
+/// `Content-Length` (#296). Immediate mode therefore keeps response
+/// compression, cache storage, and short request timeouts out of the way while
+/// preserving the origin's declared `Content-Length`.
 pub fn wants_immediate_flush(flush_interval: Option<i64>) -> bool {
     flush_interval == Some(-1)
 }
@@ -3235,18 +3235,6 @@ impl PingclairProxy {
         // headers/timeouts are picked up, matching how ProxyState::new sets
         // up its load balancer.
         find_reverse_proxy_config(&route.handler)
-    }
-
-    /// 🔀 The proxy the request actually reached, falling back to the route's
-    /// first proxy only for phases that run before handler dispatch.
-    fn request_proxy_config<'a>(&self, ctx: &'a RequestContext) -> Option<&'a ReverseProxyConfig> {
-        let state = ctx.state.as_ref()?;
-        ctx.proxy_index
-            .and_then(|proxy_index| state.proxy_config_at(proxy_index))
-            .or_else(|| {
-                ctx.route_index
-                    .and_then(|route_index| self.get_proxy_config(state, route_index))
-            })
     }
 
     /// 🔁 Borrows a route's retry predicate tree, or the shared default.
@@ -9832,38 +9820,13 @@ impl ProxyHttp for PingclairProxy {
             }
         }
 
-        // 🌊 Pingora's HTTP/1 writer flushes a known-length body only once the
-        // body ends, so a bounded event stream that declares its length sits
-        // in the buffer until it is over and reaches the client in one lump
-        // (#247). A stream can drop the length instead: chunked framing (1.1)
-        // and close-delimited framing (1.0) are both flushed per chunk, and
-        // neither loses a byte. Only responses whose whole point is immediacy
-        // pay that trade — `Content-Type: text/event-stream`, or a route that
-        // asked for `flush_interval -1` — and only when a body is coming.
-        let immediate_stream = upstream_response
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(is_streaming_content_type)
-            || self
-                .request_proxy_config(ctx)
-                .is_some_and(|config| wants_immediate_flush(config.flush_interval));
+        // 🌊 The vendored `pingora-core` HTTP/1 writer flushes every body chunk
+        // across all framing modes, including `Content-Length` (#296), so
+        // known-length streams keep their declared length intact instead of
+        // dropping it to chunked encoding.
         let body_is_coming = session.req_header().method != http::Method::HEAD
             && crate::http_policy::ResponseContent::for_status(upstream_response.status.as_u16())
                 .has_body();
-        if immediate_stream
-            && body_is_coming
-            && upstream_response
-                .headers
-                .contains_key(http::header::CONTENT_LENGTH)
-        {
-            upstream_response.remove_header(&http::header::CONTENT_LENGTH);
-            if session.req_header().version == http::Version::HTTP_10 {
-                // 🧾 A 1.0 client cannot be chunked; the close delimits it,
-                // and `do_write_until_close_body` flushes every chunk.
-                session.as_mut().set_keepalive(None);
-            }
-        }
 
         // 🌊 A lengthless HTTP/1.1 body needs chunked framing: pingora frames
         // a response whose head declares neither `Content-Length` nor
