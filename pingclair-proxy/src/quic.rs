@@ -5607,6 +5607,18 @@ async fn handle_request_inner(
                             if file.vary_accept {
                                 crate::response_encoding::vary_map_on_accept(&mut hdrs);
                             }
+                            let body = if header.method == http::Method::HEAD
+                                && file.content.is_empty()
+                                && let Some(len) = file
+                                    .content_length
+                                    .to_str()
+                                    .ok()
+                                    .and_then(|value| value.parse::<u64>().ok())
+                            {
+                                H3LocalBody::Head(len)
+                            } else {
+                                H3LocalBody::Bytes(file.content)
+                            };
                             send_h3_local_response(
                                 resp_tx,
                                 stream_id,
@@ -5618,7 +5630,7 @@ async fn handle_request_inner(
                                 response_handlers.as_deref(),
                                 status_for(file.status),
                                 hdrs,
-                                H3LocalBody::Bytes(file.content),
+                                body,
                                 response_policy,
                                 request_id,
                                 request_deadline,
@@ -8953,6 +8965,9 @@ fn transform_h3_chunk(
 /// 🌊 A local HTTP/3 body that stays bounded while response policy runs.
 enum H3LocalBody {
     Bytes(Bytes),
+    /// 🤐 Headers-only `HEAD` response carrying the declared representation
+    /// or range window byte length without holding body bytes.
+    Head(u64),
     /// 📂 Boxed: `StreamingFile` carries a file handle and its response
     /// metadata, and the bytes variant should not pay for that in padding.
     File(Box<pingclair_static::StreamingFile>),
@@ -9095,6 +9110,7 @@ async fn send_h3_local_response(
     headers.remove("content-length");
     let content_length = match &body {
         H3LocalBody::Bytes(bytes) => bytes.len() as u64,
+        H3LocalBody::Head(len) => *len,
         H3LocalBody::File(stream) => stream.content_length(),
     };
     // 🧊 Only a status that carries content gets a length measured from the
@@ -9123,6 +9139,8 @@ async fn send_h3_local_response(
                     status = code;
                 }
             }
+            // 🤐 A `HEAD` response has no body bytes to scan for status overrides.
+            H3LocalBody::Head(_) => {}
             H3LocalBody::File(stream) => loop {
                 match stream
                     .read_chunk()
@@ -9188,6 +9206,7 @@ async fn send_h3_local_response(
         || !ResponseContent::for_status(status).has_body()
         || match &body {
             H3LocalBody::Bytes(bytes) => bytes.is_empty(),
+            H3LocalBody::Head(_) => true,
             H3LocalBody::File(_) => false,
         };
     let mut rewriter = build_h3_rewriter(
@@ -9232,7 +9251,7 @@ async fn send_h3_local_response(
         || (content_length == 0
             && rewriter.is_none()
             && encoder.is_none()
-            && matches!(&body, H3LocalBody::Bytes(_)));
+            && matches!(&body, H3LocalBody::Bytes(_) | H3LocalBody::Head(_)));
     send_headers(resp_tx, stream_id, h3_headers, header_ends_stream).await;
 
     // 🤐 The worker would discard these bytes for `HEAD` anyway; returning
@@ -9250,6 +9269,9 @@ async fn send_h3_local_response(
                 send_body(resp_tx, stream_id, Bytes::new(), true).await;
             }
         }
+        // 🤐 Unreachable because `bodiless` already ends the stream above,
+        // kept explicit to avoid a wildcard arm over `H3LocalBody`.
+        H3LocalBody::Head(_) => return Ok(()),
         H3LocalBody::File(mut stream) => {
             for chunk in prefetched_file_chunks {
                 if let Some(out) =

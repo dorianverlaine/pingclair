@@ -898,6 +898,7 @@ async fn s3_filesystem_head_never_issues_get_object_requests() {
 
     let root = PathBuf::from("/");
     let server = FileServer::new(FileServerConfig {
+        hide: HidePolicy::new(&["*.secret".to_string()], &root),
         root,
         backend: Arc::new(s3.filesystem("site", Duration::from_secs(5))),
         compress: true,
@@ -905,6 +906,10 @@ async fn s3_filesystem_head_never_issues_get_object_requests() {
         etag_file_extensions: Vec::new(),
         ..FileServerConfig::default()
     });
+    s3.insert(
+        "site/hidden.secret",
+        MockObject::plain(b"top-secret".to_vec()),
+    );
     let empty_headers = HeaderMap::new();
 
     // Small buffered object: HEAD must emit complete headers with zero object GETs.
@@ -1104,6 +1109,41 @@ async fn s3_filesystem_head_never_issues_get_object_requests() {
     ));
     assert_eq!(count_object_gets(&s3), 0);
 
+    // Conditional HEAD with mismatched If-Match -> 412 Precondition Failed, zero object GETs.
+    let mut im_headers = HeaderMap::new();
+    im_headers.insert("if-match", HeaderValue::from_static("\"stale-etag\""));
+    s3.requests.lock().unwrap().clear();
+    assert!(matches!(
+        server
+            .serve_auto(
+                "/hello.txt",
+                "/hello.txt",
+                FileRequest::new(&Method::HEAD, &im_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        ServedResponse::PreconditionFailed
+    ));
+    assert_eq!(count_object_gets(&s3), 0);
+
+    // Hidden object HEAD -> None (404) without touching S3 at all.
+    s3.requests.lock().unwrap().clear();
+    assert!(
+        server
+            .serve_auto(
+                "/hidden.secret",
+                "/hidden.secret",
+                FileRequest::new(&Method::HEAD, &empty_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(s3.requests.lock().unwrap().is_empty());
+
     // Precompressed small sidecar HEAD and matching GET.
     s3.requests.lock().unwrap().clear();
     let ServedResponse::Buffered(head_gz) = server
@@ -1130,6 +1170,10 @@ async fn s3_filesystem_head_never_issues_get_object_requests() {
     assert_eq!(
         head_gz.content_type,
         HeaderValue::from_static("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        head_gz.etag,
+        Some(HeaderValue::from_static("\"asset-gz-etag-sidecar-gzip\""))
     );
 
     let ServedResponse::Buffered(get_gz) = server
@@ -1176,6 +1220,49 @@ async fn s3_filesystem_head_never_issues_get_object_requests() {
         head_big_gz.content_range.as_deref(),
         Some("bytes 0-9/307200")
     );
+    assert_eq!(
+        head_big_gz.etag,
+        Some(HeaderValue::from_static(
+            "\"big-asset-gz-etag-sidecar-gzip\""
+        ))
+    );
+
+    // Control ranged GET on the large sidecar returns the matching bytes and headers.
+    let resp = server
+        .serve_auto(
+            "/big-asset.bin",
+            "/big-asset.bin",
+            FileRequest::new(&Method::GET, &sidecar_range),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ServedResponse::Stream(mut big_gz_stream) = resp else {
+        panic!("expected streaming GET response for large precompressed sidecar");
+    };
+    assert_eq!(big_gz_stream.status, 206);
+    assert_eq!(big_gz_stream.content_length, head_big_gz.content_length);
+    assert_eq!(
+        big_gz_stream
+            .content_range
+            .as_ref()
+            .and_then(|v| v.to_str().ok()),
+        head_big_gz.content_range.as_deref()
+    );
+    assert_eq!(
+        big_gz_stream
+            .content_encoding
+            .as_ref()
+            .and_then(|v| v.to_str().ok()),
+        head_big_gz.content_encoding.as_deref()
+    );
+    assert_eq!(big_gz_stream.etag, head_big_gz.etag);
+    let mut big_gz_slice = Vec::new();
+    while let Some(chunk) = big_gz_stream.read_chunk().await.unwrap() {
+        big_gz_slice.extend_from_slice(&chunk);
+    }
+    assert_eq!(big_gz_slice, &big_gz_bytes[..10]);
 
     // Dynamic compression HEAD on cold cache falls back to identity without GET.
     s3.requests.lock().unwrap().clear();

@@ -708,7 +708,10 @@ impl FileServer {
         // `GET` whose body would be discarded. On a cold compression cache this
         // answers with the identity representation so every header stays
         // self-consistent without reading or compressing the object (RFC 9110
-        // §9.3.2).
+        // §9.3.2); a conditional `If-None-Match` with the compressed tag is
+        // already evaluated against `selected_etag` above, while a plain
+        // cold-cache `HEAD` deliberately trades matching the future compressed
+        // `ETag` for zero `GET` object reads.
         if request.is_head() {
             return Ok(Some(ServedResponse::Buffered(ServedFile {
                 content: Bytes::new(),

@@ -16877,3 +16877,7 @@ mod shorthand_placeholders;
 // 🧪 Shared HTTP/1.1, HTTP/2, and HTTP/3 conformance matrix (#462, #469).
 #[path = "integration/protocol_matrix.rs"]
 mod protocol_matrix;
+
+// 🤐 Wire-level H1/H2 `HEAD` preservation for S3 named filesystems (#464).
+#[path = "integration/s3_head.rs"]
+mod s3_head;
