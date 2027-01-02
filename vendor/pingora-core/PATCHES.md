@@ -1,6 +1,6 @@
 # 🪝 Pingora core minimal patches
 
-This directory contains the published **pingora-core 0.9.1** crate with four
+This directory contains the published **pingora-core 0.9.1** crate with five
 narrow runtime patches:
 
 1. **`274-upgrade-half-close.patch`** (`src/protocols/http/v1/client.rs`):
@@ -41,22 +41,37 @@ narrow runtime patches:
    not stall in the stream write buffer until the last byte (#296). Backported
    from upstream `https://github.com/cloudflare/pingora/pull/1147` for
    `https://github.com/cloudflare/pingora/issues/1143`.
+5. **`257-h1-reject-trailers.patch`** (`src/protocols/http/v1/body.rs`,
+   `src/protocols/http/v1/server.rs`, `src/protocols/http/server.rs`):
+   Adds `UNSUPPORTED_TRAILER` (`ErrorType::new("UnsupportedTrailer")`) and an
+   opt-in `set_reject_trailers(&mut self, reject: bool)` knob (default `false`,
+   preserving legacy discard behavior; no-op for H2/Subrequest/Custom). When
+   enabled and `parse_trailers_end` encounters a non-CRLF byte at an even
+   `end_read` offset (leaving fragmented `0\r\n`, `\r`, `\n` terminators
+   unaffected), it transitions `body_state` to `ParseState::Done(read)` and
+   returns `UNSUPPORTED_TRAILER` so callers can fail closed with `501` instead
+   of silently discarding chunked request trailers (#257). Submitted upstream
+   as `https://github.com/cloudflare/pingora/pull/1267` for
+   `https://github.com/cloudflare/pingora/issues/1266`.
 
 `UPSTREAM.json` records the registry archive checksum and upstream base.
-Apply all four patches in order from the extracted crate root with:
+Apply all five patches in order from the extracted crate root with:
 
 ```bash
 git apply --unidiff-zero 274-upgrade-half-close.patch
 git apply --unidiff-zero 346-peer-disable-reuse.patch
 git apply --unidiff-zero 207-h2-informational-response.patch
 git apply --unidiff-zero 296-h1-content-length-flush.patch
+git apply --unidiff-zero 257-h1-reject-trailers.patch
 ```
 
 The real-binary regressions are `pingclair/tests/integration/websocket_upgrade.rs`
 (#274), `pingclair/tests/integration/http_proxy_protocol.rs` (#346),
 `test_early_hints_reach_an_h2_client_before_the_final_response` in
-`pingclair/tests/integration.rs` (#207), and
+`pingclair/tests/integration.rs` (#207),
 `test_known_length_text_plain_body_streams_per_chunk_with_content_length_intact`
-in `pingclair/tests/integration/rfc_conformance/parity.rs` (#296).
+in `pingclair/tests/integration/rfc_conformance/parity.rs` (#296), and
+`test_undeclared_request_trailer_is_not_silently_dropped` in
+`pingclair/tests/integration/rfc_conformance/parity.rs` (#257).
 Remove this directory and its workspace exclusion, `[patch.crates-io]` entry,
-and audit provenance when a published Pingora release contains all four fixes.
+and audit provenance when a published Pingora release contains all five fixes.
