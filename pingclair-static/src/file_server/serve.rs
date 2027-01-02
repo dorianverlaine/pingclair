@@ -562,6 +562,26 @@ impl FileServer {
                 window_start,
                 window_length
             );
+            // 🤐 A `HEAD` request already has the sidecar's length, validator,
+            // encoding, and range headers from metadata, so returning here
+            // avoids opening the object body (and triggering a remote `GET` on
+            // S3).
+            if request.is_head() {
+                return Ok(Some(ServedResponse::Buffered(ServedFile {
+                    content: Bytes::new(),
+                    content_type: meta.content_type.clone(),
+                    content_length: HeaderValue::from(window_length),
+                    path: file_path,
+                    status,
+                    content_range,
+                    last_modified: meta.last_modified.clone(),
+                    etag: sidecar_etag,
+                    content_encoding: Some(encoding.to_string()),
+                    vary_accept_encoding: self.config.varies_by_accept_encoding(),
+                    vary_accept: false,
+                    accept_ranges: sidecar_meta.accept_ranges,
+                })));
+            }
             // 🌊 A sidecar's bytes on disk *are* the response body, so a large
             // one never needed to be in memory. Reading it whole — which this
             // used to do unconditionally — made a 500 MB `.br` a 500 MB
@@ -659,7 +679,11 @@ impl FileServer {
                     file_path.display()
                 );
                 return Ok(Some(ServedResponse::Buffered(ServedFile {
-                    content: cached,
+                    content: if request.is_head() {
+                        Bytes::new()
+                    } else {
+                        cached
+                    },
                     content_type: meta.content_type.clone(),
                     content_length,
                     path: file_path,
@@ -676,6 +700,33 @@ impl FileServer {
                     accept_ranges: meta.accept_ranges,
                 })));
             }
+        }
+
+        // 🤐 A `HEAD` request needs only metadata, validators, and lengths.
+        // Returning here skips both `open_stream_window` and
+        // `read_and_maybe_compress` so remote backends such as S3 never issue a
+        // `GET` whose body would be discarded. On a cold compression cache this
+        // answers with the identity representation so every header stays
+        // self-consistent without reading or compressing the object (RFC 9110
+        // §9.3.2).
+        if request.is_head() {
+            return Ok(Some(ServedResponse::Buffered(ServedFile {
+                content: Bytes::new(),
+                content_type: meta.content_type.clone(),
+                content_length: HeaderValue::from(length),
+                path: file_path,
+                status,
+                content_range,
+                last_modified: meta.last_modified.clone(),
+                etag: meta
+                    .etags
+                    .as_ref()
+                    .map(|tags| tags.for_coding(None).clone()),
+                content_encoding: None,
+                vary_accept_encoding: self.config.varies_by_accept_encoding(),
+                vary_accept: false,
+                accept_ranges: meta.accept_ranges,
+            })));
         }
 
         // 🌊 Streaming branch: any large response that is not being compressed

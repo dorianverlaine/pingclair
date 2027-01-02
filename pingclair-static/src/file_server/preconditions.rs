@@ -106,6 +106,11 @@ impl<'a> FileRequest<'a> {
         matches!(*self.method, Method::GET | Method::HEAD)
     }
 
+    /// 🤐 Whether this request asks for headers without a response body.
+    pub(super) fn is_head(&self) -> bool {
+        *self.method == Method::HEAD
+    }
+
     /// 🕳️ Whether the request carries any precondition at all.
     fn has_preconditions(&self) -> bool {
         [
