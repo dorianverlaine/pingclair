@@ -72,7 +72,7 @@ use crate::client_auth::{
 };
 use crate::connection_filter::PingclairConnectionFilter;
 use crate::http_policy::{
-    CorsDecision, ResponseContent, ResponseHeaderPolicy, authority_host, evaluate_cors,
+    BytePacer, CorsDecision, ResponseContent, ResponseHeaderPolicy, authority_host, evaluate_cors,
     resolve_request_id, rewrite_uri, strip_path_prefix,
 };
 use crate::server::{
@@ -103,29 +103,6 @@ const RESP_CHANNEL_CAPACITY: usize = 32;
 
 /// Read size for draining request bodies out of quiche.
 const BODY_CHUNK_SIZE: usize = 16 * 1024;
-
-/// 🚦 Paces one H3 body stream without retaining any body chunk.
-struct StreamPacer {
-    rate: u64,
-    bytes: u64,
-    started: Instant,
-}
-
-impl StreamPacer {
-    fn new(rate: u64) -> Self {
-        Self {
-            rate,
-            bytes: 0,
-            started: Instant::now(),
-        }
-    }
-
-    fn delay_for(&mut self, bytes: usize) -> Option<Duration> {
-        self.bytes = self.bytes.saturating_add(bytes as u64);
-        Duration::from_secs_f64(self.bytes as f64 / self.rate as f64)
-            .checked_sub(self.started.elapsed())
-    }
-}
 
 /// 📥 Pulls the next H3 request body chunk under an optional per-chunk deadline
 /// and records an opt-in trace prefix when armed.
@@ -160,7 +137,7 @@ async fn drain_local_h3_body(
     resp_tx: &ResponseSink,
 ) -> Result<(), HandlerError> {
     let mut counted = 0u64;
-    let mut pacer = upload_rate.map(StreamPacer::new);
+    let mut pacer = upload_rate.map(BytePacer::new);
     loop {
         let Some(chunk) =
             recv_h3_body_chunk(body_rx, body_notify, body_timeout_ms, resp_tx).await?
@@ -186,7 +163,7 @@ async fn drain_local_h3_body(
 
 /// 📤 Delays one H3 response chunk without retaining additional body data.
 async fn pace_h3_body(
-    pacer: &mut Option<StreamPacer>,
+    pacer: &mut Option<BytePacer>,
     request_deadline: Option<Instant>,
     bytes: usize,
 ) -> Result<(), HandlerError> {
@@ -3225,13 +3202,14 @@ fn h3_element_matcher_verdict(
     let Some(compiled) = element_precompile.and_then(|node| node.element_matcher.as_ref()) else {
         return MatcherVerdict::Match;
     };
-    let host = authority_host(crate::http_policy::request_authority(request_header));
+    let host =
+        crate::http_policy::request_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
         headers: &request_header.headers,
-        host,
+        host: host.as_ref(),
         addresses,
         protocol: "https",
         vars: Some(vars),
@@ -3254,13 +3232,14 @@ fn h3_resolve_try_files(
     addresses: RequestAddresses,
     request_vars: &mut crate::http_policy::RequestVars,
 ) -> Option<String> {
-    let host = authority_host(crate::http_policy::request_authority(request_header));
+    let host =
+        crate::http_policy::request_host(crate::http_policy::request_authority(request_header));
     let (vars, auth_claims) = request_vars.matcher_parts();
     let mut request = MatcherRequest {
         path: uri_path(effective_uri),
         method: request_header.method.as_str(),
         headers: &request_header.headers,
-        host,
+        host: host.as_ref(),
         addresses,
         protocol: "https",
         vars: Some(vars),
@@ -5200,7 +5179,7 @@ async fn handle_request_inner(
         .config
         .limits
         .download_bytes_per_sec
-        .map(StreamPacer::new);
+        .map(BytePacer::new);
 
     // 🚨 The terminal runs at most twice: once for the route, and once more
     // for the `handle_errors` route that answers an error it raised — a proxy
@@ -5851,7 +5830,7 @@ async fn stream_h3_subrequest_response(
     stream_id: u64,
     resp_tx: &ResponseSink,
     request_deadline: Option<Instant>,
-    download_pacer: &mut Option<StreamPacer>,
+    download_pacer: &mut Option<BytePacer>,
 ) -> Result<(), HandlerError> {
     let mut response = *response;
     let (mut status, mut upstream_headers, upstream_version) = response
@@ -6231,7 +6210,7 @@ async fn read_lengthless_h3_fastcgi_body(
     body_notify: &Arc<Notify>,
     resp_tx: &ResponseSink,
 ) -> Result<Bytes, HandlerError> {
-    let mut upload_pacer = upload_bytes_per_sec.map(StreamPacer::new);
+    let mut upload_pacer = upload_bytes_per_sec.map(BytePacer::new);
     let mut counted = 0u64;
     let mut held = BytesMut::new();
     loop {
@@ -6446,7 +6425,7 @@ async fn fastcgi_upstream(
         .filter(|value| *value > 0)
         .map(|value| request_started + Duration::from_millis(value));
     let mut counted = 0u64;
-    let mut upload_pacer = limits.upload_bytes_per_sec.map(StreamPacer::new);
+    let mut upload_pacer = limits.upload_bytes_per_sec.map(BytePacer::new);
     // 🧱 `request_buffers`, the same state machine and ceiling as the H1/H2
     // FastCGI exchange and the HTTP proxy paths. Limits, pacing and the 413
     // still apply to each chunk as it arrives, before it is held.
@@ -6606,7 +6585,7 @@ async fn fastcgi_upstream(
             if stream.vary_accept_encoding {
                 crate::response_encoding::vary_map_on_accept_encoding(&mut local_headers);
             }
-            let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
+            let mut download_pacer = limits.download_bytes_per_sec.map(BytePacer::new);
             return send_h3_local_response(
                 resp_tx,
                 stream_id,
@@ -6644,7 +6623,7 @@ async fn fastcgi_upstream(
                     local_headers.append(name, value);
                 }
             }
-            let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
+            let mut download_pacer = limits.download_bytes_per_sec.map(BytePacer::new);
             return send_h3_local_response(
                 resp_tx,
                 stream_id,
@@ -6716,7 +6695,7 @@ async fn fastcgi_upstream(
         Some(state),
     );
 
-    let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
+    let mut download_pacer = limits.download_bytes_per_sec.map(BytePacer::new);
     // 🧱 `response_buffers` holds records until the responder finishes or the
     // ceiling is reached, so a slow reader stops pinning the php-fpm worker.
     let mut response_buffer = buffering
@@ -7481,7 +7460,7 @@ async fn reverse_proxy_upstream(
 
         // 🌊 Streams request chunks after the upstream has accepted the headers.
         let mut counted = 0u64;
-        let mut upload_pacer = limits.upload_bytes_per_sec.map(StreamPacer::new);
+        let mut upload_pacer = limits.upload_bytes_per_sec.map(BytePacer::new);
         // 🧱 `request_buffers` on this route holds the body here instead of on
         // the Pingora path, but it is the same state machine with the same
         // ceiling, so the two transports overflow into streaming at the same
@@ -8339,7 +8318,7 @@ async fn reverse_proxy_upstream(
         crate::response_encoding::reencode_h3_headers(&mut hdrs, coding);
     }
 
-    let mut download_pacer = limits.download_bytes_per_sec.map(StreamPacer::new);
+    let mut download_pacer = limits.download_bytes_per_sec.map(BytePacer::new);
 
     // 🌊 A response-subroute file is a controlled takeover: stream the
     // bounded local body and tear down the unused upstream response instead
@@ -8996,7 +8975,7 @@ async fn send_h3_local_response(
     policy: &ResponseHeaderPolicy,
     request_id: &str,
     request_deadline: Option<Instant>,
-    download_pacer: &mut Option<StreamPacer>,
+    download_pacer: &mut Option<BytePacer>,
 ) -> Result<(), HandlerError> {
     if let Some(handlers) = response_handlers.filter(|handlers| !handlers.is_empty()) {
         let mut eval_vars = request_vars.clone();
@@ -9575,7 +9554,7 @@ async fn send_immediate_response(
         .config
         .limits
         .download_bytes_per_sec
-        .map(StreamPacer::new);
+        .map(BytePacer::new);
     let has_content_type = response
         .headers
         .iter()

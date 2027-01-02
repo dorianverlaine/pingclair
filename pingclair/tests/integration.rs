@@ -16873,3 +16873,7 @@ mod uri_placeholders;
 // `*` matcher token, from Caddy's own corpus fixture (#135).
 #[path = "integration/shorthand_placeholders.rs"]
 mod shorthand_placeholders;
+
+// 🧪 Shared HTTP/1.1, HTTP/2, and HTTP/3 conformance matrix (#462, #469).
+#[path = "integration/protocol_matrix.rs"]
+mod protocol_matrix;

@@ -157,8 +157,69 @@ fn h3_resolve_try_files_falls_back_to_uri_authority() {
     // `request_authority` resolves the URI authority when `Host` is absent,
     // matching `h3_element_matcher_verdict`.
     assert_eq!(
-        authority_host(crate::http_policy::request_authority(&request_header)),
+        crate::http_policy::request_host(crate::http_policy::request_authority(&request_header)),
         "api.example.com"
+    );
+}
+
+#[test]
+fn h3_file_matcher_and_try_files_canonicalize_authority_host() {
+    let root = tempfile::tempdir().expect("temp root");
+    let tenant_dir = root.path().join("api.example.com");
+    std::fs::create_dir_all(&tenant_dir).expect("create canonical tenant dir");
+    std::fs::write(tenant_dir.join("tenant.txt"), b"ok").expect("write tenant file");
+    let root_str = root.path().to_str().expect("utf8 root").to_owned();
+
+    let mut request_header =
+        RequestHeader::build_no_case(http::Method::GET, b"/missing", None).unwrap();
+    request_header.set_uri("https://API.EXAMPLE.COM.:8443/missing".parse().unwrap());
+    let addresses = RequestAddresses {
+        client_ip: None,
+        remote_ip: None,
+    };
+
+    // 🧭 Pingclairfile `try_files` expands through the compiled `file` matcher.
+    let element = MatcherPrecompile {
+        element_matcher: Some(pingclair_core::server::CompiledMatcher::compile(
+            &pingclair_core::config::Matcher::File {
+                try_files: vec!["/{host}/tenant.txt".to_owned()],
+                root: Some(root_str.clone()),
+                try_policy: None,
+                split_path: Vec::new(),
+            },
+        )),
+        children: Vec::new(),
+    };
+    let mut element_vars = crate::http_policy::RequestVars::default();
+    assert_eq!(
+        h3_element_matcher_verdict(
+            Some(&element),
+            &request_header,
+            "/missing",
+            addresses,
+            &mut element_vars,
+        ),
+        MatcherVerdict::Match
+    );
+    assert_eq!(
+        element_vars.get("http.matchers.file.relative"),
+        Some("/api.example.com/tenant.txt")
+    );
+
+    // 🗂️ JSON-only `try_files` uses the same canonicalized host.
+    let mut try_vars = crate::http_policy::RequestVars::default();
+    let files = vec!["/{host}/tenant.txt".to_owned()];
+    assert_eq!(
+        h3_resolve_try_files(
+            &files,
+            Some(&root_str),
+            &request_header,
+            "/missing",
+            addresses,
+            &mut try_vars,
+        )
+        .as_deref(),
+        Some("/api.example.com/tenant.txt")
     );
 }
 

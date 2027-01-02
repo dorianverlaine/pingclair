@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method};
@@ -47,6 +47,35 @@ pub(crate) fn validated_redirect_location(location: &str) -> Option<http::Header
         return None;
     }
     http::HeaderValue::from_str(location).ok()
+}
+
+// MARK: - Byte Pacing
+
+/// 🚦 Paces a byte stream against one cumulative, allocation-free rate budget.
+///
+/// Both HTTP/1.1 + HTTP/2 (`server.rs`) and HTTP/3 (`quic.rs`) pace uploads
+/// and downloads without retaining body chunks by tracking only the target
+/// rate, cumulative bytes observed, and the stream start timestamp.
+pub(crate) struct BytePacer {
+    rate: u64,
+    bytes: u64,
+    started: Instant,
+}
+
+impl BytePacer {
+    pub(crate) fn new(rate: u64) -> Self {
+        Self {
+            rate,
+            bytes: 0,
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn delay_for(&mut self, bytes: usize) -> Option<Duration> {
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        Duration::from_secs_f64(self.bytes as f64 / self.rate as f64)
+            .checked_sub(self.started.elapsed())
+    }
 }
 
 /// 🧰 Request-scoped variables set by `vars` handlers and read by
@@ -4458,5 +4487,16 @@ mod canonical_host_tests {
         assert!(!wildcard_host_matches("example.com", "example.com"));
         assert!(!wildcard_host_matches("example.com", "notexample.com"));
         assert!(!wildcard_host_matches("example.com", ".example.com"));
+    }
+
+    /// 🚦 Cumulative pacing retains only counters and returns no delay once elapsed.
+    #[test]
+    fn byte_pacer_retains_only_counters() {
+        let mut pacer = BytePacer::new(1_000);
+        let first = pacer.delay_for(500).expect("first chunk should be paced");
+        assert!(first <= Duration::from_millis(500));
+        pacer.started -= Duration::from_secs(2);
+        assert_eq!(pacer.delay_for(500), None);
+        assert_eq!(pacer.bytes, 1_000);
     }
 }

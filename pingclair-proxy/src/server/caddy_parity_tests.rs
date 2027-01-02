@@ -558,16 +558,6 @@ fn upstream_timeout_policy_preserves_streaming_read_phases() {
 }
 
 #[test]
-fn bandwidth_pacer_retains_only_counters() {
-    let mut pacer = BandwidthPacer::new(1_000);
-    let first = pacer.delay_for(500).expect("first chunk should be paced");
-    assert!(first <= Duration::from_millis(500));
-    pacer.started -= Duration::from_secs(2);
-    assert_eq!(pacer.delay_for(500), None);
-    assert_eq!(pacer.bytes, 1_000);
-}
-
-#[test]
 fn access_control_normalizes_and_fails_closed_on_idn_referers() {
     let policy = RouteAccessControl::from_config(&AccessControlConfig {
         allowed_ips: Vec::new(),
