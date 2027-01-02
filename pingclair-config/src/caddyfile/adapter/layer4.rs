@@ -135,15 +135,17 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                 }
                 let mut source = dynamic::source(proxy)?;
                 if udp
-                    && (source.dynamic.is_some()
-                        || source.proxy_protocol.is_some()
-                        || !source.upstreams.is_empty()
-                        || !source.lb_policy.is_default()
-                        || source.health_check.is_some())
+                    && let Some((what, verb)) = crate::layer4::udp_tcp_only_phrase(
+                        source.dynamic.is_some(),
+                        &source.upstreams,
+                        source.lb_policy.is_default(),
+                        source.health_check.is_some(),
+                        source.proxy_protocol.is_some(),
+                    )
                 {
-                    return Err(tcp_only(
+                    return Err(invalid(
                         proxy,
-                        "dynamic upstreams, upstream pools, lb_policy, health_check, and outbound proxy_protocol",
+                        &format!("{what} {verb} TCP-only and {verb} refused on a `udp/` listener"),
                     ));
                 }
                 if udp && source.transparent {

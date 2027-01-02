@@ -184,15 +184,21 @@ async fn h3_transform_access_log_and_trace_inspector_enforce_masking_and_body_ca
     assert_eq!(event.target, "http.handlers.trace");
     assert_eq!(event.level, tracing::Level::INFO);
     assert!(
-        event.fields.contains("api_key=REDACTED")
-            && event.fields.contains("ok=1")
-            && event.fields.contains("\"authorization\": \"REDACTED\"")
-            && event.fields.contains("\"cookie\": \"REDACTED\"")
-            && event.fields.contains("\"set-cookie\": \"REDACTED\"")
-            && event.fields.contains("H3-REQ-0123456789-ABCDEF")
-            && event.fields.contains("0123456789abcdefghijklmn")
-            && event.fields.contains("captured_bytes: 24")
-            && event.fields.contains("truncated: true"),
+        event
+            .fields
+            .contains("uri=/inspect/item?api_key=REDACTED&ok=1")
+            && event.fields.contains("\"authorization\":\"REDACTED\"")
+            && event.fields.contains("\"cookie\":\"REDACTED\"")
+            && event.fields.contains("\"set-cookie\":\"REDACTED\"")
+            && event
+                .fields
+                .contains("request_body_prefix=H3-REQ-0123456789-ABCDEF")
+            && event
+                .fields
+                .contains("response_body_prefix=0123456789abcdefghijklmn")
+            && event.fields.contains("request_body_captured_bytes=24")
+            && event.fields.contains("response_body_captured_bytes=24")
+            && event.fields.contains("response_body_truncated=true"),
         "unexpected H3 trace fields: {}",
         event.fields
     );
@@ -272,12 +278,13 @@ async fn h3_error_route_trace_captures_request_and_response_metadata() {
     let fields = &err_events[0].fields;
     assert!(
         fields.contains("token=REDACTED")
-            && fields.contains("\"authorization\": \"REDACTED\"")
-            && fields.contains("\"set-cookie\": \"REDACTED\"")
-            && fields.contains("H3-ERR-REQ-01234")
-            && fields.contains("H3-ERR-BODY-0123")
-            && fields.contains("captured_bytes: 16")
-            && fields.contains("truncated: true"),
+            && fields.contains("\"authorization\":\"REDACTED\"")
+            && fields.contains("\"set-cookie\":\"REDACTED\"")
+            && fields.contains("request_body_prefix=H3-ERR-REQ-01234")
+            && fields.contains("response_body_prefix=H3-ERR-BODY-0123")
+            && fields.contains("request_body_captured_bytes=16")
+            && fields.contains("response_body_captured_bytes=16")
+            && fields.contains("response_body_truncated=true"),
         "unexpected H3 error trace fields: {fields}"
     );
     assert!(

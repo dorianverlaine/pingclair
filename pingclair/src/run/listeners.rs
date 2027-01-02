@@ -224,8 +224,12 @@ pub(super) fn register(
             // hand their inherited or newly bound socket directly to `run_ingress`.
             let inherited_public = inherited.take_tcp(addr)?;
             if inherited_public.is_none() {
-                let probe = std::net::TcpListener::bind(addr)
-                    .map_err(|error| anyhow::anyhow!("failed to bind {addr}: {error}"))?;
+                let probe = std::net::TcpListener::bind(addr).map_err(|error| {
+                    let hint = inherited
+                        .eaddrinuse_hint_tcp(addr, &error)
+                        .unwrap_or_default();
+                    anyhow::anyhow!("failed to bind {addr}: {error}{hint}")
+                })?;
                 if internal_address.is_some() {
                     drop(probe);
                 } else {
@@ -368,7 +372,15 @@ pub(super) fn register(
                     let socket = match inherited.take_udp(socket_addr)? {
                         Some(socket) => socket,
                         None => pingclair_proxy::quic::bind_udp(socket_addr).map_err(|error| {
-                            anyhow::anyhow!("failed to bind HTTP/3 (UDP) on {addr}: {error}")
+                            let hint = match &error {
+                                pingclair_proxy::quic::QuicError::Io(io_error) => inherited
+                                    .eaddrinuse_hint_udp(socket_addr, io_error)
+                                    .unwrap_or_default(),
+                                pingclair_proxy::quic::QuicError::Tls(_)
+                                | pingclair_proxy::quic::QuicError::Quic(_)
+                                | pingclair_proxy::quic::QuicError::H3(_) => String::new(),
+                            };
+                            anyhow::anyhow!("failed to bind HTTP/3 (UDP) on {addr}: {error}{hint}")
                         })?,
                     };
                     https_ports.push((addr.clone(), socket_addr, socket));
@@ -383,7 +395,12 @@ pub(super) fn register(
                 let public_listener = match inherited_public {
                     Some(listener) => listener,
                     None => std::net::TcpListener::bind(addr).map_err(|error| {
-                        anyhow::anyhow!("failed to bind PROXY protocol ingress on {addr}: {error}")
+                        let hint = inherited
+                            .eaddrinuse_hint_tcp(addr, &error)
+                            .unwrap_or_default();
+                        anyhow::anyhow!(
+                            "failed to bind PROXY protocol ingress on {addr}: {error}{hint}"
+                        )
                     })?,
                 };
                 let registry = proxy_logic.proxy_protocol_registry();

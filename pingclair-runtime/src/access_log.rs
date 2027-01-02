@@ -431,6 +431,25 @@ impl<'a> LogHeaders<'a> {
     pub fn new(headers: &'a http::HeaderMap) -> Self {
         Self(headers)
     }
+
+    /// 🧾 Serializes the redacted header map as a compact JSON object string.
+    ///
+    /// Reuses the same sensitive-header check, `Referer` query redaction, and
+    /// JSON string escaping as the access-log writer so structured trace logs
+    /// never duplicate redaction rules or emit Rust `Debug` formatting.
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::from("{");
+        let mut first = true;
+        for (name, value) in self.0 {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            write_header_pair_json(&mut out, name.as_str(), value);
+        }
+        out.push('}');
+        out
+    }
 }
 
 impl fmt::Debug for LogHeaders<'_> {
@@ -1797,23 +1816,7 @@ fn write_headers_json(
                 out.push(',');
             }
 
-            out.push('"');
-            escape_json_into(out, name);
-            out.push_str("\":\"");
-            if crate::redaction::is_sensitive_header(name) {
-                escape_json_into(out, crate::redaction::REDACTED);
-            } else if name.eq_ignore_ascii_case("referer") {
-                match value.to_str() {
-                    Ok(raw) => {
-                        let redacted = crate::redaction::redact_referer(raw);
-                        escape_json_into(out, redacted.as_ref());
-                    }
-                    Err(_) => escape_json_into(out, "<binary>"),
-                }
-            } else {
-                escape_json_into(out, value.to_str().unwrap_or("<binary>"));
-            }
-            out.push('"');
+            write_header_pair_json(out, name, value);
         };
 
         if wanted.is_empty() {
@@ -1840,6 +1843,27 @@ fn write_headers_json(
     if wrote_header {
         out.push('}');
     }
+}
+
+/// 🙈 Appends one `"name":"value"` JSON pair with default secret redaction.
+fn write_header_pair_json(out: &mut String, name: &str, value: &http::HeaderValue) {
+    out.push('"');
+    escape_json_into(out, name);
+    out.push_str("\":\"");
+    if crate::redaction::is_sensitive_header(name) {
+        escape_json_into(out, crate::redaction::REDACTED);
+    } else if name.eq_ignore_ascii_case("referer") {
+        match value.to_str() {
+            Ok(raw) => {
+                let redacted = crate::redaction::redact_referer(raw);
+                escape_json_into(out, redacted.as_ref());
+            }
+            Err(_) => escape_json_into(out, "<binary>"),
+        }
+    } else {
+        escape_json_into(out, value.to_str().unwrap_or("<binary>"));
+    }
+    out.push('"');
 }
 
 /// Escape a string into a JSON string body (without the surrounding quotes).
@@ -3253,6 +3277,21 @@ mod channel_sharing_tests {
         assert!(rendered.contains("REDACTED"), "{rendered}");
         assert!(rendered.contains("req-99"), "{rendered}");
         assert!(rendered.contains("page=1"), "{rendered}");
+
+        let json_str = LogHeaders::new(&headers).to_json_string();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("LogHeaders JSON must parse cleanly");
+        assert_eq!(parsed["authorization"], "REDACTED");
+        assert_eq!(parsed["cookie"], "REDACTED");
+        assert_eq!(parsed["set-cookie"], "REDACTED");
+        assert_eq!(parsed["proxy-authorization"], "REDACTED");
+        assert_eq!(parsed["x-api-key"], "REDACTED");
+        assert_eq!(parsed["x-custom-secret"], "REDACTED");
+        assert_eq!(
+            parsed["referer"],
+            "https://example.com/cb?code=REDACTED&page=1"
+        );
+        assert_eq!(parsed["x-request-id"], "req-99");
     }
 
     #[test]
