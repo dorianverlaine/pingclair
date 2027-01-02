@@ -49,6 +49,8 @@ impl MockObject {
 
 #[derive(Clone, Default)]
 struct RecordedRequest {
+    method: String,
+    target: String,
     authorization: Option<String>,
     range: Option<String>,
 }
@@ -173,6 +175,8 @@ async fn handle_conn(
     }
 
     requests.lock().unwrap().push(RecordedRequest {
+        method: method.clone(),
+        target: target.clone(),
         authorization,
         range: range.clone(),
     });
@@ -795,4 +799,558 @@ fn s3_filesystem_and_config_debug_redact_credentials() {
     assert!(!fs_dbg.contains("SUPER_SECRET_ACCESS_ID"), "{fs_dbg}");
     assert!(!fs_dbg.contains("SUPER_SECRET_KEY_VALUE"), "{fs_dbg}");
     assert!(!fs_dbg.contains("SUPER_SECRET_SESSION"), "{fs_dbg}");
+}
+
+/// 🤐 Counts non-listing S3 `GET` object requests recorded since the last clear.
+fn count_object_gets(s3: &MockS3) -> usize {
+    s3.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "GET" && !r.target.contains("list-type=2"))
+        .count()
+}
+
+/// 🤐 Verifies that client `HEAD` requests resolve headers from S3 metadata
+/// without ever issuing an object `GET`, while `GET` still returns full bodies
+/// and matching headers.
+#[tokio::test]
+async fn s3_filesystem_head_never_issues_get_object_requests() {
+    let s3 = MockS3::start().await;
+    let last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+    let small_body = b"hello-s3-head-test".to_vec();
+    let large_body: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+    let compressible_body = vec![b'a'; 4096];
+
+    let mut small_gz_encoder = GzEncoder::new(Vec::new(), Compression::default());
+    small_gz_encoder.write_all(b"sidecar-small-body").unwrap();
+    let small_gz_bytes = small_gz_encoder.finish().unwrap();
+
+    let mut large_gz_encoder = GzEncoder::new(Vec::new(), Compression::default());
+    large_gz_encoder.write_all(&large_body).unwrap();
+    // Pad the sidecar past the 256 KiB streaming threshold so HEAD covers streaming sidecars too.
+    let mut big_gz_bytes = large_gz_encoder.finish().unwrap();
+    big_gz_bytes.resize(300 * 1024, 0);
+
+    s3.insert(
+        "site/hello.txt",
+        MockObject {
+            body: small_body.clone(),
+            etag: Some("\"hello-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/large.bin",
+        MockObject {
+            body: large_body.clone(),
+            etag: Some("\"large-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/asset.txt",
+        MockObject {
+            body: b"sidecar-small-body".to_vec(),
+            etag: Some("\"asset-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/asset.txt.gz",
+        MockObject {
+            body: small_gz_bytes.clone(),
+            etag: Some("\"asset-gz-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/big-asset.bin",
+        MockObject {
+            body: b"placeholder".to_vec(),
+            etag: Some("\"big-asset-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/big-asset.bin.gz",
+        MockObject {
+            body: big_gz_bytes.clone(),
+            etag: Some("\"big-asset-gz-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+    s3.insert(
+        "site/compress.txt",
+        MockObject {
+            body: compressible_body.clone(),
+            etag: Some("\"compress-etag\"".to_string()),
+            last_modified: Some(last_modified.to_string()),
+            ..MockObject::plain(Vec::new())
+        },
+    );
+
+    let root = PathBuf::from("/");
+    let server = FileServer::new(FileServerConfig {
+        hide: HidePolicy::new(&["*.secret".to_string()], &root),
+        root,
+        backend: Arc::new(s3.filesystem("site", Duration::from_secs(5))),
+        compress: true,
+        precompressed: vec![PrecompressedFormat::from_name("gzip").unwrap()],
+        etag_file_extensions: Vec::new(),
+        ..FileServerConfig::default()
+    });
+    s3.insert(
+        "site/hidden.secret",
+        MockObject::plain(b"top-secret".to_vec()),
+    );
+    let empty_headers = HeaderMap::new();
+
+    // Small buffered object: HEAD must emit complete headers with zero object GETs.
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_small) = server
+        .serve_auto(
+            "/hello.txt",
+            "/hello.txt",
+            FileRequest::new(&Method::HEAD, &empty_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response for small object");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_small.status, 200);
+    assert!(head_small.content.is_empty());
+    assert_eq!(
+        head_small.content_length,
+        HeaderValue::from(small_body.len() as u64)
+    );
+    assert_eq!(
+        head_small.content_type,
+        HeaderValue::from_static("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        head_small.etag,
+        Some(HeaderValue::from_static("\"hello-etag\""))
+    );
+    assert_eq!(
+        head_small.last_modified,
+        Some(HeaderValue::from_static(last_modified))
+    );
+    assert!(head_small.accept_ranges);
+
+    // Control GET on small object still returns the full body and matching headers.
+    let ServedResponse::Buffered(get_small) = server
+        .serve_auto(
+            "/hello.txt",
+            "/hello.txt",
+            FileRequest::new(&Method::GET, &empty_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered GET response for small object");
+    };
+    assert_eq!(get_small.status, head_small.status);
+    assert_eq!(get_small.content.as_ref(), small_body.as_slice());
+    assert_eq!(get_small.content_length, head_small.content_length);
+    assert_eq!(get_small.content_type, head_small.content_type);
+    assert_eq!(get_small.etag, head_small.etag);
+    assert_eq!(get_small.last_modified, head_small.last_modified);
+
+    // Large streaming-sized object: HEAD must not call open_stream_window / GET.
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_large) = server
+        .serve_auto(
+            "/large.bin",
+            "/large.bin",
+            FileRequest::new(&Method::HEAD, &empty_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered header-only HEAD response for large object");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_large.status, 200);
+    assert!(head_large.content.is_empty());
+    assert_eq!(
+        head_large.content_length,
+        HeaderValue::from(large_body.len() as u64)
+    );
+    assert_eq!(
+        head_large.etag,
+        Some(HeaderValue::from_static("\"large-etag\""))
+    );
+
+    // Range HEAD (206) must return Content-Range and window Content-Length with zero object GETs.
+    let mut range_headers = HeaderMap::new();
+    range_headers.insert("range", HeaderValue::from_static("bytes=10-19"));
+    range_headers.insert("if-range", HeaderValue::from_static("\"large-etag\""));
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_range) = server
+        .serve_auto(
+            "/large.bin",
+            "/large.bin",
+            FileRequest::new(&Method::HEAD, &range_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response for Range request");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_range.status, 206);
+    assert!(head_range.content.is_empty());
+    assert_eq!(head_range.content_length, HeaderValue::from(10u64));
+    assert_eq!(
+        head_range.content_range.as_deref(),
+        Some("bytes 10-19/307200")
+    );
+    assert_eq!(
+        head_range.etag,
+        Some(HeaderValue::from_static("\"large-etag\""))
+    );
+
+    // Control Range GET still returns the requested bytes.
+    let resp = server
+        .serve_auto(
+            "/large.bin",
+            "/large.bin",
+            FileRequest::new(&Method::GET, &range_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, range_bytes) = read_all_response_bytes(resp).await;
+    assert_eq!(status, 206);
+    assert_eq!(range_bytes, &large_body[10..=19]);
+
+    // Unsatisfiable Range HEAD (416) must not issue any object GET.
+    let mut bad_range_headers = HeaderMap::new();
+    bad_range_headers.insert("range", HeaderValue::from_static("bytes=9999-"));
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_416) = server
+        .serve_auto(
+            "/hello.txt",
+            "/hello.txt",
+            FileRequest::new(&Method::HEAD, &bad_range_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected 416 response");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_416.status, 416);
+    assert_eq!(head_416.content_range.as_deref(), Some("bytes */18"));
+
+    // Conditional HEAD with If-None-Match -> 304 Not Modified, zero object GETs.
+    let mut inm_headers = HeaderMap::new();
+    inm_headers.insert("if-none-match", HeaderValue::from_static("\"hello-etag\""));
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::NotModified(nm_etag) = server
+        .serve_auto(
+            "/hello.txt",
+            "/hello.txt",
+            FileRequest::new(&Method::HEAD, &inm_headers),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected 304 Not Modified for If-None-Match");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(
+        nm_etag.etag,
+        Some(HeaderValue::from_static("\"hello-etag\""))
+    );
+    assert_eq!(
+        nm_etag.last_modified,
+        Some(HeaderValue::from_static(last_modified))
+    );
+
+    // Conditional HEAD with If-Modified-Since -> 304 Not Modified, zero object GETs.
+    let mut ims_headers = HeaderMap::new();
+    ims_headers.insert("if-modified-since", HeaderValue::from_static(last_modified));
+    s3.requests.lock().unwrap().clear();
+    assert!(matches!(
+        server
+            .serve_auto(
+                "/hello.txt",
+                "/hello.txt",
+                FileRequest::new(&Method::HEAD, &ims_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        ServedResponse::NotModified(_)
+    ));
+    assert_eq!(count_object_gets(&s3), 0);
+
+    // Conditional HEAD with mismatched If-Match -> 412 Precondition Failed, zero object GETs.
+    let mut im_headers = HeaderMap::new();
+    im_headers.insert("if-match", HeaderValue::from_static("\"stale-etag\""));
+    s3.requests.lock().unwrap().clear();
+    assert!(matches!(
+        server
+            .serve_auto(
+                "/hello.txt",
+                "/hello.txt",
+                FileRequest::new(&Method::HEAD, &im_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        ServedResponse::PreconditionFailed
+    ));
+    assert_eq!(count_object_gets(&s3), 0);
+
+    // Hidden object HEAD -> None (404) without touching S3 at all.
+    s3.requests.lock().unwrap().clear();
+    assert!(
+        server
+            .serve_auto(
+                "/hidden.secret",
+                "/hidden.secret",
+                FileRequest::new(&Method::HEAD, &empty_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(s3.requests.lock().unwrap().is_empty());
+
+    // Precompressed small sidecar HEAD and matching GET.
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_gz) = server
+        .serve_auto(
+            "/asset.txt",
+            "/asset.txt",
+            FileRequest::new(&Method::HEAD, &empty_headers),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response for small precompressed sidecar");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_gz.status, 200);
+    assert!(head_gz.content.is_empty());
+    assert_eq!(head_gz.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(
+        head_gz.content_length,
+        HeaderValue::from(small_gz_bytes.len() as u64)
+    );
+    assert_eq!(
+        head_gz.content_type,
+        HeaderValue::from_static("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        head_gz.etag,
+        Some(HeaderValue::from_static("\"asset-gz-etag-sidecar-gzip\""))
+    );
+
+    let ServedResponse::Buffered(get_gz) = server
+        .serve_auto(
+            "/asset.txt",
+            "/asset.txt",
+            FileRequest::new(&Method::GET, &empty_headers),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered GET response for small precompressed sidecar");
+    };
+    assert_eq!(get_gz.content.as_ref(), small_gz_bytes.as_slice());
+    assert_eq!(get_gz.content_length, head_gz.content_length);
+    assert_eq!(get_gz.etag, head_gz.etag);
+    assert_eq!(get_gz.content_encoding, head_gz.content_encoding);
+
+    // Precompressed large streaming sidecar HEAD with Range (206) -> zero object GETs.
+    let mut sidecar_range = HeaderMap::new();
+    sidecar_range.insert("range", HeaderValue::from_static("bytes=0-9"));
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_big_gz) = server
+        .serve_auto(
+            "/big-asset.bin",
+            "/big-asset.bin",
+            FileRequest::new(&Method::HEAD, &sidecar_range),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response for streaming precompressed sidecar");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_big_gz.status, 206);
+    assert!(head_big_gz.content.is_empty());
+    assert_eq!(head_big_gz.content_encoding.as_deref(), Some("gzip"));
+    assert_eq!(head_big_gz.content_length, HeaderValue::from(10u64));
+    assert_eq!(
+        head_big_gz.content_range.as_deref(),
+        Some("bytes 0-9/307200")
+    );
+    assert_eq!(
+        head_big_gz.etag,
+        Some(HeaderValue::from_static(
+            "\"big-asset-gz-etag-sidecar-gzip\""
+        ))
+    );
+
+    // Control ranged GET on the large sidecar returns the matching bytes and headers.
+    let resp = server
+        .serve_auto(
+            "/big-asset.bin",
+            "/big-asset.bin",
+            FileRequest::new(&Method::GET, &sidecar_range),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ServedResponse::Stream(mut big_gz_stream) = resp else {
+        panic!("expected streaming GET response for large precompressed sidecar");
+    };
+    assert_eq!(big_gz_stream.status, 206);
+    assert_eq!(big_gz_stream.content_length, head_big_gz.content_length);
+    assert_eq!(
+        big_gz_stream
+            .content_range
+            .as_ref()
+            .and_then(|v| v.to_str().ok()),
+        head_big_gz.content_range.as_deref()
+    );
+    assert_eq!(
+        big_gz_stream
+            .content_encoding
+            .as_ref()
+            .and_then(|v| v.to_str().ok()),
+        head_big_gz.content_encoding.as_deref()
+    );
+    assert_eq!(big_gz_stream.etag, head_big_gz.etag);
+    let mut big_gz_slice = Vec::new();
+    while let Some(chunk) = big_gz_stream.read_chunk().await.unwrap() {
+        big_gz_slice.extend_from_slice(&chunk);
+    }
+    assert_eq!(big_gz_slice, &big_gz_bytes[..10]);
+
+    // Dynamic compression HEAD on cold cache falls back to identity without GET.
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_cold) = server
+        .serve_auto(
+            "/compress.txt",
+            "/compress.txt",
+            FileRequest::new(&Method::HEAD, &empty_headers),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response on cold compression cache");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_cold.status, 200);
+    assert!(head_cold.content.is_empty());
+    assert_eq!(head_cold.content_encoding, None);
+    assert_eq!(
+        head_cold.content_length,
+        HeaderValue::from(compressible_body.len() as u64)
+    );
+    assert_eq!(
+        head_cold.etag,
+        Some(HeaderValue::from_static("\"compress-etag\""))
+    );
+
+    // Warm the compression cache via GET, then confirm HEAD reuses compressed metadata with zero GETs.
+    let ServedResponse::Buffered(get_warm) = server
+        .serve_auto(
+            "/compress.txt",
+            "/compress.txt",
+            FileRequest::new(&Method::GET, &empty_headers),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered compressed GET response");
+    };
+    assert_eq!(get_warm.content_encoding.as_deref(), Some("gzip"));
+    assert!(get_warm.content.len() < compressible_body.len());
+
+    s3.requests.lock().unwrap().clear();
+    let ServedResponse::Buffered(head_warm) = server
+        .serve_auto(
+            "/compress.txt",
+            "/compress.txt",
+            FileRequest::new(&Method::HEAD, &empty_headers),
+            Some("gzip"),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected buffered HEAD response on warm compression cache");
+    };
+    assert_eq!(count_object_gets(&s3), 0);
+    assert_eq!(head_warm.status, 200);
+    assert!(head_warm.content.is_empty());
+    assert_eq!(head_warm.content_encoding, get_warm.content_encoding);
+    assert_eq!(head_warm.content_length, get_warm.content_length);
+    assert_eq!(head_warm.etag, get_warm.etag);
+
+    // Missing object HEAD -> None (404) with zero object GETs (only list-type=2 dir probe).
+    s3.requests.lock().unwrap().clear();
+    assert!(
+        server
+            .serve_auto(
+                "/missing.txt",
+                "/missing.txt",
+                FileRequest::new(&Method::HEAD, &empty_headers),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count_object_gets(&s3), 0);
+    assert!(
+        s3.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "GET" && r.target.contains("list-type=2")),
+        "missing path must still probe virtual directory prefix"
+    );
 }

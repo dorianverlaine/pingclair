@@ -473,7 +473,9 @@ pub struct ServedFile {
     pub content: Bytes,
     /// Prebuilt Content-Type header value (clone is a shared-bytes bump).
     pub content_type: HeaderValue,
-    /// Prebuilt Content-Length header value for the full response body.
+    /// Prebuilt Content-Length header value for the full response body (for
+    /// `HEAD` responses, `content` is intentionally empty while this keeps the
+    /// representation or range window byte count).
     pub content_length: HeaderValue,
     pub path: PathBuf,
     pub status: u16,
