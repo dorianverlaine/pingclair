@@ -33,6 +33,9 @@ pub(super) struct ListenerInputs<'a> {
     /// listener can be opted out of HTTP/3 (or into it) on its own.
     pub(super) listener_options: &'a BTreeMap<String, pingclair_core::config::ListenerOptions>,
     pub(super) h3_excluded_domains: &'a [String],
+    /// 🔌 Alternate TCP ports configured via `alt_tlsalpn_port` for RFC 8737
+    /// TLS-ALPN-01 validation, paired with an optional explicit bind address.
+    pub(super) alt_tlsalpn_ports: &'a [(u16, Option<String>)],
     pub(super) bg_handle: &'a tokio::runtime::Handle,
 }
 
@@ -135,6 +138,7 @@ pub(super) fn register(
         http3_globally_enabled,
         listener_options,
         h3_excluded_domains,
+        alt_tlsalpn_ports,
         bg_handle,
     } = inputs;
     // 🛡️ One filter for every listener, built from networks parsed once.
@@ -255,8 +259,21 @@ pub(super) fn register(
                 let install_name_alert = acceptor.name_alert_installer();
                 match TlsSettings::with_callbacks(Box::new(acceptor)) {
                     Ok(mut tls_settings) => {
+                        // 🔒 Detect `acme-tls/1` in `select_certificate_cb` before
+                        // `servername_cb` and `cert_cb` run, and disable session
+                        // tickets on those handshakes.
+                        crate::acme_tls_alpn::install_select_cert_callback(
+                            &mut tls_settings,
+                            false,
+                        );
                         install_name_alert(&mut tls_settings);
                         tls_settings.enable_h2();
+                        // 🔒 Installed AFTER `enable_h2()` so Pingora's
+                        // `prefer_h2` callback does not reject `acme-tls/1`.
+                        crate::acme_tls_alpn::install_alpn_select_callback(
+                            &mut tls_settings,
+                            crate::acme_tls_alpn::TcpAlpnMode::H2H1,
+                        );
                         if requires_client_auth {
                             // 🚫 Session resumption is turned off for the whole
                             // listener, and this is a deliberate trade rather
@@ -424,12 +441,149 @@ pub(super) fn register(
                 server.add_service(service);
             }
         }
+
+        // 🔒 Register dedicated TLS-ALPN-01 responder listeners for any
+        // `alt_tlsalpn_port` not already served by an HTTPS listener on the
+        // same bind scope (matching IP or wildcard).
+        let tls_bindings: Vec<(Option<std::net::IpAddr>, u16)> = tls_listeners
+            .iter()
+            .filter_map(|addr| parse_listener_binding(addr))
+            .collect();
+        let plaintext_bindings: Vec<(Option<std::net::IpAddr>, u16, &str)> = proxies_guard
+            .keys()
+            .filter(|addr| !tls_listeners.contains(*addr))
+            .filter_map(|addr| {
+                parse_listener_binding(addr).map(|(ip, port)| (ip, port, addr.as_str()))
+            })
+            .collect();
+        let mut bound_alt_listeners: HashSet<(u16, Option<String>)> = HashSet::new();
+        for (port, bind_ip) in alt_tlsalpn_ports {
+            let normalized_ip = bind_ip.as_deref().and_then(normalize_bind_ip);
+            let dedup_key = (*port, normalized_ip.map(|ip| ip.to_string()));
+            if !bound_alt_listeners.insert(dedup_key) {
+                continue;
+            }
+            if tls_bindings.iter().any(|(existing_ip, existing_port)| {
+                *existing_port == *port && bind_scopes_overlap(*existing_ip, normalized_ip)
+            }) {
+                tracing::debug!(
+                    port = *port,
+                    bind_ip = ?bind_ip,
+                    "🔒 `alt_tlsalpn_port` is already served by an existing TLS listener"
+                );
+                continue;
+            }
+            if let Some((_, _, conflict)) =
+                plaintext_bindings
+                    .iter()
+                    .find(|(existing_ip, existing_port, _)| {
+                        *existing_port == *port && bind_scopes_overlap(*existing_ip, normalized_ip)
+                    })
+            {
+                anyhow::bail!(
+                    "alt_tlsalpn_port {port} conflicts with plaintext HTTP listener {conflict}"
+                );
+            }
+            let (alt_addr, probe) = bind_alt_tlsalpn_probe(*port, bind_ip.as_deref())?;
+            listener_reservations.push(probe);
+
+            let acceptor = DynamicCertResolver::new_acme_tls_alpn_only(Arc::clone(tls_manager));
+            let install_name_alert = acceptor.name_alert_installer();
+            let mut tls_settings =
+                TlsSettings::with_callbacks(Box::new(acceptor)).map_err(|e| {
+                    anyhow::anyhow!("failed to create TLS-ALPN-01 TlsSettings for {alt_addr}: {e}")
+                })?;
+            crate::acme_tls_alpn::install_select_cert_callback(&mut tls_settings, true);
+            install_name_alert(&mut tls_settings);
+            crate::acme_tls_alpn::install_alpn_select_callback(
+                &mut tls_settings,
+                crate::acme_tls_alpn::TcpAlpnMode::AcmeTlsOnly,
+            );
+            tls_settings.set_options(boring::ssl::SslOptions::NO_TICKET);
+            tls_settings.set_session_cache_mode(boring::ssl::SslSessionCacheMode::OFF);
+
+            let app = crate::acme_tls_alpn::AcmeTlsAlpnApp::new(
+                crate::acme_tls_alpn::ALT_TLSALPN_MAX_CONNECTIONS,
+            );
+            let mut service = pingora_core::services::listening::Service::new(
+                "Pingclair ACME TLS-ALPN-01 Responder".to_string(),
+                app,
+            );
+            if let Some(filter) = connection_filter.as_ref() {
+                service.set_connection_filter(
+                    Arc::clone(filter) as Arc<dyn pingora_core::listeners::ConnectionFilter>
+                );
+            }
+            service.add_tls_with_settings(&alt_addr, None, tls_settings);
+            tracing::info!("   🔒 ACME TLS-ALPN-01 responder listening on {alt_addr}");
+            server.add_service(service);
+        }
     }
 
     Ok(BoundListeners {
         https_ports,
         listener_reservations,
     })
+}
+
+/// 🔌 Parses an optional bind IP and port from a formatted listen address.
+fn parse_listener_binding(addr: &str) -> Option<(Option<std::net::IpAddr>, u16)> {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        let ip = sock.ip();
+        return Some(((!ip.is_unspecified()).then_some(ip), sock.port()));
+    }
+    let (host, port_str) = addr.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    let ip = if host.is_empty() {
+        None
+    } else {
+        normalize_bind_ip(host)
+    };
+    Some((ip, port))
+}
+
+/// 🔌 Normalizes an explicit bind IP string, treating unspecified addresses as wildcard (`None`).
+fn normalize_bind_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let ip = trimmed.parse::<std::net::IpAddr>().ok()?;
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+/// 🔌 Returns whether two bind scopes on the same port overlap (either wildcard or identical IP).
+fn bind_scopes_overlap(a: Option<std::net::IpAddr>, b: Option<std::net::IpAddr>) -> bool {
+    match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(a), Some(b)) => a == b,
+    }
+}
+
+/// 🔌 Binds a probe socket for a dedicated `alt_tlsalpn_port` listener.
+fn bind_alt_tlsalpn_probe(
+    port: u16,
+    explicit_bind: Option<&str>,
+) -> anyhow::Result<(String, std::net::TcpListener)> {
+    if let Some(bind_ip) = explicit_bind {
+        let addr = if bind_ip.contains(':') && !bind_ip.starts_with('[') {
+            format!("[{bind_ip}]:{port}")
+        } else {
+            format!("{bind_ip}:{port}")
+        };
+        let probe = std::net::TcpListener::bind(&addr)
+            .map_err(|error| anyhow::anyhow!("failed to bind alt_tlsalpn_port {addr}: {error}"))?;
+        return Ok((addr, probe));
+    }
+
+    let v6_addr = format!("[::]:{port}");
+    if let Ok(probe) = std::net::TcpListener::bind(&v6_addr) {
+        return Ok((v6_addr, probe));
+    }
+    let v4_addr = format!("0.0.0.0:{port}");
+    let probe = std::net::TcpListener::bind(&v4_addr)
+        .map_err(|error| anyhow::anyhow!("failed to bind alt_tlsalpn_port {v4_addr}: {error}"))?;
+    Ok((v4_addr, probe))
 }
 
 #[cfg(test)]

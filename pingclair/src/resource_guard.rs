@@ -122,9 +122,19 @@ impl ResourceGuardedProxy {
 
     /// 🚫 Rejects an excess HTTP/1 connection immediately with a complete response.
     async fn reject_excess_connection(mut stream: Stream, response: &[u8]) {
-        if !matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) {
-            let _ = stream.write_all(response).await;
-            let _ = stream.shutdown().await;
+        match stream.selected_alpn_proto() {
+            Some(ALPN::H2 | ALPN::H2H1) => {}
+            Some(ALPN::Custom(_)) => {
+                let _ = tokio::time::timeout(
+                    crate::acme_tls_alpn::ACME_TLS_CLOSE_TIMEOUT,
+                    stream.shutdown(),
+                )
+                .await;
+            }
+            Some(ALPN::H1) | None => {
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
         }
     }
 
@@ -195,6 +205,20 @@ impl ResourceGuardedProxy {
                     .await;
                 });
             }
+        }
+
+        if matches!(
+            stream.selected_alpn_proto(),
+            Some(ALPN::Custom(ref custom)) if custom.protocol() == pingclair_tls::acme::ACME_TLS_ALPN_PROTO
+        ) {
+            // 🔒 RFC 8737 §3: after negotiating `acme-tls/1`, write zero HTTP
+            // bytes and terminate the TLS session with `close_notify`.
+            let _ = tokio::time::timeout(
+                crate::acme_tls_alpn::ACME_TLS_CLOSE_TIMEOUT,
+                stream.shutdown(),
+            )
+            .await;
+            return None;
         }
 
         if custom || matches!(stream.selected_alpn_proto(), Some(ALPN::Custom(_))) {

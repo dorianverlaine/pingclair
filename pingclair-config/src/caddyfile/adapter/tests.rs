@@ -4135,6 +4135,34 @@ example.com {
                 "internal",
             ),
             (
+                "example.com {\n tls internal {\n issuer acme {\n disable_http_challenge\n }\n }\n respond \"x\"\n}",
+                "internal",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n disable_http_challenge extra\n }\n }\n respond \"x\"\n}",
+                "disable_http_challenge",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n disable_tlsalpn_challenge extra\n }\n }\n respond \"x\"\n}",
+                "disable_tlsalpn_challenge",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n alt_tlsalpn_port 0\n }\n }\n respond \"x\"\n}",
+                "alt_tlsalpn_port",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n alt_tlsalpn_port notaport\n }\n }\n respond \"x\"\n}",
+                "alt_tlsalpn_port",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n alt_tlsalpn_port 8443\n alt_tlsalpn_port 9443\n }\n }\n respond \"x\"\n}",
+                "alt_tlsalpn_port",
+            ),
+            (
+                "example.com {\n tls {\n issuer acme {\n disable_http_challenge\n disable_tlsalpn_challenge\n }\n }\n respond \"x\"\n}",
+                "DNS-01",
+            ),
+            (
                 "{\n acme_eab {\n key_id only-id\n }\n}\nexample.com {\n respond \"x\"\n}",
                 "mac_key",
             ),

@@ -31,7 +31,7 @@ use pingclair_proxy::client_auth::{
     PublishedListenerPolicy, listener_security_revision, record_listener_security_revision,
 };
 use pingclair_proxy::tls_identity::DownstreamTlsIdentity;
-use pingclair_proxy::tls_name_alert::install_name_alert;
+use pingclair_proxy::tls_name_alert::install_name_alert_with_fallback_guard;
 use pingclair_tls::manager::TlsManager;
 use pingora_core::listeners::TlsAccept;
 use pingora_core::protocols::tls::TlsRef;
@@ -89,6 +89,10 @@ pub(crate) struct DynamicCertResolver {
     /// carry the handle so a handshake records the same generation its
     /// requests will route by; an ordinary generation has an empty auth table.
     listener_policy: Option<Arc<PublishedListenerPolicy>>,
+    /// 🔒 When `true` (dedicated `alt_tlsalpn_port` responders), reject any
+    /// handshake that did not offer ALPN `acme-tls/1` without ever calling
+    /// `resolve_pem`.
+    challenge_only: bool,
 }
 
 // Manual Debug because TlsManager might not implement it
@@ -109,6 +113,20 @@ impl DynamicCertResolver {
             default_sni: None,
             listener_ip_cert: None,
             listener_policy: None,
+            challenge_only: false,
+        }
+    }
+
+    /// 🔒 Creates a defense-in-depth resolver that serves active TLS-ALPN-01
+    /// challenge certificates only and never falls back to `resolve_pem`.
+    pub(crate) fn new_acme_tls_alpn_only(tls_manager: Arc<TlsManager>) -> Self {
+        Self {
+            tls_manager,
+            ssl_cache: Arc::new(RwLock::new(HashMap::new())),
+            default_sni: None,
+            listener_ip_cert: None,
+            listener_policy: None,
+            challenge_only: true,
         }
     }
 
@@ -158,9 +176,13 @@ impl DynamicCertResolver {
         let default_sni = self.default_sni.clone();
         let listener_ip_cert = self.listener_ip_cert.clone();
         move |builder| {
-            install_name_alert(builder, default_sni, listener_ip_cert, move |_ssl, name| {
-                tls_manager.serves_name(name)
-            });
+            install_name_alert_with_fallback_guard(
+                builder,
+                default_sni,
+                listener_ip_cert,
+                crate::acme_tls_alpn::is_acme_tls_alpn,
+                move |_ssl, name| tls_manager.serves_name(name),
+            );
         }
     }
 
@@ -242,6 +264,53 @@ impl TlsAccept for DynamicCertResolver {
             let sni = sni.strip_suffix('.').unwrap_or(sni);
             (!sni.is_empty()).then(|| sni.to_ascii_lowercase())
         };
+
+        // 🔒 RFC 8737 TLS-ALPN-01: handle `acme-tls/1` BEFORE installing
+        // `client_auth` (so mTLS listeners never send `CertificateRequest`),
+        // without consulting `ssl_cache`, and without falling back to
+        // `default_sni` or `listener_ip_cert`. Fail closed if no active
+        // challenge exists for the offered SNI — never serve a normal site
+        // certificate under `acme-tls/1`.
+        if crate::acme_tls_alpn::is_acme_tls_alpn(ssl) {
+            ssl.set_options(boring::ssl::SslOptions::NO_TICKET);
+            let Some(sni) = offered.as_deref() else {
+                tracing::debug!("🚫 Refused SNI-less acme-tls/1 handshake");
+                return;
+            };
+            let Some((cert_pem, key_pem)) = self.tls_manager.resolve_tls_alpn_cert(sni).await
+            else {
+                tracing::debug!(
+                    sni = %sni,
+                    "🚫 Refused acme-tls/1 handshake with no active challenge"
+                );
+                return;
+            };
+            let chain = match parse_certificate_chain(&cert_pem) {
+                Ok(c) => c,
+                Err(error) => {
+                    tracing::error!(sni = %sni, %error, "🔐 Failed to parse TLS-ALPN-01 cert PEM");
+                    return;
+                }
+            };
+            let pkey = match PKey::private_key_from_pem(key_pem.as_bytes()) {
+                Ok(k) => k,
+                Err(error) => {
+                    tracing::error!(sni = %sni, %error, "🔐 Failed to parse TLS-ALPN-01 key PEM");
+                    return;
+                }
+            };
+            if let Err(error) = install_certificate_chain(ssl, &chain, &pkey) {
+                tracing::error!(sni = %sni, %error, "🔐 Failed to install TLS-ALPN-01 certificate");
+            }
+            return;
+        }
+
+        // 🛡️ Defense in depth for dedicated `alt_tlsalpn_port` listeners:
+        // never resolve or install a site certificate if `acme-tls/1` was absent.
+        if self.challenge_only {
+            tracing::debug!("🚫 Refused non-acme-tls/1 handshake on challenge-only resolver");
+            return;
+        }
         // 🪪 Mutual TLS is decided from the name the client actually sent, not
         // from `default_sni`. A client that named nothing has authorised
         // nothing, so it falls to the catch-all policy — and the SNI-against-
@@ -377,6 +446,9 @@ impl TlsAccept for DynamicCertResolver {
         &self,
         ssl: &TlsRef,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
+        if crate::acme_tls_alpn::is_acme_tls_alpn(ssl) {
+            return None;
+        }
         let listener_policy = self.listener_policy.as_ref()?;
         if !listener_policy.requires_client_auth() {
             return None;

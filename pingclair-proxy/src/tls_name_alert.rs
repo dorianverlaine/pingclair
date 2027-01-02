@@ -17,8 +17,10 @@
 //! installed) and before TCP's asynchronous certificate callback (so HTTP/1
 //! and HTTP/2 ask the certificate manager whether the name is configured).
 //! The order is `do_read_client_hello_after_ech` in BoringSSL as pinned by
-//! `boring-sys` 5.2.0: `select_certificate_cb`, then
-//! `ssl_parse_clienthello_tlsext` (which runs this callback), then `cert_cb`.
+//! `boring-sys` 5.7.2: `select_certificate_cb`, then
+//! `ssl_parse_clienthello_tlsext` (which runs this callback), then `cert_cb`,
+//! and finally `ssl_negotiate_alpn` (in `tls13_server.cc:477` and
+//! `handshake_server.cc:822`).
 
 use std::sync::Arc;
 
@@ -102,15 +104,40 @@ pub fn install_name_alert<F>(
 ) where
     F: Fn(&SslRef, &str) -> bool + Send + Sync + 'static,
 {
+    install_name_alert_with_fallback_guard(
+        builder,
+        default_sni,
+        listener_ip_cert,
+        |_ssl| false,
+        serves,
+    );
+}
+
+/// 🔐 Like [`install_name_alert`], except handshakes where `require_sni(ssl)`
+/// returns `true` (such as ACME `tls-alpn-01`, RFC 8737) never fall back to
+/// `default_sni` or `listener_ip_cert` and fail with `missing_extension` when
+/// no SNI is offered.
+pub fn install_name_alert_with_fallback_guard<R, F>(
+    builder: &mut SslContextBuilder,
+    default_sni: Option<Arc<str>>,
+    listener_ip_cert: Option<Arc<str>>,
+    require_sni: R,
+    serves: F,
+) where
+    R: Fn(&SslRef) -> bool + Send + Sync + 'static,
+    F: Fn(&SslRef, &str) -> bool + Send + Sync + 'static,
+{
     builder.set_servername_callback(move |ssl, alert| {
         let ssl: &SslRef = ssl;
         let offered = ssl.servername(NameType::HOST_NAME);
-        match name_alert_with_ip_fallback(
-            offered,
-            default_sni.as_deref(),
-            listener_ip_cert.as_deref(),
-            |name| serves(ssl, name),
-        ) {
+        let (effective_default, effective_ip) = if require_sni(ssl) {
+            (None, None)
+        } else {
+            (default_sni.as_deref(), listener_ip_cert.as_deref())
+        };
+        match name_alert_with_ip_fallback(offered, effective_default, effective_ip, |name| {
+            serves(ssl, name)
+        }) {
             Ok(()) => Ok(()),
             Err(refusal) => {
                 // 📉 `debug`, because any stranger can make this line appear

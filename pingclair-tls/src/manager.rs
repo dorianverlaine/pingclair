@@ -52,6 +52,8 @@ pub struct TlsManager {
     auto_https: Option<Arc<AutoHttps>>,
     /// 🚦 Publishes HTTP-01 challenges through memory or persistent storage.
     challenge_handler: Arc<dyn ChallengeHandler>,
+    /// 🔒 Publishes TLS-ALPN-01 challenge certificates through memory or shared storage.
+    tls_alpn_handler: Arc<crate::acme::TlsAlpnChallengeHandler>,
     /// 📜 Stores explicitly configured PEM pairs with the highest precedence.
     /// 🔤 Keyed on the canonical spelling (lowercase, no trailing dot), the
     /// same one a handshake looks up. Every writer normalizes on the way in,
@@ -100,6 +102,7 @@ impl TlsManager {
         let challenge_storage_path = store_path.join("acme-challenges.json");
         let challenge_handler =
             Arc::new(PersistentChallengeHandler::new(challenge_storage_path).await?);
+        let tls_alpn_handler = Arc::new(crate::acme::TlsAlpnChallengeHandler::new_memory());
 
         let export_path = config.as_ref().and_then(|c| c.export_path.clone());
         let auto_https = if let Some(config) = config {
@@ -117,6 +120,7 @@ impl TlsManager {
         Ok(Self {
             auto_https,
             challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
+            tls_alpn_handler,
             manual_pem_certs: RwLock::new(HashMap::new()),
             internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
@@ -147,6 +151,9 @@ impl TlsManager {
         let challenge_handler = Arc::new(
             crate::persistent_challenge_handler::StorageChallengeHandler::new(Arc::clone(&backend)),
         );
+        let tls_alpn_handler = Arc::new(crate::acme::TlsAlpnChallengeHandler::new_with_storage(
+            Arc::clone(&backend),
+        ));
         let export_path = config.as_ref().and_then(|c| c.export_path.clone());
         let auto_https = if let Some(config) = config {
             let store = Arc::new(
@@ -162,6 +169,7 @@ impl TlsManager {
         Ok(Self {
             auto_https,
             challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
+            tls_alpn_handler,
             manual_pem_certs: RwLock::new(HashMap::new()),
             internal_ca: Arc::new(InternalCa::with_remote_storage(
                 store_path,
@@ -184,6 +192,7 @@ impl TlsManager {
         store_path: &std::path::Path,
     ) -> Self {
         let challenge_handler = Arc::new(MemoryChallengeHandler::new());
+        let tls_alpn_handler = Arc::new(crate::acme::TlsAlpnChallengeHandler::new_memory());
 
         let export_path = config.as_ref().and_then(|c| c.export_path.clone());
         let auto_https = if let Some(config) = config {
@@ -196,6 +205,7 @@ impl TlsManager {
         Self {
             auto_https,
             challenge_handler: Arc::clone(&challenge_handler) as Arc<dyn ChallengeHandler>,
+            tls_alpn_handler,
             manual_pem_certs: RwLock::new(HashMap::new()),
             internal_ca: Arc::new(InternalCa::with_export_path(store_path, export_path)),
             internal_domains: RwLock::new(HashSet::new()),
@@ -745,6 +755,16 @@ impl TlsManager {
     /// 🚦 Returns the configured HTTP-01 challenge handler.
     pub fn challenge_handler(&self) -> Arc<dyn ChallengeHandler> {
         Arc::clone(&self.challenge_handler)
+    }
+
+    /// 🔒 Returns the configured TLS-ALPN-01 challenge handler.
+    pub fn tls_alpn_handler(&self) -> Arc<crate::acme::TlsAlpnChallengeHandler> {
+        Arc::clone(&self.tls_alpn_handler)
+    }
+
+    /// 🔎 Looks up an active TLS-ALPN-01 validation certificate asynchronously.
+    pub async fn resolve_tls_alpn_cert(&self, domain: &str) -> Option<(String, String)> {
+        self.tls_alpn_handler.resolve_cert(domain).await
     }
 
     /// 🗺️ Publishes which challenge proves which name.

@@ -1226,6 +1226,19 @@ pub struct TlsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_challenge: Option<DnsChallengeConfig>,
 
+    /// 🚫 Disables HTTP-01 challenges for ACME orders on this site.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_http_challenge: bool,
+
+    /// 🚫 Disables TLS-ALPN-01 challenges for ACME orders on this site.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_tlsalpn_challenge: bool,
+
+    /// 🔌 Alternate TCP port listening for ACME TLS-ALPN-01 challenges
+    /// (`tls { issuer acme { alt_tlsalpn_port <port> } }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_tlsalpn_port: Option<u16>,
+
     /// 🏷️ The server name to assume when a client sends no SNI.
     ///
     /// TLS 1.2 made SNI optional and plenty of clients still omit it: older
@@ -4118,6 +4131,9 @@ impl Default for TlsConfig {
             http3: true,
             client_auth: None,
             dns_challenge: None,
+            disable_http_challenge: false,
+            disable_tlsalpn_challenge: false,
+            alt_tlsalpn_port: None,
             default_sni: None,
             renewal_window_ratio: None,
         }

@@ -71,6 +71,9 @@ struct StartupTlsPolicy {
     acme_eab: Option<pingclair_core::config::AcmeEabConfig>,
     acme_ca_roots: Vec<String>,
     preferred_chains: Option<pingclair_core::config::PreferredChains>,
+    disable_http_challenge: bool,
+    disable_tlsalpn_challenge: bool,
+    alt_tlsalpn_port: Option<u16>,
     http3: bool,
     dns_challenge: Option<DnsChallengeConfig>,
 }
@@ -150,6 +153,9 @@ impl PreparedListenerPolicy {
                     acme_eab: tls.and_then(|tls| tls.eab.clone()),
                     acme_ca_roots: tls.map(|tls| tls.ca_roots.clone()).unwrap_or_default(),
                     preferred_chains: tls.and_then(|tls| tls.preferred_chains.clone()),
+                    disable_http_challenge: tls.is_some_and(|tls| tls.disable_http_challenge),
+                    disable_tlsalpn_challenge: tls.is_some_and(|tls| tls.disable_tlsalpn_challenge),
+                    alt_tlsalpn_port: tls.and_then(|tls| tls.alt_tlsalpn_port),
                     http3: tls.is_some_and(|tls| tls.http3),
                     dns_challenge: tls.and_then(|tls| tls.dns_challenge.clone()),
                 };
@@ -427,7 +433,8 @@ impl RuntimeListeners {
                 {
                     return Err(ConfigApplyError::restart_required(format!(
                         "site {name} changes TLS automation, ACME issuer options (`ca`, `eab`, `ca_roots`, \
-                         `preferred_chains`), manual certificate source, or HTTP/3 policy"
+                         `preferred_chains`, `disable_http_challenge`, `disable_tlsalpn_challenge`, \
+                         `alt_tlsalpn_port`), manual certificate source, or HTTP/3 policy"
                     )));
                 }
             }
@@ -763,6 +770,40 @@ mod tests {
             a.startup_tls.get("eab.sandbox.test"),
             b.startup_tls.get("eab.sandbox.test"),
             "changing EAB key_id must change startup TLS fingerprint"
+        );
+    }
+
+    #[test]
+    fn startup_tls_policy_tracks_acme_challenge_options_for_restart_required_detection() {
+        let make_policy = |disable_http: bool, disable_alpn: bool, alt_port: Option<u16>| {
+            let server = pingclair_core::config::ServerConfig {
+                name: Some("alpn.sandbox.test".to_string()),
+                tls: Some(pingclair_core::config::TlsConfig {
+                    auto: true,
+                    disable_http_challenge: disable_http,
+                    disable_tlsalpn_challenge: disable_alpn,
+                    alt_tlsalpn_port: alt_port,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            super::PreparedListenerPolicy::prepare("0.0.0.0:443", vec![server], 80, 443)
+                .expect("prepare policy")
+        };
+
+        let base = make_policy(false, false, None);
+        let no_http = make_policy(true, false, None);
+        let no_alpn = make_policy(false, true, None);
+        let alt_port = make_policy(false, false, Some(8443));
+        let other_port = make_policy(false, false, Some(9443));
+
+        let key = "alpn.sandbox.test";
+        assert_ne!(base.startup_tls.get(key), no_http.startup_tls.get(key));
+        assert_ne!(base.startup_tls.get(key), no_alpn.startup_tls.get(key));
+        assert_ne!(base.startup_tls.get(key), alt_port.startup_tls.get(key));
+        assert_ne!(
+            alt_port.startup_tls.get(key),
+            other_port.startup_tls.get(key)
         );
     }
 }

@@ -13,6 +13,7 @@
 pub(crate) mod ari;
 mod chains;
 mod http;
+mod tls_alpn;
 
 pub use ari::{
     AriResponse, AriWindow, DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER, MIN_RETRY_AFTER,
@@ -20,6 +21,11 @@ pub use ari::{
 };
 pub use chains::ChainPreference;
 pub use http::load_trust_roots;
+pub use tls_alpn::{
+    ACME_IDENTIFIER_OID, ACME_TLS_ALPN_PROTO, TlsAlpnChallengeHandler,
+    alpn_extension_offers_acme_tls, alpn_list_offers_acme_tls, find_alpn_protocol,
+    generate_tls_alpn_cert, is_wildcard_domain,
+};
 
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType as AcmeChallengeType,
@@ -78,9 +84,8 @@ pub enum ChallengeType {
     /// The name ordered is still the concrete one a client asked for — see
     /// issue #69 for the wildcard leaf that is not yet requested.
     Dns01,
-    /// 🔒 TLS-ALPN-01: Validates via TLS handshake on port 443.
-    // TODO(v0.3): implement the acme-tls/1 ALPN responder in the TLS
-    // acceptor; requires coordinated H1/H2/H3 changes.
+    /// 🔒 TLS-ALPN-01: Validates via TCP TLS handshake (`acme-tls/1`, RFC 8737)
+    /// on port 443 or the configured `alt_tlsalpn_port`.
     TlsAlpn01,
 }
 
@@ -341,18 +346,57 @@ impl ChallengeHandler for MemoryChallengeHandler {
     }
 }
 
-/// 🧹 Removes every deployed challenge and records cleanup failures.
-async fn cleanup_challenges<H: ChallengeHandler + ?Sized>(
-    handler: &H,
-    challenges: &[ChallengeResponse],
-) {
-    for challenge in challenges {
+/// 🧹 Removes every deployed challenge via its owning handler and records cleanup failures.
+async fn cleanup_challenges(challenges: &[(Arc<dyn ChallengeHandler>, ChallengeResponse)]) {
+    for (handler, challenge) in challenges {
         if let Err(error) = handler.cleanup(challenge).await {
             tracing::warn!(
                 domain = %challenge.domain,
+                challenge_type = ?challenge.challenge_type,
                 %error,
                 "⚠️ Failed to clean up an ACME challenge"
             );
+        }
+    }
+}
+
+/// 🧹 RAII guard ensuring deployed ACME challenges are cleaned up on
+/// completion, error, or future cancellation/drop.
+struct ActiveChallengesGuard {
+    entries: Vec<(Arc<dyn ChallengeHandler>, ChallengeResponse)>,
+    cleaned: bool,
+}
+
+impl ActiveChallengesGuard {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            cleaned: false,
+        }
+    }
+
+    fn push(&mut self, handler: Arc<dyn ChallengeHandler>, challenge: ChallengeResponse) {
+        self.entries.push((handler, challenge));
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        cleanup_challenges(&self.entries).await;
+    }
+}
+
+impl Drop for ActiveChallengesGuard {
+    fn drop(&mut self) {
+        if self.cleaned || self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        // 🧹 When the issuance future is cancelled mid-await, detach cleanup
+        // onto the active Tokio runtime so challenge certs/tokens do not leak.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                cleanup_challenges(&entries).await;
+            });
         }
     }
 }
@@ -481,6 +525,15 @@ fn certificate_expiry(cert_pem: &str) -> Result<i64, AcmeError> {
     Ok(certificate.validity().not_after.timestamp())
 }
 
+/// 🧩 One `(challenge_type, handler)` pair selectable during ACME authorization.
+#[derive(Clone)]
+pub struct ChallengeCandidate {
+    /// The challenge type this candidate solves.
+    pub challenge_type: ChallengeType,
+    /// The handler that deploys and cleans it up.
+    pub handler: std::sync::Arc<dyn ChallengeHandler>,
+}
+
 /// 🧩 A challenge type and the handler that can answer it, kept together.
 ///
 /// They are one decision, not two. Pairing HTTP-01 with a handler that writes
@@ -489,10 +542,13 @@ fn certificate_expiry(cert_pem: &str) -> Result<i64, AcmeError> {
 /// validation rather than about configuration. Passing them as a pair means
 /// the mismatch cannot be expressed.
 pub struct ChallengeSolver {
-    /// The challenge this solver answers.
+    /// The primary challenge this solver attempts first.
     pub challenge_type: ChallengeType,
-    /// The handler that deploys and cleans it up.
+    /// The handler that deploys and cleans up the primary challenge.
     pub handler: std::sync::Arc<dyn ChallengeHandler>,
+    /// Ordered fallback candidates tried when the CA does not offer the primary
+    /// challenge type (or the primary cannot validate the identifier).
+    fallbacks: Vec<ChallengeCandidate>,
 }
 
 impl ChallengeSolver {
@@ -502,6 +558,7 @@ impl ChallengeSolver {
         Self {
             challenge_type: ChallengeType::Http01,
             handler,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -510,7 +567,39 @@ impl ChallengeSolver {
         Self {
             challenge_type: ChallengeType::Dns01,
             handler,
+            fallbacks: Vec::new(),
         }
+    }
+
+    /// 🔒 The TLS-ALPN-01 solver (RFC 8737), for TCP TLS on port 443 or `alt_tlsalpn_port`.
+    pub fn tls_alpn01(handler: std::sync::Arc<dyn ChallengeHandler>) -> Self {
+        Self {
+            challenge_type: ChallengeType::TlsAlpn01,
+            handler,
+            fallbacks: Vec::new(),
+        }
+    }
+
+    /// 🔁 Appends an ordered fallback challenge solver.
+    pub fn with_fallback(
+        mut self,
+        challenge_type: ChallengeType,
+        handler: std::sync::Arc<dyn ChallengeHandler>,
+    ) -> Self {
+        self.fallbacks.push(ChallengeCandidate {
+            challenge_type,
+            handler,
+        });
+        self
+    }
+
+    /// 🧭 Iterates over the primary challenge followed by any fallbacks.
+    pub fn candidates(&self) -> impl Iterator<Item = (ChallengeType, &Arc<dyn ChallengeHandler>)> {
+        std::iter::once((self.challenge_type, &self.handler)).chain(
+            self.fallbacks
+                .iter()
+                .map(|c| (c.challenge_type, &c.handler)),
+        )
     }
 }
 
@@ -967,7 +1056,6 @@ impl AcmeClient {
         solver: &ChallengeSolver,
         replaces_cert_der: Option<&[u8]>,
     ) -> Result<Certificate, AcmeError> {
-        let handler = solver.handler.as_ref();
         let directory_url = self.directory_url.as_str();
         tracing::info!(
             directory = %directory_url,
@@ -1004,12 +1092,19 @@ impl AcmeClient {
 
         // 4. Process Authorizations
         let mut auths_stream = order.authorizations();
-        let mut active_challenges = Vec::new(); // Keep track for cleanup
+        let mut active_challenges = ActiveChallengesGuard::new();
+        let mut used_challenge_types: Vec<AcmeChallengeType> = Vec::new();
 
         while let Some(auth_result) = auths_stream.next().await {
-            let mut auth = auth_result.map_err(|e| {
-                AcmeError::OrderFailed(format!("Failed to fetch authorization: {e}"))
-            })?;
+            let mut auth = match auth_result {
+                Ok(auth) => auth,
+                Err(e) => {
+                    active_challenges.cleanup().await;
+                    return Err(AcmeError::OrderFailed(format!(
+                        "Failed to fetch authorization: {e}"
+                    )));
+                }
+            };
 
             let domain = auth.identifier().to_string();
 
@@ -1020,39 +1115,71 @@ impl AcmeClient {
 
             tracing::info!("🧩 Solving challenge for {}", domain);
 
-            // 4a. Pick Challenge
-            let target_type = match solver.challenge_type {
-                ChallengeType::Http01 => AcmeChallengeType::Http01,
-                ChallengeType::Dns01 => AcmeChallengeType::Dns01,
-                ChallengeType::TlsAlpn01 => AcmeChallengeType::TlsAlpn01,
+            // 4a. Pick the first enabled challenge offered by the authority.
+            // RFC 8737 §3 forbids wildcard identifiers for `tls-alpn-01`.
+            let mut selected = None;
+            let mut skipped_wildcard_alpn = false;
+            for (candidate_type, candidate_handler) in solver.candidates() {
+                if candidate_type == ChallengeType::TlsAlpn01 && is_wildcard_domain(&domain) {
+                    skipped_wildcard_alpn = true;
+                    continue;
+                }
+                let acme_type = match candidate_type {
+                    ChallengeType::Http01 => AcmeChallengeType::Http01,
+                    ChallengeType::Dns01 => AcmeChallengeType::Dns01,
+                    ChallengeType::TlsAlpn01 => AcmeChallengeType::TlsAlpn01,
+                };
+                if auth.challenges.iter().any(|c| c.r#type == acme_type) {
+                    selected = Some((candidate_type, acme_type, Arc::clone(candidate_handler)));
+                    break;
+                }
+            }
+
+            let Some((chosen_type, acme_type, handler)) = selected else {
+                active_challenges.cleanup().await;
+                if skipped_wildcard_alpn {
+                    return Err(AcmeError::ChallengeFailed(format!(
+                        "TLS-ALPN-01 cannot validate wildcard identifier `{domain}`; use DNS-01"
+                    )));
+                }
+                return Err(AcmeError::ChallengeFailed(format!(
+                    "No enabled challenge offered for {domain} (primary: {:?})",
+                    solver.challenge_type
+                )));
             };
 
-            let mut challenge = auth.challenge(target_type).ok_or_else(|| {
-                AcmeError::ChallengeFailed(format!(
-                    "Challenge type {:?} not offered for {}",
-                    solver.challenge_type, domain
-                ))
-            })?;
+            let Some(mut challenge) = auth.challenge(acme_type.clone()) else {
+                active_challenges.cleanup().await;
+                return Err(AcmeError::ChallengeFailed(format!(
+                    "Challenge type {chosen_type:?} disappeared for {domain}"
+                )));
+            };
 
             // 4b. Deploy Solution
-            let response =
-                ChallengeResponse::from_acme(domain.clone(), solver.challenge_type, &challenge);
+            let response = ChallengeResponse::from_acme(domain.clone(), chosen_type, &challenge);
 
             if let Err(error) = handler.deploy(&response).await {
-                cleanup_challenges(handler, &active_challenges).await;
+                active_challenges.cleanup().await;
                 return Err(error);
             }
-            active_challenges.push(response);
+            active_challenges.push(handler, response);
+            if !used_challenge_types.contains(&acme_type) {
+                used_challenge_types.push(acme_type);
+            }
 
             // 4c. Notify Server
             if let Err(error) = challenge.set_ready().await {
-                cleanup_challenges(handler, &active_challenges).await;
+                active_challenges.cleanup().await;
                 return Err(AcmeError::ChallengeFailed(format!(
                     "Failed to set ready: {error}"
                 )));
             }
 
-            tracing::info!("🚀 Verification triggered for {}", domain);
+            tracing::info!(
+                domain = %domain,
+                challenge_type = ?chosen_type,
+                "🚀 Verification triggered"
+            );
         }
 
         // 5. Poll for Status
@@ -1061,21 +1188,32 @@ impl AcmeClient {
         let state = match order.poll_ready(&retry_policy).await {
             Ok(state) => state,
             Err(error) => {
-                cleanup_challenges(handler, &active_challenges).await;
+                active_challenges.cleanup().await;
                 return Err(AcmeError::OrderFailed(format!("Polling failed: {error}")));
             }
         };
 
         let failure = if state != OrderStatus::Ready && state != OrderStatus::Valid {
-            let target_type = match solver.challenge_type {
-                ChallengeType::Http01 => AcmeChallengeType::Http01,
-                ChallengeType::Dns01 => AcmeChallengeType::Dns01,
-                ChallengeType::TlsAlpn01 => AcmeChallengeType::TlsAlpn01,
-            };
-            let detail = invalid_order_detail(&mut order, &target_type).await;
-            Some(match detail {
-                Some(detail) => format!("Order ended in state: {state:?}; {detail}"),
-                None => format!("Order ended in state: {state:?}"),
+            let mut details = Vec::new();
+            for acme_type in &used_challenge_types {
+                if let Some(detail) = invalid_order_detail(&mut order, acme_type).await {
+                    details.push(detail);
+                }
+            }
+            if details.is_empty() && used_challenge_types.is_empty() {
+                let default_type = match solver.challenge_type {
+                    ChallengeType::Http01 => AcmeChallengeType::Http01,
+                    ChallengeType::Dns01 => AcmeChallengeType::Dns01,
+                    ChallengeType::TlsAlpn01 => AcmeChallengeType::TlsAlpn01,
+                };
+                if let Some(detail) = invalid_order_detail(&mut order, &default_type).await {
+                    details.push(detail);
+                }
+            }
+            Some(if details.is_empty() {
+                format!("Order ended in state: {state:?}")
+            } else {
+                format!("Order ended in state: {state:?}; {}", details.join("; "))
             })
         } else {
             None
@@ -1083,7 +1221,7 @@ impl AcmeClient {
 
         // 🧹 Challenge responses remain published through the authority's
         // final status and error-detail reads, then leave on every path.
-        cleanup_challenges(handler, &active_challenges).await;
+        active_challenges.cleanup().await;
         if let Some(failure) = failure {
             return Err(AcmeError::OrderFailed(failure));
         }

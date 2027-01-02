@@ -674,56 +674,89 @@ pub(super) fn prepare(
     // control of a wildcard, and the operator would find out at renewal from
     // an error that never mentions the option they set.
     {
-        let mut policy = pingclair_tls::acme::ChallengePolicy::uniform(
-            pingclair_tls::acme::ChallengeSolver::http01(tls_manager.challenge_handler()),
-        );
+        let http_handler = tls_manager.challenge_handler();
+        let tls_alpn_handler: Arc<dyn pingclair_tls::acme::ChallengeHandler> =
+            tls_manager.tls_alpn_handler();
+        let default_solver =
+            pingclair_tls::acme::ChallengeSolver::http01(Arc::clone(&http_handler)).with_fallback(
+                pingclair_tls::acme::ChallengeType::TlsAlpn01,
+                Arc::clone(&tls_alpn_handler),
+            );
+        let mut policy = pingclair_tls::acme::ChallengePolicy::uniform(default_solver);
         for server_config in &config.servers {
-            let Some(challenge) = server_config
-                .tls
-                .as_ref()
-                .and_then(|tls| tls.dns_challenge.as_ref())
-            else {
+            let Some(tls) = server_config.tls.as_ref() else {
                 continue;
             };
-            let provider_config = challenge
-                .provider
-                .as_ref()
-                .expect("validate_config refuses a DNS challenge with no provider");
-
             let names: Vec<&str> = if server_config.names.is_empty() {
                 server_config.name.as_deref().into_iter().collect()
             } else {
                 server_config.names.iter().map(String::as_str).collect()
             };
 
-            let provider = build_dns_provider(provider_config, challenge).map_err(|problem| {
-                anyhow::anyhow!(
-                    "site {} asks for the DNS-01 challenge, and its provider cannot be used: \
-                     {problem}",
-                    names.first().copied().unwrap_or("_")
-                )
-            })?;
+            if let Some(challenge) = tls.dns_challenge.as_ref() {
+                let provider_config = challenge
+                    .provider
+                    .as_ref()
+                    .expect("validate_config refuses a DNS challenge with no provider");
 
-            let propagation = pingclair_tls::dns01::PropagationPolicy::from_options(
-                challenge.propagation_delay_secs,
-                challenge.propagation_timeout_secs,
-                &challenge.resolvers,
-                challenge.ttl_secs,
-            );
-            let handler: Arc<dyn pingclair_tls::acme::ChallengeHandler> = Arc::new(
-                pingclair_tls::dns01::Dns01Handler::new(provider, propagation)
-                    .with_override_domain(challenge.challenge_override_domain.clone()),
-            );
-            for name in names {
-                policy = policy.with_override(
-                    name,
-                    pingclair_tls::acme::ChallengeSolver::dns01(Arc::clone(&handler)),
+                let provider =
+                    build_dns_provider(provider_config, challenge).map_err(|problem| {
+                        anyhow::anyhow!(
+                            "site {} asks for the DNS-01 challenge, and its provider cannot be used: \
+                             {problem}",
+                            names.first().copied().unwrap_or("_")
+                        )
+                    })?;
+
+                let propagation = pingclair_tls::dns01::PropagationPolicy::from_options(
+                    challenge.propagation_delay_secs,
+                    challenge.propagation_timeout_secs,
+                    &challenge.resolvers,
+                    challenge.ttl_secs,
                 );
-                tracing::info!(
-                    "📡 {} will be proved with DNS-01 through `{}`",
-                    name,
-                    provider_config.name
+                let handler: Arc<dyn pingclair_tls::acme::ChallengeHandler> = Arc::new(
+                    pingclair_tls::dns01::Dns01Handler::new(provider, propagation)
+                        .with_override_domain(challenge.challenge_override_domain.clone()),
                 );
+                for name in names {
+                    policy = policy.with_override(
+                        name,
+                        pingclair_tls::acme::ChallengeSolver::dns01(Arc::clone(&handler)),
+                    );
+                    tracing::info!(
+                        "📡 {} will be proved with DNS-01 through `{}`",
+                        name,
+                        provider_config.name
+                    );
+                }
+                continue;
+            }
+
+            if tls.disable_http_challenge && tls.disable_tlsalpn_challenge {
+                anyhow::bail!(
+                    "site {} disables both HTTP-01 and TLS-ALPN-01 without configuring DNS-01",
+                    names.first().copied().unwrap_or("_")
+                );
+            }
+
+            if tls.disable_http_challenge {
+                for name in names {
+                    policy = policy.with_override(
+                        name,
+                        pingclair_tls::acme::ChallengeSolver::tls_alpn01(Arc::clone(
+                            &tls_alpn_handler,
+                        )),
+                    );
+                    tracing::info!("🔒 {} will be proved with TLS-ALPN-01 only", name);
+                }
+            } else if tls.disable_tlsalpn_challenge {
+                for name in names {
+                    policy = policy.with_override(
+                        name,
+                        pingclair_tls::acme::ChallengeSolver::http01(Arc::clone(&http_handler)),
+                    );
+                    tracing::info!("🌐 {} will be proved with HTTP-01 only", name);
+                }
             }
         }
         tls_manager.set_challenge_policy(policy);

@@ -352,6 +352,30 @@ pub(crate) fn run_server_with_adapter(
         .collect();
     let port_proxies = Arc::new(RwLock::new(port_proxies));
 
+    let ignore_loaded =
+        config.global.auto_https == pingclair_core::config::AutoHttpsMode::IgnoreLoadedCerts;
+    let alt_tlsalpn_ports: Vec<(u16, Option<String>)> = config
+        .servers
+        .iter()
+        .filter_map(|server| {
+            let tls = server.tls.as_ref()?;
+            if tls.internal || tls.disable_tlsalpn_challenge || tls.dns_challenge.is_some() {
+                return None;
+            }
+            let uses_public_acme = if ignore_loaded {
+                tls.auto || tls.cert.is_some()
+            } else {
+                tls.auto && tls.cert.is_none()
+            };
+            if !uses_public_acme {
+                return None;
+            }
+            let port = tls.alt_tlsalpn_port?;
+            let bind_ip = server.bind.clone();
+            Some((port, bind_ip))
+        })
+        .collect();
+
     // 🛡️ Bind-probe and register every listener; see `listeners`.
     let listeners::BoundListeners {
         https_ports,
@@ -368,6 +392,7 @@ pub(crate) fn run_server_with_adapter(
             http3_globally_enabled,
             listener_options: &config.global.listener_options,
             h3_excluded_domains: &h3_excluded_domains,
+            alt_tlsalpn_ports: &alt_tlsalpn_ports,
             bg_handle: &bg_handle,
         },
         &mut inherited_sockets,
