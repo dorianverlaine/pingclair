@@ -41,6 +41,7 @@
 use clap::Parser;
 use tracing_subscriber::layer::SubscriberExt;
 
+mod acme_tls_alpn;
 mod addr;
 mod certs;
 mod cli;

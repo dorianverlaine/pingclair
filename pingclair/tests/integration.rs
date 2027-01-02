@@ -105,6 +105,10 @@ mod socket_activation;
 #[path = "integration/custom_acme_ca.rs"]
 mod custom_acme_ca;
 
+// 🔒 ACME TLS-ALPN-01 challenge responder (RFC 8737, #427).
+#[path = "integration/tls_alpn_01.rs"]
+mod tls_alpn_01;
+
 // 🗄️ Shared S3 and Redis TLS storage backends across multi-node ACME clusters.
 #[path = "integration/shared_acme_storage.rs"]
 mod shared_acme_storage;

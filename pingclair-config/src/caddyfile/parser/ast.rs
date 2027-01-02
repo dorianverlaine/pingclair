@@ -419,6 +419,15 @@ pub struct TlsDirective {
     /// rather than HTTP-01 — which a wildcard site has no alternative to.
     pub dns_challenge: Option<pingclair_core::config::DnsChallengeConfig>,
 
+    /// 🚫 Disables HTTP-01 challenges for ACME orders on this site.
+    pub disable_http_challenge: bool,
+
+    /// 🚫 Disables TLS-ALPN-01 challenges for ACME orders on this site.
+    pub disable_tlsalpn_challenge: bool,
+
+    /// 🔌 Alternate TCP port listening for ACME TLS-ALPN-01 challenges.
+    pub alt_tlsalpn_port: Option<u16>,
+
     /// 🔄 How much of this site's certificate lifetime must remain before it is
     /// renewed, as a fraction. `None` means the process-wide default.
     pub renewal_window_ratio: Option<f64>,

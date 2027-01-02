@@ -352,6 +352,20 @@ pub(crate) fn run_server_with_adapter(
         .collect();
     let port_proxies = Arc::new(RwLock::new(port_proxies));
 
+    let alt_tlsalpn_ports: Vec<(u16, Option<String>)> = config
+        .servers
+        .iter()
+        .filter_map(|server| {
+            let tls = server.tls.as_ref()?;
+            if tls.internal || tls.cert.is_some() || tls.disable_tlsalpn_challenge {
+                return None;
+            }
+            let port = tls.alt_tlsalpn_port?;
+            let bind_ip = server.bind.clone();
+            Some((port, bind_ip))
+        })
+        .collect();
+
     // 🛡️ Bind-probe and register every listener; see `listeners`.
     let listeners::BoundListeners {
         https_ports,
@@ -368,6 +382,7 @@ pub(crate) fn run_server_with_adapter(
             http3_globally_enabled,
             listener_options: &config.global.listener_options,
             h3_excluded_domains: &h3_excluded_domains,
+            alt_tlsalpn_ports: &alt_tlsalpn_ports,
             bg_handle: &bg_handle,
         },
         &mut inherited_sockets,

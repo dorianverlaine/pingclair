@@ -724,6 +724,12 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
         if tls.dns_challenge.is_some() {
             merged.dns_challenge = tls.dns_challenge.clone();
         }
+        merged.disable_http_challenge = merged.disable_http_challenge || tls.disable_http_challenge;
+        merged.disable_tlsalpn_challenge =
+            merged.disable_tlsalpn_challenge || tls.disable_tlsalpn_challenge;
+        if tls.alt_tlsalpn_port.is_some() {
+            merged.alt_tlsalpn_port = tls.alt_tlsalpn_port;
+        }
         if tls.client_auth.is_some() {
             merged.client_auth = tls.client_auth.clone();
         }
@@ -741,7 +747,10 @@ fn compile_server(server: &ServerBlock) -> CompileResult<ServerConfig> {
             || merged.eab.is_some()
             || !merged.ca_roots.is_empty()
             || merged.preferred_chains.is_some()
-            || merged.dns_challenge.is_some())
+            || merged.dns_challenge.is_some()
+            || merged.disable_http_challenge
+            || merged.disable_tlsalpn_challenge
+            || merged.alt_tlsalpn_port.is_some())
             && merged.cert.is_none()
             && !merged.internal
         {
@@ -1396,17 +1405,37 @@ fn validate_acme_issuer_options(config: &PingclairConfig) -> CompileResult<()> {
         if let Some(preference) = &tls.preferred_chains {
             validate_preferred_chains_value("tls.preferred_chains", preference)?;
         }
+        if tls.alt_tlsalpn_port == Some(0) {
+            return Err(CompileError::InvalidServer {
+                message: "`tls.alt_tlsalpn_port` must be between 1 and 65535".to_string(),
+            });
+        }
+        if tls.disable_http_challenge
+            && tls.disable_tlsalpn_challenge
+            && tls.dns_challenge.is_none()
+        {
+            return Err(CompileError::InvalidServer {
+                message: "cannot disable both HTTP-01 (`disable_http_challenge`) and \
+                          TLS-ALPN-01 (`disable_tlsalpn_challenge`) without configuring DNS-01"
+                    .to_string(),
+            });
+        }
         if tls.internal
             && (tls.ca.is_some()
                 || tls.eab.is_some()
                 || !tls.ca_roots.is_empty()
                 || tls.preferred_chains.is_some()
                 || tls.acme_email.is_some()
-                || tls.dns_challenge.is_some())
+                || tls.dns_challenge.is_some()
+                || tls.disable_http_challenge
+                || tls.disable_tlsalpn_challenge
+                || tls.alt_tlsalpn_port.is_some())
         {
             return Err(CompileError::InvalidServer {
                 message: "`tls.internal` cannot be combined with ACME issuer options \
-                          (`ca`, `eab`, `ca_roots`, `preferred_chains`, `acme_email`, or `dns_challenge`)"
+                          (`ca`, `eab`, `ca_roots`, `preferred_chains`, `acme_email`, \
+                          `dns_challenge`, `disable_http_challenge`, `disable_tlsalpn_challenge`, \
+                          or `alt_tlsalpn_port`)"
                     .to_string(),
             });
         }
@@ -2588,11 +2617,17 @@ pub fn validate_config(config: &PingclairConfig) -> CompileResult<()> {
             continue;
         }
 
-        if tls.auto || tls.cert.is_some() || tls.acme_email.is_some() || tls.dns_challenge.is_some()
+        if tls.auto
+            || tls.cert.is_some()
+            || tls.acme_email.is_some()
+            || tls.dns_challenge.is_some()
+            || tls.disable_http_challenge
+            || tls.disable_tlsalpn_challenge
+            || tls.alt_tlsalpn_port.is_some()
         {
             return Err(CompileError::InvalidServer {
                 message: "tls internal cannot be combined with auto, cert/key, an ACME email, \
-                          or DNS-01 options"
+                          ACME challenge options, or DNS-01 options"
                     .to_string(),
             });
         }
@@ -6713,6 +6748,99 @@ mod tests {
             validate_config(&mixed_internal).is_err(),
             "tls.internal combined with tls.ca must be refused in validate_config"
         );
+
+        let mut alt_zero = PingclairConfig::default();
+        alt_zero.servers.push(ServerConfig {
+            name: Some("alpn-zero.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                alt_tlsalpn_port: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&alt_zero).is_err(),
+            "alt_tlsalpn_port == 0 must be refused in validate_config"
+        );
+
+        let mut disabled_all = PingclairConfig::default();
+        disabled_all.servers.push(ServerConfig {
+            name: Some("alpn-none.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                disable_http_challenge: true,
+                disable_tlsalpn_challenge: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&disabled_all).is_err(),
+            "disabling both HTTP-01 and TLS-ALPN-01 without DNS-01 must be refused"
+        );
+
+        let mut disabled_with_dns = PingclairConfig::default();
+        disabled_with_dns.servers.push(ServerConfig {
+            name: Some("alpn-dns.sandbox.test".to_string()),
+            tls: Some(TlsConfig {
+                auto: true,
+                disable_http_challenge: true,
+                disable_tlsalpn_challenge: true,
+                dns_challenge: Some(pingclair_core::config::DnsChallengeConfig {
+                    provider: Some(pingclair_core::config::DnsProviderConfig {
+                        name: "cloudflare".to_string(),
+                        arguments: vec!["test-token".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            validate_config(&disabled_with_dns).is_ok(),
+            "disabling both HTTP-01 and TLS-ALPN-01 with DNS-01 must succeed"
+        );
+
+        for (label, tls) in [
+            (
+                "disable_http_challenge",
+                TlsConfig {
+                    internal: true,
+                    disable_http_challenge: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "disable_tlsalpn_challenge",
+                TlsConfig {
+                    internal: true,
+                    disable_tlsalpn_challenge: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "alt_tlsalpn_port",
+                TlsConfig {
+                    internal: true,
+                    alt_tlsalpn_port: Some(8443),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut internal_with_flag = PingclairConfig::default();
+            internal_with_flag.servers.push(ServerConfig {
+                name: Some("internal-alpn.sandbox.test".to_string()),
+                tls: Some(tls),
+                ..Default::default()
+            });
+            assert!(
+                validate_config(&internal_with_flag).is_err(),
+                "tls.internal combined with {label} must be refused in validate_config"
+            );
+        }
 
         let mut internal_with_eab = PingclairConfig::default();
         internal_with_eab.servers.push(ServerConfig {

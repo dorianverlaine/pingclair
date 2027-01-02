@@ -466,10 +466,6 @@ fn set_acme_email(
 /// 🏛️ Parses the supported Caddy-standard `tls { issuer acme { ... } }` subset,
 /// converging directly into the same `TlsDirective` fields used by flat `tls`
 /// options.
-///
-/// Kept as one self-contained `match` so future ACME challenge controls
-/// (e.g. `disable_http_challenge`, `disable_tlsalpn_challenge`, `alt_tlsalpn_port`)
-/// attach cleanly here.
 fn parse_acme_issuer_block(
     d: &Directive,
     tls: &mut TlsDirective,
@@ -543,6 +539,64 @@ fn parse_acme_issuer_block(
             }
             "preferred_chains" => {
                 set_preferred_chains(tls, sub, "tls issuer acme preferred_chains")?;
+            }
+            "disable_http_challenge" => {
+                if sub.block.is_some() {
+                    return Err(AdapterError::BlockNotAllowed(
+                        "tls issuer acme disable_http_challenge".into(),
+                    ));
+                }
+                if !sub.args.is_empty() {
+                    return Err(AdapterError::ArgumentCount(
+                        "tls issuer acme disable_http_challenge".into(),
+                        0,
+                        sub.args.len(),
+                    ));
+                }
+                tls.disable_http_challenge = true;
+            }
+            "disable_tlsalpn_challenge" => {
+                if sub.block.is_some() {
+                    return Err(AdapterError::BlockNotAllowed(
+                        "tls issuer acme disable_tlsalpn_challenge".into(),
+                    ));
+                }
+                if !sub.args.is_empty() {
+                    return Err(AdapterError::ArgumentCount(
+                        "tls issuer acme disable_tlsalpn_challenge".into(),
+                        0,
+                        sub.args.len(),
+                    ));
+                }
+                tls.disable_tlsalpn_challenge = true;
+            }
+            "alt_tlsalpn_port" => {
+                if sub.block.is_some() {
+                    return Err(AdapterError::BlockNotAllowed(
+                        "tls issuer acme alt_tlsalpn_port".into(),
+                    ));
+                }
+                if tls.alt_tlsalpn_port.is_some() {
+                    return Err(AdapterError::InvalidArgument(
+                        "tls issuer acme alt_tlsalpn_port".into(),
+                        "a second `alt_tlsalpn_port` option is not allowed in the same `tls` block"
+                            .into(),
+                    ));
+                }
+                let raw = expect_single(sub, "tls issuer acme alt_tlsalpn_port")?;
+                let port: u16 = raw.parse().map_err(|_| {
+                    AdapterError::InvalidArgument(
+                        "tls issuer acme alt_tlsalpn_port".into(),
+                        format!("expected a TCP port number (1-65535), got `{raw}`"),
+                    )
+                })?;
+                if port == 0 {
+                    return Err(AdapterError::InvalidArgument(
+                        "tls issuer acme alt_tlsalpn_port".into(),
+                        "port must be between 1 and 65535".into(),
+                    ));
+                }
+                tls.alt_tlsalpn_port = Some(port);
             }
             other => {
                 return Err(AdapterError::UnknownDirective(format!(
@@ -774,7 +828,10 @@ pub(super) fn adapt_tls_directive(d: &Directive) -> Result<TlsDirective, Adapter
             || tls.eab.is_some()
             || saw_issuer
             || !tls.ca_roots.is_empty()
-            || tls.preferred_chains.is_some())
+            || tls.preferred_chains.is_some()
+            || tls.disable_http_challenge
+            || tls.disable_tlsalpn_challenge
+            || tls.alt_tlsalpn_port.is_some())
     {
         return Err(AdapterError::InvalidArgument(
             "tls".into(),

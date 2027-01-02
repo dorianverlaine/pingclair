@@ -25,8 +25,9 @@ pub mod secure_file;
 pub mod storage;
 
 pub use acme::{
-    AcmeClient, AcmeError, Certificate, ChainPreference, ChallengeHandler, ChallengeResponse,
-    ChallengeType, IssuerPolicy, load_trust_roots,
+    ACME_IDENTIFIER_OID, ACME_TLS_ALPN_PROTO, AcmeClient, AcmeError, Certificate, ChainPreference,
+    ChallengeHandler, ChallengeResponse, ChallengeType, IssuerPolicy, TlsAlpnChallengeHandler,
+    generate_tls_alpn_cert, load_trust_roots,
 };
 pub use auto_https::{AutoHttps, AutoHttpsConfig, AutoHttpsError, SiteAcmeIssuerConfig};
 pub use cert_store::{CertStore, CertStoreError};
