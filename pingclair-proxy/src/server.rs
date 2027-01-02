@@ -8068,6 +8068,9 @@ impl ProxyHttp for PingclairProxy {
         // 🍪 Before any middleware reads a cookie, and before the request is
         // written to an upstream that is not HTTP/2.
         Self::join_split_cookies(session.req_header_mut());
+        // 🚫 Fail closed on undeclared HTTP/1 chunked request trailers instead
+        // of silently discarding them in Pingora's BodyReader (#257).
+        session.as_mut().set_reject_trailers(true);
 
         if self.proxy_protocol_required && self.proxy_protocol_identity(session).is_none() {
             tracing::warn!("🚫 Rejected a TCP request that bypassed the PROXY protocol ingress");
@@ -8693,8 +8696,22 @@ impl ProxyHttp for PingclairProxy {
                 }
             }
 
-            // 🚫 Rejects declared request trailers because Pingora currently discards H1 trailers.
-            if session.req_header().headers.contains_key("trailer") {
+            // 🚫 Rejects declared request trailers and HTTP-chunked `x-amz-trailer`
+            // requests because Pingora cannot forward H1 trailers (#257).
+            // `Content-Length` + `Content-Encoding: aws-chunked` carries its
+            // trailers inside the payload bytes and passes through untouched.
+            let is_chunked_request = session
+                .req_header()
+                .headers
+                .get_all(http::header::TRANSFER_ENCODING)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
+            if session.req_header().headers.contains_key("trailer")
+                || (is_chunked_request
+                    && session.req_header().headers.contains_key("x-amz-trailer"))
+            {
                 tracing::debug!("🚫 Rejecting request trailers before handler dispatch");
                 session.as_mut().set_keepalive(None);
                 self.serve_error_page(session, ctx, 501).await?;
@@ -10355,7 +10372,11 @@ impl ProxyHttp for PingclairProxy {
             };
         }
 
-        if matches!(e.esource(), ErrorSource::Downstream) {
+        const UNSUPPORTED_TRAILER: ErrorType = ErrorType::new("UnsupportedTrailer");
+        let unsupported_trailer = *e.etype() == UNSUPPORTED_TRAILER
+            || *crate::upstream_failure::deepest_error_type(e) == UNSUPPORTED_TRAILER;
+
+        if matches!(e.esource(), ErrorSource::Downstream) || unsupported_trailer {
             // 🔌 Broken request framing cannot be reused. Set this before
             // writing the error so its header advertises the closure too.
             session.as_mut().set_keepalive(None);
@@ -10410,6 +10431,8 @@ impl ProxyHttp for PingclairProxy {
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
             408
+        } else if unsupported_trailer {
+            501
         } else {
             match e.etype() {
                 ErrorType::HTTPStatus(code) => *code,
@@ -10551,8 +10574,10 @@ impl ProxyHttp for PingclairProxy {
         // every `set_keepalive(None)` on the request path (413, 431, 501, PROXY
         // protocol), drains the request body, and refuses a connection that
         // overread a pipelined request.
-        let can_reuse_downstream =
-            served && !already_responded && !matches!(e.esource(), ErrorSource::Downstream);
+        let can_reuse_downstream = served
+            && !already_responded
+            && !matches!(e.esource(), ErrorSource::Downstream)
+            && !unsupported_trailer;
 
         pingora_proxy::FailToProxy {
             error_code: code,

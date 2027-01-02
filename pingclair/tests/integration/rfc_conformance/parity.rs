@@ -770,7 +770,57 @@ async fn recording_origin() -> (
     (address, transcript)
 }
 
-/// 🧾 An undeclared request trailer is forwarded or refused, never dropped.
+/// 📥 An origin that reads every upstream byte until EOF (or timeout) before replying.
+///
+/// Unlike `recording_origin`, this never stops early at the header-terminating
+/// `\r\n\r\n`, so chunked body assertions cannot race with packet splitting.
+async fn recording_origin_full() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<tokio::sync::Mutex<Vec<u8>>>,
+) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind a recording origin");
+    let address = listener.local_addr().expect("origin address");
+    let transcript = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let recorder = std::sync::Arc::clone(&transcript);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let recorder = std::sync::Arc::clone(&recorder);
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let _ = tokio::time::timeout(Duration::from_millis(400), async {
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                seen.extend_from_slice(&chunk[..read]);
+                                if let Some(header_end) =
+                                    seen.windows(4).position(|w| w == b"\r\n\r\n")
+                                    && seen[header_end + 4..].ends_with(b"0\r\n\r\n")
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+                recorder.lock().await.extend_from_slice(&seen);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (address, transcript)
+}
+
+/// 🧾 An undeclared request trailer is refused with 501, never silently dropped.
 ///
 /// RFC 9112 §7.1.2 makes the trailer section part of the chunked body, so a proxy
 /// that forwards the body without it forwards a different message — and the
@@ -778,14 +828,12 @@ async fn recording_origin() -> (
 /// announce it with `x-amz-trailer` rather than `Trailer:`, so the quiet path is
 /// the one real clients take.
 ///
-/// 📌 Forwarding request trailers is an opt-in in the recorded reference
-/// reading as well, and the same silent-drop report exists there; what the
-/// reference does not settle is what the *declared* case should answer, which is
-/// ours to decide. The reading is in the memory repository.
+/// With Pingora's opt-in `reject_trailers` enabled, Pingclair fails closed with
+/// `501 Not Implemented` and aborts the upstream request before sending a valid
+/// `0\r\n\r\n` terminator.
 #[tokio::test]
-#[ignore = "pingclair#257 — the trailer is dropped and the request is answered 200"]
 async fn test_undeclared_request_trailer_is_not_silently_dropped() {
-    let (address, transcript) = recording_origin().await;
+    let (address, transcript) = recording_origin_full().await;
     let mut server = TestServer::new_pingclairfile(&site(&format!(
         "reverse_proxy 127.0.0.1:{}",
         address.port()
@@ -802,14 +850,162 @@ async fn test_undeclared_request_trailer_is_not_silently_dropped() {
     let seen = transcript.lock().await.clone();
     server.stop();
 
-    let forwarded = seen
-        .windows(25)
-        .any(|window| window == b"x-amz-checksum-crc64nvme: ");
-    let refused = !head.starts_with("http/1.1 2");
     assert!(
-        forwarded || refused,
-        "the trailer must reach the origin or the request must be refused: head={head:?} seen={:?}",
+        head.starts_with("http/1.1 501"),
+        "undeclared chunked trailer must be rejected with 501: head={head:?} seen={:?}",
         String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        !seen.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "upstream must not receive a terminating 0\\r\\n\\r\\n when trailers were rejected: seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        !seen
+            .windows(25)
+            .any(|window| window == b"x-amz-checksum-crc64nvme: "),
+        "rejected trailer must not be forwarded upstream: seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+}
+
+/// ✅ A chunked POST without trailers continues to succeed with 200 OK.
+#[tokio::test]
+async fn test_chunked_post_without_trailers_succeeds() {
+    let (address, transcript) = recording_origin_full().await;
+    let mut server = TestServer::new_pingclairfile(&site(&format!(
+        "reverse_proxy 127.0.0.1:{}",
+        address.port()
+    )));
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let (head, _) = raw_http1(
+        &server,
+        b"POST /upload HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\
+          Content-Type: text/plain\r\nConnection: close\r\n\r\n\
+          5\r\nhello\r\n0\r\n\r\n",
+    )
+    .await;
+    let seen = transcript.lock().await.clone();
+    server.stop();
+
+    assert!(
+        head.starts_with("http/1.1 200"),
+        "chunked POST without trailers must succeed: head={head:?} seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        seen.windows(5).any(|window| window == b"hello"),
+        "body bytes must reach the origin: seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+    assert!(
+        seen.windows(5).any(|window| window == b"0\r\n\r\n"),
+        "chunked terminator must reach the origin: seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+}
+
+/// 🚫 HTTP chunked `x-amz-trailer` requests fail fast with 501 before proxying.
+#[tokio::test]
+async fn test_chunked_x_amz_trailer_is_rejected_with_501() {
+    let (address, transcript) = recording_origin().await;
+    let mut server = TestServer::new_pingclairfile(&site(&format!(
+        "reverse_proxy 127.0.0.1:{}",
+        address.port()
+    )));
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let (head, _) = raw_http1(
+        &server,
+        b"PUT /object HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: gzip, CHUNKED\r\n\
+          x-amz-trailer: x-amz-checksum-crc64nvme\r\nConnection: close\r\n\r\n\
+          5\r\nhello\r\n0\r\nx-amz-checksum-crc64nvme: abc123\r\n\r\n",
+    )
+    .await;
+    let seen = transcript.lock().await.clone();
+    server.stop();
+
+    assert!(
+        head.starts_with("http/1.1 501"),
+        "chunked x-amz-trailer request must fail fast with 501: head={head:?}"
+    );
+    assert!(
+        seen.is_empty(),
+        "fast-failed request must not reach the origin: seen={:?}",
+        String::from_utf8_lossy(&seen)
+    );
+}
+
+/// ✅ `Content-Length` + `Content-Encoding: aws-chunked` + `x-amz-trailer` passes through intact.
+#[tokio::test]
+async fn test_aws_chunked_content_length_x_amz_trailer_passes_through() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind origin");
+    let address = listener.local_addr().expect("origin address");
+    let payload = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n";
+    let received_body = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let body_store = Arc::clone(&received_body);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    }
+                }
+            };
+            while buf.len() - header_end < payload.len() {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            body_store
+                .lock()
+                .await
+                .extend_from_slice(&buf[header_end..]);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let mut server = TestServer::new_pingclairfile(&site(&format!(
+        "reverse_proxy 127.0.0.1:{}",
+        address.port()
+    )));
+    assert!(server.wait_until_ready().await, "server failed to start");
+
+    let mut request = format!(
+        "PUT /object HTTP/1.1\r\nHost: test\r\nContent-Encoding: aws-chunked\r\n\
+         x-amz-trailer: x-amz-checksum-crc32\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(payload);
+
+    let (head, _) = raw_http1(&server, &request).await;
+    let body = received_body.lock().await.clone();
+    server.stop();
+
+    assert!(
+        head.starts_with("http/1.1 200"),
+        "Content-Length aws-chunked request must pass through: head={head:?}"
+    );
+    assert_eq!(
+        body.as_slice(),
+        payload,
+        "aws-chunked payload bytes including trailing checksum must reach the origin intact"
     );
 }
 

@@ -14,12 +14,16 @@
     "https://github.com/cloudflare/pingora/pull/1265",
     "https://github.com/dorianverlaine/pingclair/issues/296",
     "https://github.com/cloudflare/pingora/issues/1143",
-    "https://github.com/cloudflare/pingora/pull/1147"
+    "https://github.com/cloudflare/pingora/pull/1147",
+    "https://github.com/dorianverlaine/pingclair/issues/257",
+    "https://github.com/cloudflare/pingora/issues/1266",
+    "https://github.com/cloudflare/pingora/pull/1267"
   ],
   "patches": [
     "274-upgrade-half-close.patch",
     "346-peer-disable-reuse.patch",
     "207-h2-informational-response.patch",
-    "296-h1-content-length-flush.patch"
+    "296-h1-content-length-flush.patch",
+    "257-h1-reject-trailers.patch"
   ]
 }
