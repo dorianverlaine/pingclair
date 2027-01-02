@@ -187,7 +187,8 @@ fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
         64,
         &log_path,
     );
-    let cases: [(&str, fn(&mut Layer4Server)); 7] = [
+    type Case = (&'static str, fn(&mut Layer4Server));
+    let cases: [Case; 7] = [
         ("proxy_upload_rate", |c| c.proxy_upload_rate = Some(1024)),
         ("proxy_download_rate", |c| {
             c.proxy_download_rate = Some(1024)
