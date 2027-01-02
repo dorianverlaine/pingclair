@@ -170,3 +170,99 @@ impl Metrics {
         }
     }
 }
+
+/// 📊 Fixed static outcome labels for `l4_health_probes_total` (#420).
+pub(crate) const HEALTH_OUTCOMES: [&str; 5] = [
+    "ok",
+    "timeout",
+    "io_error",
+    "status_mismatch",
+    "body_mismatch",
+];
+
+struct HealthCollectors {
+    health: IntGaugeVec,
+    probes: IntCounterVec,
+}
+
+static HEALTH_COLLECTORS: LazyLock<HealthCollectors> = LazyLock::new(|| {
+    let health = IntGaugeVec::new(
+        Opts::new(
+            "l4_upstream_health",
+            "Whether the configured Layer 4 upstream pool member is currently healthy (1) or unhealthy (0).",
+        ),
+        &["listener", "route", "member"],
+    )
+    .unwrap();
+    let probes = IntCounterVec::new(
+        Opts::new(
+            "l4_health_probes_total",
+            "Completed active Layer 4 health probes by ordinal member and outcome.",
+        ),
+        &["listener", "route", "member", "outcome"],
+    )
+    .unwrap();
+    REGISTRY
+        .register(Box::new(health.clone()))
+        .expect("L4 health gauge name is unique");
+    REGISTRY
+        .register(Box::new(probes.clone()))
+        .expect("L4 health counter name is unique");
+    HealthCollectors { health, probes }
+});
+
+/// 🩺 Precomputed bounded-cardinality metric handles for one pool member.
+///
+/// Labels use only listener address and one-based `route`/`member` ordinals;
+/// IP addresses, ports, and hostnames never become metric labels.
+pub(crate) struct HealthMemberMetrics {
+    pub(crate) listener: Box<str>,
+    pub(crate) route: Box<str>,
+    pub(crate) member: Box<str>,
+    health: IntGauge,
+    probes: [IntCounter; HEALTH_OUTCOMES.len()],
+}
+
+impl HealthMemberMetrics {
+    pub(crate) fn prepare(listener: &str, route_index: usize, member_index: usize) -> Self {
+        let route = (route_index + 1).to_string();
+        let member = (member_index + 1).to_string();
+        let c = &*HEALTH_COLLECTORS;
+        Self {
+            listener: listener.into(),
+            route: route.clone().into_boxed_str(),
+            member: member.clone().into_boxed_str(),
+            health: c.health.with_label_values(&[listener, &route, &member]),
+            probes: HEALTH_OUTCOMES.map(|outcome| {
+                c.probes
+                    .with_label_values(&[listener, &route, &member, outcome])
+            }),
+        }
+    }
+
+    pub(crate) fn set_healthy(&self, healthy: bool) {
+        self.health.set(i64::from(healthy));
+    }
+
+    pub(crate) fn record_probe(&self, outcome_index: usize) {
+        if pingclair_runtime::metrics::enabled() {
+            self.probes[outcome_index].inc();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn health_gauge_value(listener: &str, route: &str, member: &str) -> i64 {
+    HEALTH_COLLECTORS
+        .health
+        .with_label_values(&[listener, route, member])
+        .get()
+}
+
+#[cfg(test)]
+pub(crate) fn health_probe_count(listener: &str, route: &str, member: &str, outcome: &str) -> u64 {
+    HEALTH_COLLECTORS
+        .probes
+        .with_label_values(&[listener, route, member, outcome])
+        .get()
+}

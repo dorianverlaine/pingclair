@@ -322,6 +322,96 @@ pub const MAX_LAYER4_UPSTREAM_WEIGHT: u32 = 10_000;
 /// 🚦 Upper bound on a single upstream member's concurrent connection cap.
 pub const MAX_LAYER4_UPSTREAM_CONNECTIONS: usize = 4_096;
 
+/// 🩺 Default probe interval for active Layer 4 health checks, in milliseconds.
+pub const DEFAULT_LAYER4_HEALTH_INTERVAL_MS: u64 = 10_000;
+
+/// 🩺 Minimum probe interval for active Layer 4 health checks, in milliseconds.
+pub const MIN_LAYER4_HEALTH_INTERVAL_MS: u64 = 500;
+
+/// 🩺 Maximum probe interval for active Layer 4 health checks, in milliseconds.
+pub const MAX_LAYER4_HEALTH_INTERVAL_MS: u64 = 3_600_000;
+
+/// ⏱️ Default probe timeout for active Layer 4 health checks, in milliseconds.
+pub const DEFAULT_LAYER4_HEALTH_TIMEOUT_MS: u64 = 2_000;
+
+/// ⏱️ Minimum probe timeout for active Layer 4 health checks, in milliseconds.
+pub const MIN_LAYER4_HEALTH_TIMEOUT_MS: u64 = 100;
+
+/// 📈 Default consecutive successes required to mark an unhealthy member healthy.
+pub const DEFAULT_LAYER4_HEALTH_RISE: u32 = 2;
+
+/// 📉 Default consecutive failures required to mark a healthy member unhealthy.
+pub const DEFAULT_LAYER4_HEALTH_FALL: u32 = 3;
+
+/// 📏 Upper bound on `rise` and `fall` thresholds for Layer 4 health checks.
+pub const MAX_LAYER4_HEALTH_THRESHOLD: u32 = 100;
+
+/// 🌐 Default expected HTTP status code for active Layer 4 HTTP health probes.
+pub const DEFAULT_LAYER4_HTTP_HEALTH_STATUS: u16 = 200;
+
+/// 📏 Maximum length in bytes of `http.expect_body` for Layer 4 health probes.
+pub const MAX_LAYER4_HEALTH_EXPECT_BODY_LEN: usize = 4_096;
+
+/// 📏 Maximum length in bytes of `http.path` for Layer 4 health probes.
+pub const MAX_LAYER4_HEALTH_PATH_LEN: usize = 2_048;
+
+/// 📏 Maximum length in bytes of `http.host` for Layer 4 health probes.
+pub const MAX_LAYER4_HEALTH_HOST_LEN: usize = 255;
+
+/// 🌐 Optional HTTP/1.1 probe parameters for active Layer 4 health checks (#420).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer4HttpHealthProbe {
+    /// 📍 Request target path (must start with `/` and contain no whitespace or control bytes).
+    pub path: String,
+    /// 🏷️ Optional `Host` header value (defaults to the member's socket address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 🔢 Expected HTTP status code (`100..=599`, default `200`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<u16>,
+    /// 🔎 Optional substring required in the response body (at most 4096 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_body: Option<String>,
+}
+
+/// 🩺 Active background health-check policy for a Layer 4 TCP upstream pool (#420).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer4HealthCheck {
+    /// ⏱️ Time between probe attempts per member, in milliseconds (`500..=3_600_000`).
+    #[serde(default = "default_health_interval_ms")]
+    pub interval_ms: u64,
+    /// ⏱️ Total timeout budget per probe attempt, in milliseconds (`100..=interval_ms`).
+    #[serde(default = "default_health_timeout_ms")]
+    pub timeout_ms: u64,
+    /// 📈 Consecutive successful probes required to mark an unhealthy member healthy (`1..=100`).
+    #[serde(default = "default_health_rise")]
+    pub rise: u32,
+    /// 📉 Consecutive failed probes required to mark a healthy member unhealthy (`1..=100`).
+    #[serde(default = "default_health_fall")]
+    pub fall: u32,
+    /// 🌐 Optional HTTP/1.1 probe; when absent, a TCP connect probe is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<Layer4HttpHealthProbe>,
+    /// 🛑 Closes established sessions connected to a member when it transitions to unhealthy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminate_on_unhealthy: bool,
+}
+
+impl Default for Layer4HealthCheck {
+    fn default() -> Self {
+        Self {
+            interval_ms: DEFAULT_LAYER4_HEALTH_INTERVAL_MS,
+            timeout_ms: DEFAULT_LAYER4_HEALTH_TIMEOUT_MS,
+            rise: DEFAULT_LAYER4_HEALTH_RISE,
+            fall: DEFAULT_LAYER4_HEALTH_FALL,
+            http: None,
+            terminate_on_unhealthy: false,
+        }
+    }
+}
+
 /// 🎯 One static upstream target inside a Layer 4 pool (#419).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +442,9 @@ pub struct Layer4Route {
     /// ⚖️ Selection policy for `upstreams` (default `round_robin`).
     #[serde(default, skip_serializing_if = "Layer4LbPolicy::is_default")]
     pub lb_policy: Layer4LbPolicy,
+    /// 🩺 Optional active background health checks for `upstreams` (#420).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<Layer4HealthCheck>,
     /// 🌐 An opt-in DNS source, mutually exclusive with static upstreams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<super::Layer4Dynamic>,
@@ -394,6 +487,22 @@ fn is_false(value: &bool) -> bool {
 
 fn default_upstream_weight() -> u32 {
     1
+}
+
+fn default_health_interval_ms() -> u64 {
+    DEFAULT_LAYER4_HEALTH_INTERVAL_MS
+}
+
+fn default_health_timeout_ms() -> u64 {
+    DEFAULT_LAYER4_HEALTH_TIMEOUT_MS
+}
+
+fn default_health_rise() -> u32 {
+    DEFAULT_LAYER4_HEALTH_RISE
+}
+
+fn default_health_fall() -> u32 {
+    DEFAULT_LAYER4_HEALTH_FALL
 }
 
 fn max_connections() -> usize {

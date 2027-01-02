@@ -19,7 +19,8 @@ build does.
   publication and shutdown drain. Blocked peers are refused before preread.
 - Route reloads affect new connections; listener topology or limits require
   restart. Failed preparation publishes nothing. Static upstream names resolve
-  at load/reload, without periodic DNS refresh or health checking.
+  at load/reload, without periodic DNS refresh. Active background health checks
+  are opt-in per TCP upstream pool (`health_check { … }`).
 - Extract shared runtime infrastructure only when a concrete consumer needs it.
   `pingclair-runtime::trusted_proxy::TrustedProxySnapshot` owns the shared
   lock-free CIDR snapshot type consumed by both HTTP and Layer 4 through
@@ -92,7 +93,20 @@ from `l4_bytes_total` and `upstream_bytes_sent`. Multi-upstream TCP pools
 selection (`weight` 1..=10000), per-member `max_connections` (1..=4096) with
 RAII release, and bounded connect-only failover across up to four distinct
 members without replaying post-connect data. `upstreams` and non-default
-`lb_policy` are refused on UDP listeners and dynamic routes. Opt-in Linux
+`lb_policy` are refused on UDP listeners and dynamic routes. Active background
+health checks (`health_check { interval <d>; timeout <d>; rise <n>; fall <n>;
+http_path <path>; http_host <host>; http_status <code>; http_body <substr>;
+terminate_on_unhealthy }`) run inside a process-owned `HealthRuntime` alongside
+`DnsRuntime` with a global limit of 32 concurrent probes across active and
+retiring generations. Default probes dial TCP within `timeout` (100 ms up to
+`interval`; `interval` 500 ms..=3600 s; `rise`/`fall` 1..=100); HTTP/1.1 probes
+enforce a strict 64 KiB response ceiling and reject control characters or
+whitespace in `http_path`/`http_host`. Single `upstream <addr>` entries with
+`health_check` promote into a one-member pool in the adapter; JSON loads reject
+`health_check` on UDP listeners, dynamic routes, and non-pool routes. Optional
+`terminate_on_unhealthy` signals established session guards to abort `relay`
+when a member transitions healthy→unhealthy while finalizing session metrics
+and access logs. Opt-in Linux
 transparent source-IP binding (`proxy_bind transparent` inside `proxy { … }`,
 JSON `transparent: true`) binds the effective client IP via `IP_TRANSPARENT` /
 `IPV6_TRANSPARENT` (with `IP_BIND_ADDRESS_NO_PORT` on IPv4), refuses UDP
@@ -216,12 +230,19 @@ so changing what a route ordinal means does not reset its accumulated values.
 | `l4_upstream_connect_attempts_total` | `route` | Address attempts started by static or dynamic routes, including fallback |
 | `l4_dns_refreshes_total` | `route`, `reason` | Completed or retired DNS jobs observed by that route |
 | `l4_dns_pool_available` | `route` | A usable DNS snapshot exists before its hard deadline |
+| `l4_upstream_health` | `route`, `member` | Current health state (`1` healthy, `0` unhealthy or retired) by 1-based ordinal |
+| `l4_health_probes_total` | `route`, `member`, `outcome` | Completed active probes (`ok`, `timeout`, `io_error`, `status_mismatch`, `body_mismatch`) |
 
 Every family also has a `listener` label. Byte directions are
 `client_to_upstream` and `upstream_to_client`; replayed preread bytes count once,
 when written upstream. `declined_tls` is a diagnostic, not necessarily a rejected
 connection: unsupported or malformed TLS-shaped input may still use a non-TLS
 route. It does not claim that every declined input is malformed.
+
+Health-check gauges reset to zero when a generation retires on reload or when
+shutdown begins; failed reload drafts never mutate published gauges. Health
+metric `member` labels use one-based declaration ordinals, never upstream IP
+addresses, ports, or hostnames.
 
 DNS refresh reasons are `available`, `empty`, `nxdomain`, `transient`, `timeout`,
 `invalid` and `cancelled`. Identical full source policies may share a DNS job;
@@ -301,7 +322,8 @@ reason and OS error number, without a destination-derived metric label.
 
 Selection returns once TCP connects. Even a server-first protocol or an immediate
 post-connect reset cannot trigger replay to another peer. There is no passive
-quarantine or active health checking, and no per-I/O selection work in the relay.
+quarantine and no per-I/O selection work in the relay; opt-in active health
+probing is scoped to `upstreams` pools via `health_check`.
 
 ## 🌐 DNS dependency verification
 

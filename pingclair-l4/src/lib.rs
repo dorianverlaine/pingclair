@@ -12,6 +12,9 @@ pub use relay::{RelayOptions, relay};
 mod dns;
 pub use dns::{DnsPreparation, DnsRuntime};
 
+mod health;
+pub use health::{HealthPreparation, HealthRuntime};
+
 mod dial;
 mod metrics;
 mod observation;

@@ -478,6 +478,7 @@ async fn established_relay_drops_the_route_generation_and_dynamic_pool() {
             upstream: String::new(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             dynamic: Some(Layer4Dynamic::A(config)),
             proxy_protocol: None,
             transparent: false,

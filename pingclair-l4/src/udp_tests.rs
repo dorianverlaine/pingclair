@@ -31,6 +31,7 @@ fn udp_config(
         upstream: upstream.to_string(),
         upstreams: vec![],
         lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+        health_check: None,
         proxy_protocol: None,
         transparent: false,
     });

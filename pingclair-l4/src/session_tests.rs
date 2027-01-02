@@ -39,6 +39,7 @@ fn config(address: SocketAddr) -> Layer4Server {
         upstream: address.to_string(),
         upstreams: vec![],
         lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+        health_check: None,
         proxy_protocol: None,
         transparent: false,
     });
@@ -83,6 +84,7 @@ async fn plain_input_reaches_only_the_fallback_route() {
         upstream: origin.local_addr().unwrap().to_string(),
         upstreams: vec![],
         lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+        health_check: None,
         proxy_protocol: None,
         transparent: false,
     });
@@ -116,6 +118,7 @@ async fn timeout_and_overflow_do_not_dial_the_fallback() {
             upstream: origin.local_addr().unwrap().to_string(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             proxy_protocol: None,
             transparent: false,
         });
@@ -229,6 +232,7 @@ async fn proxy_protocol_header_precedes_payload_and_excludes_header_bytes_from_m
             upstream: origin_addr.to_string(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             proxy_protocol: Some(ProxyProtocolVersion::V2),
             transparent: false,
         });
@@ -348,6 +352,7 @@ async fn proxy_protocol_header_write_stalls_and_drops_fail_in_connect_phase() {
             upstream: refused_port.to_string(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             proxy_protocol: Some(ProxyProtocolVersion::V2),
             transparent: false,
         });
@@ -411,6 +416,7 @@ async fn inbound_proxy_protocol_strips_header_canonicalizes_identity_and_exclude
             upstream: origin_addr.to_string(),
             upstreams: vec![],
             lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+            health_check: None,
             proxy_protocol: None,
             transparent: false,
         });
@@ -592,6 +598,7 @@ async fn dynamic_cloudflare_trust_fails_closed_updates_live_and_canonicalizes_ma
         upstream: origin_addr.to_string(),
         upstreams: vec![],
         lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+        health_check: None,
         proxy_protocol: None,
         transparent: false,
     });
@@ -697,6 +704,7 @@ fn prepare_probes_transparent_support_and_fails_closed_when_unavailable() {
         upstream: "127.0.0.1:8443".into(),
         upstreams: vec![],
         lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
+        health_check: None,
         proxy_protocol: None,
         transparent: true,
     });

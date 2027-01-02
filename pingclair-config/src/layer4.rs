@@ -5,9 +5,11 @@
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    Layer4Network, Layer4Server, MAX_LAYER4_UPSTREAM_CONNECTIONS, MAX_LAYER4_UPSTREAM_WEIGHT,
-    PingclairConfig, h3_udp_addresses, normalize_domain_host, normalize_listen_addr,
-    socket_addresses_overlap,
+    Layer4HealthCheck, Layer4Network, Layer4Server, MAX_LAYER4_HEALTH_EXPECT_BODY_LEN,
+    MAX_LAYER4_HEALTH_HOST_LEN, MAX_LAYER4_HEALTH_INTERVAL_MS, MAX_LAYER4_HEALTH_PATH_LEN,
+    MAX_LAYER4_HEALTH_THRESHOLD, MAX_LAYER4_UPSTREAM_CONNECTIONS, MAX_LAYER4_UPSTREAM_WEIGHT,
+    MIN_LAYER4_HEALTH_INTERVAL_MS, MIN_LAYER4_HEALTH_TIMEOUT_MS, PingclairConfig, h3_udp_addresses,
+    normalize_domain_host, normalize_listen_addr, socket_addresses_overlap,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -180,10 +182,11 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                 && (route.dynamic.is_some()
                     || route.proxy_protocol.is_some()
                     || !route.upstreams.is_empty()
-                    || !route.lb_policy.is_default())
+                    || !route.lb_policy.is_default()
+                    || route.health_check.is_some())
             {
                 return Err(invalid(
-                    "layer4 dynamic upstreams, upstream pools, lb_policy, and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
+                    "layer4 dynamic upstreams, upstream pools, lb_policy, health_check, and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
                 ));
             }
             if udp && route.transparent {
@@ -201,6 +204,14 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
             }
             if !route.lb_policy.is_default() && route.upstreams.is_empty() {
                 return Err(invalid("layer4 lb_policy requires an upstream pool"));
+            }
+            if let Some(health_check) = &route.health_check {
+                if route.dynamic.is_some() || route.upstreams.is_empty() {
+                    return Err(invalid(
+                        "layer4 health_check requires a static TCP upstream pool (upstreams)",
+                    ));
+                }
+                validate_health_check(health_check)?;
             }
             if !route.upstreams.is_empty() {
                 for target in &route.upstreams {
@@ -325,6 +336,78 @@ fn validate_udp_options(server: &Layer4Server) -> CompileResult<()> {
         return Err(invalid(format!(
             "layer4 proxy_buffer_size on a UDP listener is the datagram size limit and cannot exceed {MAX_UDP_DATAGRAM} bytes"
         )));
+    }
+    Ok(())
+}
+
+/// 🩺 Validates active background health-check settings across DSL, JSON, reload, and Admin API.
+fn validate_health_check(hc: &Layer4HealthCheck) -> CompileResult<()> {
+    if !(MIN_LAYER4_HEALTH_INTERVAL_MS..=MAX_LAYER4_HEALTH_INTERVAL_MS).contains(&hc.interval_ms) {
+        return Err(invalid(format!(
+            "layer4 health_check interval_ms must be between {MIN_LAYER4_HEALTH_INTERVAL_MS} and {MAX_LAYER4_HEALTH_INTERVAL_MS}"
+        )));
+    }
+    if hc.timeout_ms < MIN_LAYER4_HEALTH_TIMEOUT_MS || hc.timeout_ms > hc.interval_ms {
+        return Err(invalid(format!(
+            "layer4 health_check timeout_ms must be between {MIN_LAYER4_HEALTH_TIMEOUT_MS} and interval_ms ({})",
+            hc.interval_ms
+        )));
+    }
+    if hc.rise == 0 || hc.rise > MAX_LAYER4_HEALTH_THRESHOLD {
+        return Err(invalid(format!(
+            "layer4 health_check rise must be between 1 and {MAX_LAYER4_HEALTH_THRESHOLD}"
+        )));
+    }
+    if hc.fall == 0 || hc.fall > MAX_LAYER4_HEALTH_THRESHOLD {
+        return Err(invalid(format!(
+            "layer4 health_check fall must be between 1 and {MAX_LAYER4_HEALTH_THRESHOLD}"
+        )));
+    }
+    if let Some(http) = &hc.http {
+        if http.path.is_empty() || !http.path.starts_with('/') {
+            return Err(invalid("layer4 health_check http path must start with '/'"));
+        }
+        if http.path.len() > MAX_LAYER4_HEALTH_PATH_LEN {
+            return Err(invalid(format!(
+                "layer4 health_check http path must not exceed {MAX_LAYER4_HEALTH_PATH_LEN} bytes"
+            )));
+        }
+        if http
+            .path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(invalid(
+                "layer4 health_check http path must not contain control characters or whitespace",
+            ));
+        }
+        if let Some(host) = &http.host {
+            if host.is_empty() || host.len() > MAX_LAYER4_HEALTH_HOST_LEN {
+                return Err(invalid(format!(
+                    "layer4 health_check http host must be between 1 and {MAX_LAYER4_HEALTH_HOST_LEN} bytes"
+                )));
+            }
+            if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(invalid(
+                    "layer4 health_check http host must not contain control characters or whitespace",
+                ));
+            }
+        }
+        if http
+            .expected_status
+            .is_some_and(|code| !(100..=599).contains(&code))
+        {
+            return Err(invalid(
+                "layer4 health_check http expected_status must be between 100 and 599",
+            ));
+        }
+        if let Some(body) = &http.expect_body
+            && (body.is_empty() || body.len() > MAX_LAYER4_HEALTH_EXPECT_BODY_LEN)
+        {
+            return Err(invalid(format!(
+                "layer4 health_check http expect_body must be between 1 and {MAX_LAYER4_HEALTH_EXPECT_BODY_LEN} bytes"
+            )));
+        }
     }
     Ok(())
 }

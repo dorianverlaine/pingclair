@@ -234,6 +234,9 @@ mod proxy_protocol;
 #[path = "layer4_pools.rs"]
 mod pools;
 
+#[path = "layer4_health.rs"]
+mod health;
+
 /// 🧯 A pure L4 relay starts without touching certificate storage.
 ///
 /// The reported deployment ran on a read-only root filesystem with no

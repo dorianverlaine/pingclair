@@ -4,6 +4,7 @@
 //! ⚖️ Multi-upstream TCP pool with selection policies, weights, caps, and connect-only failover (#419).
 
 use super::{Upstream, is_retryable_connect_error};
+use arc_swap::ArcSwap;
 use pingclair_core::config::{
     Layer4LbPolicy, Layer4UpstreamTarget, MAX_LAYER4_UPSTREAM_CONNECTIONS,
     MAX_LAYER4_UPSTREAM_WEIGHT,
@@ -14,8 +15,9 @@ use std::hash::BuildHasher;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// 🔁 Maximum distinct pool members dialed by a single connection on connect failure.
@@ -24,16 +26,40 @@ const MAX_FAILOVER_MEMBERS: usize = 4;
 /// 📏 Largest gcd-reduced smooth weighted round-robin cycle precomputed at load time.
 const MAX_RR_SCHEDULE_LEN: usize = 1_024;
 
+/// 🛑 Per-healthy-epoch termination signal shared with established sessions (#420).
+///
+/// Pairing `tripped` with `Notify` eliminates lost wakeups between acquiring a
+/// guard and awaiting `terminated()` across a concurrent unhealthy transition.
+struct HealthEpoch {
+    tripped: AtomicBool,
+    notify: Notify,
+}
+
+impl HealthEpoch {
+    fn new() -> Self {
+        Self {
+            tripped: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn trip(&self) {
+        self.tripped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 /// 🎯 One resolved backend member inside an [`UpstreamPool`].
 ///
 /// Health checks (#420) hold `Arc<PoolMember>` references and toggle `healthy`
-/// without disrupting active tunnels whose [`MemberGuard`]s remain valid.
+/// without disrupting active tunnels unless `terminate_on_unhealthy` is enabled.
 pub(crate) struct PoolMember {
     upstream: Upstream,
     weight: u32,
     max_connections: Option<usize>,
     active_connections: AtomicUsize,
     healthy: AtomicBool,
+    health_epoch: ArcSwap<HealthEpoch>,
 }
 
 impl PoolMember {
@@ -63,11 +89,11 @@ impl PoolMember {
             max_connections,
             active_connections: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
+            health_epoch: ArcSwap::new(Arc::new(HealthEpoch::new())),
         })
     }
 
     /// 📍 Resolved socket addresses for this member (at most 64, sorted unique).
-    #[allow(dead_code, reason = "hook for health checking (#420)")]
     pub(crate) fn addresses(&self) -> &[SocketAddr] {
         self.upstream.addresses()
     }
@@ -96,9 +122,20 @@ impl PoolMember {
     }
 
     /// 🩺 Updates eligibility for new connections without closing existing tunnels.
-    #[allow(dead_code, reason = "hook for active/passive health checks (#420)")]
     pub(crate) fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::Release);
+    }
+
+    /// 🛑 Marks this member unhealthy and wakes every session guard acquired in this epoch.
+    ///
+    /// A SeqCst store-load barrier paired with [`PoolMember::try_acquire`] guarantees
+    /// that a concurrent session either fails its health re-check or receives the
+    /// exact epoch object that `trip()` notifies.
+    pub(crate) fn mark_unhealthy_and_terminate(&self) {
+        self.healthy.store(false, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let previous = self.health_epoch.swap(Arc::new(HealthEpoch::new()));
+        previous.trip();
     }
 
     fn has_capacity(&self) -> bool {
@@ -133,11 +170,16 @@ impl PoolMember {
                 }
             }
         }
+        let unhealthy_epoch = self.health_epoch.load_full();
+        // 🛡️ Pair with `mark_unhealthy_and_terminate` so no session can observe both
+        // the replacement epoch and the pre-transition `healthy = true`.
+        fence(Ordering::SeqCst);
         let guard = MemberGuard {
             member: Arc::clone(self),
+            unhealthy_epoch,
         };
         // 🛡️ Re-check health after acquiring so a concurrent `set_healthy(false)` rolls back via Drop.
-        if !self.is_healthy() {
+        if !self.healthy.load(Ordering::SeqCst) {
             return None;
         }
         Some(guard)
@@ -150,6 +192,7 @@ impl PoolMember {
 /// [`UpstreamPool`] or `PreparedListener` generation across hot reloads.
 pub(crate) struct MemberGuard {
     member: Arc<PoolMember>,
+    unhealthy_epoch: Arc<HealthEpoch>,
 }
 
 impl std::fmt::Debug for MemberGuard {
@@ -168,6 +211,21 @@ impl MemberGuard {
     #[allow(dead_code, reason = "hook for observability and tests")]
     pub(crate) fn member(&self) -> &Arc<PoolMember> {
         &self.member
+    }
+
+    /// 🛑 Resolves once the member transitions unhealthy with `terminate_on_unhealthy`.
+    pub(crate) async fn terminated(&self) {
+        loop {
+            let notified = self.unhealthy_epoch.notify.notified();
+            tokio::pin!(notified);
+            // 🧷 Register before reading `tripped` so `notify_waiters()` cannot
+            // fire between the flag check and the first poll.
+            notified.as_mut().enable();
+            if self.unhealthy_epoch.tripped.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 

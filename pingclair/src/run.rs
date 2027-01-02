@@ -444,6 +444,8 @@ pub(crate) fn run_server_with_adapter(
     ));
     let dns_runtime = Arc::clone(&layer4);
     let l4_dns = bg_handle.spawn(async move { dns_runtime.run_dns().await });
+    let health_runtime = Arc::clone(&layer4);
+    let l4_health = bg_handle.spawn(async move { health_runtime.run_health().await });
     let config_publisher: Arc<dyn pingclair_proxy::server::ConfigPublisher> =
         Arc::new(RuntimeListeners::new(
             RuntimePublisherInputs {
@@ -569,6 +571,7 @@ pub(crate) fn run_server_with_adapter(
         server.watch_execution_phase(),
         Duration::from_secs(grace_period_secs),
         l4_dns,
+        l4_health,
     ));
 
     println!("🚀 Pingclair running...");
