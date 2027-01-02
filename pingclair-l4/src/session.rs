@@ -6,7 +6,7 @@
 use crate::dns::{DnsPreparation, Source};
 use crate::metrics::Metrics;
 use crate::observation::{Counted, Observation, Outcome, Phase};
-use crate::upstream::Upstream;
+use crate::upstream::{MemberGuard, Upstream, UpstreamPool};
 use crate::{Classification, ClientHello, RelayOptions, classify, relay};
 use pingclair_core::config::{
     IpRanges, Layer4Dynamic, Layer4IpVersions, Layer4Server, Layer4TlsMatcher, ProxyProtocolVersion,
@@ -56,16 +56,18 @@ struct Route {
 
 enum Destination {
     Static(Upstream),
+    Pool(UpstreamPool),
     Dynamic(Source),
 }
 
 impl Destination {
     async fn connect(
         &self,
+        client_ip: IpAddr,
         budget: Duration,
         attempts: Option<&IntCounter>,
         transparent_source: Option<IpAddr>,
-    ) -> io::Result<tokio::net::TcpStream> {
+    ) -> io::Result<(tokio::net::TcpStream, Option<MemberGuard>)> {
         let dial = |address| {
             if let Some(attempts) = attempts {
                 attempts.inc();
@@ -73,8 +75,18 @@ impl Destination {
             crate::dial::dial_tcp(address, transparent_source)
         };
         match self {
-            Self::Static(upstream) => upstream.connect_with(budget, dial).await,
-            Self::Dynamic(source) => source.connect_with(budget, dial).await,
+            Self::Static(upstream) => upstream
+                .connect_with(budget, dial)
+                .await
+                .map(|stream| (stream, None)),
+            Self::Pool(pool) => pool
+                .connect_with(client_ip, budget, dial)
+                .await
+                .map(|(stream, guard)| (stream, Some(guard))),
+            Self::Dynamic(source) => source
+                .connect_with(budget, dial)
+                .await
+                .map(|stream| (stream, None)),
         }
     }
 }
@@ -229,9 +241,30 @@ impl PreparedListener {
         let mut transparent_needs_v6 = false;
         let listener = pingclair_core::config::normalize_listen_addr(&config.listen);
         for (index, route) in config.routes.iter().enumerate() {
-            let upstream = match (&route.dynamic, route.upstream.is_empty()) {
-                (None, false) => Destination::Static(Upstream::prepare(&route.upstream)?),
-                (Some(Layer4Dynamic::A(config)), true) => {
+            let upstream = match (
+                &route.dynamic,
+                route.upstream.is_empty(),
+                route.upstreams.is_empty(),
+            ) {
+                (None, false, true) => {
+                    if !route.lb_policy.is_default() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "L4 lb_policy requires an upstream pool",
+                        ));
+                    }
+                    Destination::Static(Upstream::prepare(&route.upstream)?)
+                }
+                (None, true, false) => {
+                    Destination::Pool(UpstreamPool::prepare(&route.upstreams, route.lb_policy)?)
+                }
+                (Some(Layer4Dynamic::A(config)), true, true) => {
+                    if !route.lb_policy.is_default() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "L4 lb_policy is not supported with dynamic upstreams",
+                        ));
+                    }
                     let dns = dns.as_deref_mut().ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -242,7 +275,7 @@ impl PreparedListener {
                     dns.observe(&source, &listener, index);
                     Destination::Dynamic(source)
                 }
-                (None, true) | (Some(_), false) => {
+                _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "L4 route requires exactly one upstream source",
@@ -256,6 +289,16 @@ impl PreparedListener {
                             match address.ip().to_canonical() {
                                 IpAddr::V4(_) => transparent_needs_v4 = true,
                                 IpAddr::V6(_) => transparent_needs_v6 = true,
+                            }
+                        }
+                    }
+                    Destination::Pool(pool) => {
+                        for member in pool.members() {
+                            for address in member.addresses() {
+                                match address.ip().to_canonical() {
+                                    IpAddr::V4(_) => transparent_needs_v4 = true,
+                                    IpAddr::V6(_) => transparent_needs_v6 = true,
+                                }
                             }
                         }
                     }
@@ -506,9 +549,9 @@ impl PreparedListener {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "L4 timeout overflow"))?;
         let attempts = observation.metrics.map(|metrics| metrics.attempts(index));
         let transparent_source = route.transparent.then_some(effective_peer.ip());
-        let mut upstream = route
+        let (mut upstream, _member_guard) = route
             .upstream
-            .connect(self.connect_timeout, attempts, transparent_source)
+            .connect(peer_ip, self.connect_timeout, attempts, transparent_source)
             .await?;
         observation.upstream_addr = Some(upstream.peer_addr()?);
         upstream.set_nodelay(true)?;

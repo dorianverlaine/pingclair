@@ -21,6 +21,8 @@ async fn cancellation_logs_once_and_unchanged_destinations_reuse_the_writer() {
     config.routes.push(Layer4Route {
         dynamic: None,
         upstream: "127.0.0.1:1".into(),
+        upstreams: vec![],
+        lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
         matches: vec![Layer4Matcher {
             tls: Some(Layer4TlsMatcher::default()),
             remote_ip: vec![],

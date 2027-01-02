@@ -60,6 +60,8 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                     remote_ip: vec!["192.0.2.0/24".into(), "::1".into()],
                 }],
                 upstream: "backend.example:443".into(),
+                upstreams: vec![],
+                lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                 proxy_protocol: None,
                 transparent: false,
             },
@@ -67,6 +69,8 @@ fn layer4_adapts_complete_structure_and_round_trips_json() {
                 dynamic: None,
                 matches: vec![],
                 upstream: "127.0.0.1:8443".into(),
+                upstreams: vec![],
+                lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                 proxy_protocol: None,
                 transparent: false,
             },
@@ -1300,5 +1304,227 @@ fn layer4_transparent_bind_parses_round_trips_and_fails_closed() {
     #[cfg(target_os = "linux")]
     {
         crate::compiler::validate_config(&round_trip).unwrap();
+    }
+}
+
+#[test]
+fn layer4_upstream_pools_adapt_normalize_and_round_trip_json() {
+    use pingclair_core::config::{Layer4LbPolicy, Layer4UpstreamTarget};
+
+    let source = r#"{
+        layer4 {
+            :9443 {
+                route {
+                    proxy {
+                        lb_policy least_conn
+                        upstream 127.0.0.1:8001 weight 3 max_connections 10
+                        upstream 后端.例子.测试:8002 {
+                            weight 2
+                            max_connections 20
+                        }
+                    }
+                }
+            }
+            :9444 {
+                route {
+                    proxy {
+                        upstream 127.0.0.1:8003 max_connections 5
+                    }
+                }
+            }
+        }
+    }"#;
+    let config = crate::compile(source).expect("L4 pool config compiles");
+    let route0 = &config.layer4[0].routes[0];
+    assert!(route0.upstream.is_empty());
+    assert_eq!(route0.lb_policy, Layer4LbPolicy::LeastConn);
+    assert_eq!(
+        route0.upstreams,
+        vec![
+            Layer4UpstreamTarget {
+                address: "127.0.0.1:8001".into(),
+                weight: 3,
+                max_connections: Some(10),
+            },
+            Layer4UpstreamTarget {
+                address: "xn--fqrs81g.xn--fsqu00a.xn--0zwm56d:8002".into(),
+                weight: 2,
+                max_connections: Some(20),
+            },
+        ]
+    );
+    let route1 = &config.layer4[1].routes[0];
+    assert!(route1.upstream.is_empty());
+    assert_eq!(route1.lb_policy, Layer4LbPolicy::RoundRobin);
+    assert_eq!(
+        route1.upstreams,
+        vec![Layer4UpstreamTarget {
+            address: "127.0.0.1:8003".into(),
+            weight: 1,
+            max_connections: Some(5),
+        }]
+    );
+
+    // 🔁 Round-trip through JSON and verify default fields stay omitted.
+    let json = serde_json::to_value(&config).unwrap();
+    assert!(json["layer4"][0]["routes"][0].get("upstream").is_none());
+    assert_eq!(json["layer4"][0]["routes"][0]["lb_policy"], "least_conn");
+    assert!(json["layer4"][1]["routes"][0].get("lb_policy").is_none());
+    let decoded: PingclairConfig = serde_json::from_value(json).unwrap();
+    crate::compiler::validate_config(&decoded).unwrap();
+    assert_eq!(decoded.layer4, config.layer4);
+
+    // ⚖️ Every documented selection policy compiles in the DSL.
+    for policy in ["round_robin", "least_conn", "ip_hash", "random"] {
+        let cfg = format!(
+            "{{\n layer4 {{\n :9445 {{\n route {{\n proxy {{\n lb_policy {policy}\n upstream 127.0.0.1:1\n upstream 127.0.0.1:2\n }}\n }}\n }}\n }}\n}}"
+        );
+        crate::compile(&cfg).unwrap_or_else(|e| panic!("{policy} failed: {e}"));
+    }
+}
+
+#[test]
+fn layer4_upstream_pools_fail_closed_in_dsl_and_json() {
+    // 🚫 DSL rejections for invalid policy, bounds, duplicates, conflicts, and UDP.
+    for (bad, expected) in [
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n lb_policy bogus\n upstream 127.0.0.1:1\n }\n }\n }\n }\n}",
+            "lb_policy requires",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 weight 0\n }\n }\n }\n }\n}",
+            "weight",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 weight 10001\n }\n }\n }\n }\n}",
+            "weight",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 max_connections 0\n }\n }\n }\n }\n}",
+            "max_connections",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 max_connections 4097\n }\n }\n }\n }\n}",
+            "max_connections",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 weight 2 {\n weight 3\n }\n }\n }\n }\n }\n}",
+            "not both",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1 weight 1 weight 2\n }\n }\n }\n }\n}",
+            "duplicate upstream weight",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n lb_policy least_conn\n dynamic a {\n name b.test\n port 443\n }\n }\n }\n }\n }\n}",
+            "dynamic",
+        ),
+        (
+            "{\n layer4 {\n :9443 {\n route {\n proxy {\n upstream 127.0.0.1:1\n dynamic a {\n name b.test\n port 443\n }\n }\n }\n }\n }\n}",
+            "exactly one",
+        ),
+        (
+            "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n upstream udp/127.0.0.1:53\n upstream udp/127.0.0.1:54\n }\n }\n }\n }\n}",
+            "TCP-only",
+        ),
+        (
+            "{\n layer4 {\n udp/:5353 {\n route {\n proxy {\n lb_policy random\n upstream udp/127.0.0.1:53\n }\n }\n }\n }\n}",
+            "TCP-only",
+        ),
+    ] {
+        let err = crate::compile(bad)
+            .expect_err(&format!("accepted invalid pool: {bad}"))
+            .to_string();
+        assert!(err.contains(expected), "{bad}: {err}");
+    }
+
+    // 🚫 JSON rejections prevent Admin API `/load` from bypassing adapter checks.
+    for (route, expected) in [
+        (
+            serde_json::json!({
+                "upstream": "127.0.0.1:8001",
+                "upstreams": [{ "address": "127.0.0.1:8002" }]
+            }),
+            "exactly one",
+        ),
+        (
+            serde_json::json!({
+                "dynamic": { "type": "a", "name": "backend.test", "port": 443 },
+                "upstreams": [{ "address": "127.0.0.1:8002" }]
+            }),
+            "exactly one",
+        ),
+        (
+            serde_json::json!({
+                "upstream": "127.0.0.1:8001",
+                "lb_policy": "least_conn"
+            }),
+            "lb_policy requires",
+        ),
+        (
+            serde_json::json!({
+                "upstreams": [{ "address": "127.0.0.1:8001", "weight": 0 }]
+            }),
+            "weight",
+        ),
+        (
+            serde_json::json!({
+                "upstreams": [{ "address": "127.0.0.1:8001", "weight": 10001 }]
+            }),
+            "weight",
+        ),
+        (
+            serde_json::json!({
+                "upstreams": [{ "address": "127.0.0.1:8001", "max_connections": 0 }]
+            }),
+            "max_connections",
+        ),
+        (
+            serde_json::json!({
+                "upstreams": [{ "address": "127.0.0.1:8001", "max_connections": 4097 }]
+            }),
+            "max_connections",
+        ),
+        (
+            serde_json::json!({
+                "upstreams": [{ "address": "http://bad:8001" }]
+            }),
+            "host:port",
+        ),
+    ] {
+        let cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "layer4": [{ "listen": ":9443", "routes": [route] }]
+        }))
+        .unwrap();
+        let err = crate::compiler::validate_config(&cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{route}: {err}");
+    }
+
+    // 🚫 Unknown fields inside `upstreams[]` are refused during deserialization.
+    let unknown = serde_json::json!({
+        "layer4": [{
+            "listen": ":9443",
+            "routes": [{
+                "upstreams": [{ "address": "127.0.0.1:8001", "typo": true }]
+            }]
+        }]
+    });
+    assert!(serde_json::from_value::<PingclairConfig>(unknown).is_err());
+
+    // 🚫 UDP JSON listeners refuse `upstreams` and non-default `lb_policy`.
+    for route in [
+        serde_json::json!({ "upstreams": [{ "address": "127.0.0.1:53" }] }),
+        serde_json::json!({ "upstream": "127.0.0.1:53", "lb_policy": "ip_hash" }),
+    ] {
+        let cfg: PingclairConfig = serde_json::from_value(serde_json::json!({
+            "layer4": [{ "listen": ":5353", "network": "udp", "routes": [route] }]
+        }))
+        .unwrap();
+        let err = crate::compiler::validate_config(&cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TCP-only"), "{err}");
     }
 }

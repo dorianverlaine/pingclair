@@ -115,13 +115,9 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
                     }
                 }
             }
-            if !route.upstream.is_empty()
-                && route.upstream.parse::<SocketAddr>().is_err()
-                && let Some((host, port)) = route.upstream.rsplit_once(':')
-                && port.parse::<u16>().is_ok_and(|p| p != 0)
-                && let Ok(normalized) = normalize_domain_host(host)
-            {
-                route.upstream = format!("{normalized}:{port}");
+            normalize_upstream_addr(&mut route.upstream);
+            for target in &mut route.upstreams {
+                normalize_upstream_addr(&mut target.address);
             }
             if let Some(Layer4Dynamic::A(dns)) = route.dynamic.as_mut()
                 && let Ok(normalized) = normalize_strict_domain_host(&dns.name)
@@ -129,6 +125,18 @@ pub(crate) fn normalize(config: &mut PingclairConfig) {
                 dns.name = normalized;
             }
         }
+    }
+}
+
+/// 🌐 Normalizes the hostname portion of a static Layer 4 `host:port` target.
+fn normalize_upstream_addr(addr: &mut String) {
+    if !addr.is_empty()
+        && addr.parse::<SocketAddr>().is_err()
+        && let Some((host, port)) = addr.rsplit_once(':')
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && let Ok(normalized) = normalize_domain_host(host)
+    {
+        *addr = format!("{normalized}:{port}");
     }
 }
 

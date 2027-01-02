@@ -29,6 +29,8 @@ fn udp_config(
             remote_ip: vec!["127.0.0.0/8".into()],
         }],
         upstream: upstream.to_string(),
+        upstreams: vec![],
+        lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
         proxy_protocol: None,
         transparent: false,
     });

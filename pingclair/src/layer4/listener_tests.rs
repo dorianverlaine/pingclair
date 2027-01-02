@@ -33,6 +33,8 @@ async fn process_quota_is_shared_and_released_across_listeners() {
                 dynamic: None,
                 matches: vec![],
                 upstream: origin.local_addr().unwrap().to_string(),
+                upstreams: vec![],
+                lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
                 proxy_protocol: None,
                 transparent: false,
             });
@@ -116,6 +118,8 @@ async fn untrusted_proxy_protocol_peer_is_rejected_before_taking_a_permit() {
             dynamic: None,
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
             proxy_protocol: None,
             transparent: false,
         });
@@ -218,6 +222,8 @@ async fn dynamic_cloudflare_trust_updates_listener_admission_without_restart() {
             dynamic: None,
             matches: vec![],
             upstream: origin.local_addr().unwrap().to_string(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
             proxy_protocol: None,
             transparent: false,
         });

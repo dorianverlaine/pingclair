@@ -5,8 +5,9 @@
 
 use crate::compiler::{CompileError, CompileResult};
 use pingclair_core::config::{
-    Layer4Network, Layer4Server, PingclairConfig, h3_udp_addresses, normalize_domain_host,
-    normalize_listen_addr, socket_addresses_overlap,
+    Layer4Network, Layer4Server, MAX_LAYER4_UPSTREAM_CONNECTIONS, MAX_LAYER4_UPSTREAM_WEIGHT,
+    PingclairConfig, h3_udp_addresses, normalize_domain_host, normalize_listen_addr,
+    socket_addresses_overlap,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -175,19 +176,14 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                 return Err(invalid("layer4 unconditional route must be last"));
             }
             crate::layer4_dynamic::validate_source(route)?;
-            let upstream = &route.upstream;
-            let valid = upstream
-                .parse::<SocketAddr>()
-                .map(|a| a.port() != 0)
-                .unwrap_or_else(|_| {
-                    upstream.rsplit_once(':').is_some_and(|(host, port)| {
-                        normalize_domain_host(host).is_ok()
-                            && port.parse::<u16>().is_ok_and(|p| p != 0)
-                    })
-                });
-            if udp && (route.dynamic.is_some() || route.proxy_protocol.is_some()) {
+            if udp
+                && (route.dynamic.is_some()
+                    || route.proxy_protocol.is_some()
+                    || !route.upstreams.is_empty()
+                    || !route.lb_policy.is_default())
+            {
                 return Err(invalid(
-                    "layer4 dynamic upstreams and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
+                    "layer4 dynamic upstreams, upstream pools, lb_policy, and outbound proxy_protocol are TCP-only and are refused on UDP listeners",
                 ));
             }
             if udp && route.transparent {
@@ -203,9 +199,35 @@ fn validate_declarations(config: &PingclairConfig) -> CompileResult<()> {
                     "layer4 transparent source binding (IP_TRANSPARENT / IPV6_TRANSPARENT) requires Linux with CAP_NET_ADMIN / CAP_NET_RAW and policy routing",
                 ));
             }
-            if route.dynamic.is_none() && !valid {
+            if !route.lb_policy.is_default() && route.upstreams.is_empty() {
+                return Err(invalid("layer4 lb_policy requires an upstream pool"));
+            }
+            if !route.upstreams.is_empty() {
+                for target in &route.upstreams {
+                    if !is_valid_static_upstream(&target.address) {
+                        return Err(invalid(format!(
+                            "layer4 proxy requires static host:port upstreams, got {}",
+                            target.address
+                        )));
+                    }
+                    if target.weight == 0 || target.weight > MAX_LAYER4_UPSTREAM_WEIGHT {
+                        return Err(invalid(format!(
+                            "layer4 upstream weight must be between 1 and {MAX_LAYER4_UPSTREAM_WEIGHT}"
+                        )));
+                    }
+                    if target
+                        .max_connections
+                        .is_some_and(|cap| cap == 0 || cap > MAX_LAYER4_UPSTREAM_CONNECTIONS)
+                    {
+                        return Err(invalid(format!(
+                            "layer4 upstream max_connections must be between 1 and {MAX_LAYER4_UPSTREAM_CONNECTIONS}"
+                        )));
+                    }
+                }
+            } else if route.dynamic.is_none() && !is_valid_static_upstream(&route.upstream) {
                 return Err(invalid(format!(
-                    "layer4 proxy requires one static host:port, got {upstream}"
+                    "layer4 proxy requires one static host:port, got {}",
+                    route.upstream
                 )));
             }
             for matcher in &route.matches {
@@ -305,6 +327,18 @@ fn validate_udp_options(server: &Layer4Server) -> CompileResult<()> {
         )));
     }
     Ok(())
+}
+
+/// 📍 Checks that a static Layer 4 upstream is a valid `ip:port` or `domain:port` with nonzero port.
+fn is_valid_static_upstream(upstream: &str) -> bool {
+    upstream
+        .parse::<SocketAddr>()
+        .map(|a| a.port() != 0)
+        .unwrap_or_else(|_| {
+            upstream.rsplit_once(':').is_some_and(|(host, port)| {
+                normalize_domain_host(host).is_ok() && port.parse::<u16>().is_ok_and(|p| p != 0)
+            })
+        })
 }
 
 /// 📨 Largest UDP payload over IPv4 (65535 - 8 UDP - 20 IP headers).

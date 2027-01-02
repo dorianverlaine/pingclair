@@ -476,6 +476,8 @@ async fn established_relay_drops_the_route_generation_and_dynamic_pool() {
         listener.routes.push(Layer4Route {
             matches: vec![],
             upstream: String::new(),
+            upstreams: vec![],
+            lb_policy: pingclair_core::config::Layer4LbPolicy::RoundRobin,
             dynamic: Some(Layer4Dynamic::A(config)),
             proxy_protocol: None,
             transparent: false,
