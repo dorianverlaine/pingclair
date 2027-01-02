@@ -187,37 +187,28 @@ fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
         64,
         &log_path,
     );
-    let cases: Vec<(&str, Box<dyn Fn(&mut Layer4Server)>)> = vec![
-        (
-            "proxy_upload_rate",
-            Box::new(|c| c.proxy_upload_rate = Some(1024)),
-        ),
-        (
-            "proxy_download_rate",
-            Box::new(|c| c.proxy_download_rate = Some(1024)),
-        ),
-        (
-            "max_connections_per_ip",
-            Box::new(|c| c.max_connections_per_ip = Some(2)),
-        ),
-        ("proxy_half_close", Box::new(|c| c.proxy_half_close = true)),
-        ("transparent", Box::new(|c| c.routes[0].transparent = true)),
-        (
-            "upstreams",
-            Box::new(|c| {
-                c.routes[0]
-                    .upstreams
-                    .push(pingclair_core::config::Layer4UpstreamTarget {
-                        address: "127.0.0.1:5355".into(),
-                        weight: 1,
-                        max_connections: None,
-                    });
-            }),
-        ),
-        (
-            "lb_policy",
-            Box::new(|c| c.routes[0].lb_policy = pingclair_core::config::Layer4LbPolicy::LeastConn),
-        ),
+    let cases: [(&str, fn(&mut Layer4Server)); 7] = [
+        ("proxy_upload_rate", |c| c.proxy_upload_rate = Some(1024)),
+        ("proxy_download_rate", |c| {
+            c.proxy_download_rate = Some(1024)
+        }),
+        ("max_connections_per_ip", |c| {
+            c.max_connections_per_ip = Some(2)
+        }),
+        ("proxy_half_close", |c| c.proxy_half_close = true),
+        ("transparent", |c| c.routes[0].transparent = true),
+        ("upstreams", |c| {
+            c.routes[0]
+                .upstreams
+                .push(pingclair_core::config::Layer4UpstreamTarget {
+                    address: "127.0.0.1:5355".into(),
+                    weight: 1,
+                    max_connections: None,
+                });
+        }),
+        ("lb_policy", |c| {
+            c.routes[0].lb_policy = pingclair_core::config::Layer4LbPolicy::LeastConn;
+        }),
     ];
     for (name, mutate) in cases {
         let mut cfg = base.clone();
