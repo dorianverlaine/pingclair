@@ -186,6 +186,9 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                         | "preread_buffer_size"
                         | "proxy_connect_timeout"
                         | "proxy_half_close"
+                        | "proxy_upload_rate"
+                        | "proxy_download_rate"
+                        | "max_connections_per_ip"
                 )
             {
                 return Err(tcp_only(item, &item.name));
@@ -284,6 +287,14 @@ pub(super) fn adapt(d: &Directive) -> Result<Vec<Layer4Server>> {
                         .parse()
                         .map_err(|_| invalid(item, "expected a positive connection count"))?;
                 }
+                "max_connections_per_ip" => {
+                    server.max_connections_per_ip = Some(positive_count(
+                        item,
+                        "expected a positive per-IP connection count",
+                    )?);
+                }
+                "proxy_upload_rate" => server.proxy_upload_rate = Some(byte_rate(item)?),
+                "proxy_download_rate" => server.proxy_download_rate = Some(byte_rate(item)?),
                 "preread_timeout" => server.preread_timeout_ms = duration(item)?,
                 "proxy_connect_timeout" => server.proxy_connect_timeout_ms = duration(item)?,
                 "proxy_timeout" => server.proxy_timeout_ms = duration(item)?,
@@ -503,6 +514,45 @@ fn tls_values(
     }
     target.extend_from_slice(values);
     Ok(())
+}
+
+fn positive_count(d: &Directive, message: &str) -> Result<usize> {
+    let raw = expect_one_argument(d)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(d, message));
+    }
+    raw.parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid(d, message))
+}
+
+fn byte_rate(d: &Directive) -> Result<u64> {
+    let raw = expect_one_argument(d)?;
+    let (digits, multiplier) = match raw.as_bytes().last() {
+        Some(b'k' | b'K') => (&raw[..raw.len() - 1], 1024u64),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 1024u64 * 1024),
+        Some(b'g' | b'G') => (&raw[..raw.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (raw, 1u64),
+    };
+    // 📏 Match layer4's binary unit convention (k/m/g = 1024^n bytes/s); zero is refused.
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(
+            d,
+            "expected a positive byte rate with optional k, m or g suffix",
+        ));
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            invalid(
+                d,
+                "expected a positive byte rate with optional k, m or g suffix",
+            )
+        })
 }
 
 fn size(d: &Directive) -> Result<usize> {

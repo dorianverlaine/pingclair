@@ -12,6 +12,7 @@ description = "Bounded TCP routing and TLS ClientHello classification"
 arc-swap.workspace = true
 hickory-resolver.workspace = true
 ipnet.workspace = true
+parking_lot = "0.12"
 pingclair-core = { path = "../pingclair-core" }
 pingclair-runtime = { path = "../pingclair-runtime" }
 prometheus.workspace = true

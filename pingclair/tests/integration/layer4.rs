@@ -237,6 +237,9 @@ mod pools;
 #[path = "layer4_health.rs"]
 mod health;
 
+#[path = "layer4_limits.rs"]
+mod limits;
+
 /// 🧯 A pure L4 relay starts without touching certificate storage.
 ///
 /// The reported deployment ran on a read-only root filesystem with no

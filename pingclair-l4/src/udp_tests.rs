@@ -176,3 +176,52 @@ async fn blocked_ips_and_remote_ip_filter_new_and_existing_udp_sessions() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn prepare_udp_refuses_tcp_only_listener_and_route_options() {
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("refused.jsonl");
+    let base = udp_config(
+        "127.0.0.1:5353".parse().unwrap(),
+        "127.0.0.1:5354".parse().unwrap(),
+        64,
+        &log_path,
+    );
+    type Case = (&'static str, fn(&mut Layer4Server));
+    let cases: [Case; 8] = [
+        ("proxy_upload_rate", |c| c.proxy_upload_rate = Some(1024)),
+        ("proxy_download_rate", |c| {
+            c.proxy_download_rate = Some(1024)
+        }),
+        ("max_connections_per_ip", |c| {
+            c.max_connections_per_ip = Some(2)
+        }),
+        ("proxy_half_close", |c| c.proxy_half_close = true),
+        ("transparent", |c| c.routes[0].transparent = true),
+        ("upstreams", |c| {
+            c.routes[0]
+                .upstreams
+                .push(pingclair_core::config::Layer4UpstreamTarget {
+                    address: "127.0.0.1:5355".into(),
+                    weight: 1,
+                    max_connections: None,
+                });
+        }),
+        ("lb_policy", |c| {
+            c.routes[0].lb_policy = pingclair_core::config::Layer4LbPolicy::LeastConn;
+        }),
+        ("health_check", |c| {
+            c.routes[0].health_check = Some(pingclair_core::config::Layer4HealthCheck::default());
+        }),
+    ];
+    for (name, mutate) in cases {
+        let mut cfg = base.clone();
+        mutate(&mut cfg);
+        let err = match PreparedUdp::prepare(&cfg, &[], None) {
+            Ok(_) => panic!("PreparedUdp::prepare must refuse TCP-only option {name}"),
+            Err(error) => error,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}: {err}");
+        assert!(err.to_string().contains("TCP-only"), "{name}: {err}");
+    }
+}

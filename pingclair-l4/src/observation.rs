@@ -36,10 +36,11 @@ pub(crate) enum Outcome {
     InternalError,
     ProxyProtocolTimeout,
     ProxyProtocolError,
+    ConnectionLimit,
 }
 
 impl Outcome {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Completed,
         Self::Blocked,
         Self::PrereadEof,
@@ -55,6 +56,7 @@ impl Outcome {
         Self::InternalError,
         Self::ProxyProtocolTimeout,
         Self::ProxyProtocolError,
+        Self::ConnectionLimit,
     ];
     // 🧭 Stream status is a session result, never an HTTP response sent to the peer.
     fn status(self) -> u16 {
@@ -66,6 +68,7 @@ impl Outcome {
             | Self::RelayTimeout
             | Self::RelayError => 200,
             Self::Blocked => 403,
+            Self::ConnectionLimit => 429,
             Self::PrereadOverflow | Self::ProxyProtocolTimeout | Self::ProxyProtocolError => 400,
             Self::NoRoute | Self::ConnectTimeout | Self::ConnectError => 502,
             Self::Cancelled | Self::InternalError => 500,
@@ -89,6 +92,7 @@ impl Outcome {
             Self::InternalError => "internal_error",
             Self::ProxyProtocolTimeout => "proxy_protocol_timeout",
             Self::ProxyProtocolError => "proxy_protocol_error",
+            Self::ConnectionLimit => "connection_limit",
         }
     }
 }

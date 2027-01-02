@@ -161,6 +161,7 @@ impl Metrics {
             Outcome::ConnectError => self.connect[1].inc(),
             Outcome::Completed
             | Outcome::Blocked
+            | Outcome::ConnectionLimit
             | Outcome::PrereadEof
             | Outcome::NoRoute
             | Outcome::RelayTimeout
